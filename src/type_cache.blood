@@ -1,0 +1,79 @@
+namespace tsblood
+
+// Memo of resolved module-level declarations, from a symbol and its argument
+// list to a pooled type.
+//
+// A resolution also depends on the state it runs in: a cycle stops at whatever
+// is on the active stack, a large expansion is cut by a budget, `this` and
+// `typeof` read the receiver and the flow state, and a faulty declaration must
+// report at every use. The trace records whether any of that was consulted, and
+// a result that depended on it is not stored.
+@derive(Copy)
+struct Trace {
+    reached: u64 = 18446744073709551615,  // lowest stack slot that closed a cycle
+    leaks: u64 = 0,                       // reads of outer state, and errors
+    cuts: u64 = 0,                        // references deferred by the budget
+}
+
+@derive(Copy)
+struct TraceFrame { outer: Trace, barrier: u64 }
+
+@derive(Copy, Eq, Hash)
+struct InstanceKey { symbol: SymbolRef, args: TyId }
+
+// A type cut by the budget depends on how much was expanded before it, so it
+// stands in only for another resolution that starts from an empty stack.
+@derive(Copy)
+struct Resolved { ty: TyId, rooted: bool }
+
+fn Bindings.module_level(b: Bindings, key: SymbolRef) -> bool {
+    let id = key.scope_id
+    while id != 0 {
+        if !(b.scopes[id].kind is .SourceFile | .Namespace) { return false }
+        id = b.scopes[id].parent
+    }
+    true
+}
+
+fn Checker.leak(mut c: Checker) { c.trace.leaks = c.trace.leaks + 1 }
+
+fn Checker.closes_cycle(mut c: Checker, key: SymbolRef) -> bool {
+    for i in 0..c.resolving.len() {
+        if c.resolving[i] == key {
+            c.trace.reached = std.num.min(c.trace.reached, i)
+            return true
+        }
+    }
+    false
+}
+
+// A module-level declaration sees its own type parameters, never those of
+// whoever refers to it; the barrier hides them from `substitution`.
+fn Checker.open_trace(mut c: Checker) -> TraceFrame {
+    let frame = TraceFrame { outer: c.trace, barrier: c.barrier }
+    c.trace = Trace {}
+    c.barrier = c.substitutions.len()
+    frame
+}
+
+fn Checker.close_trace(mut c: Checker, frame: TraceFrame, ty: TyId) -> Option<Resolved> {
+    let inner = c.trace
+    let level = c.resolving.len()
+    c.barrier = frame.barrier
+    c.trace = Trace {
+        reached: std.num.min(frame.outer.reached, inner.reached),
+        leaks: frame.outer.leaks + inner.leaks,
+        cuts: frame.outer.cuts + inner.cuts,
+    }
+    if inner.leaks > 0 || inner.reached < level || (inner.cuts > 0 && level > 0) { return .None }
+    .Some(Resolved { ty, rooted: inner.cuts > 0 })
+}
+
+fn Checker.reuse(mut c: Checker, known: Option<Resolved>) -> Option<TyId> {
+    let .Some(entry) = known else { return .None }
+    if entry.rooted {
+        if !c.resolving.is_empty() { return .None }
+        c.trace.cuts = c.trace.cuts + 1
+    }
+    .Some(entry.ty)
+}

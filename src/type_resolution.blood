@@ -9,120 +9,136 @@ fn primitive(name: str) -> Option<TypeKind> {
     }
 }
 
-fn Checker.type_of(mut c: Checker, p: Program, n: Node) -> Ty {
-    if c.depth >= 96 { return any_type() }
+fn Checker.type_of(mut c: Checker, p: Program, n: Node) -> TyId {
+    if c.depth >= 96 { c.leak(); return TY_ANY }
     c.depth = c.depth + 1
     c.type_count = c.type_count + 1
     let result = c.resolve_type(p, n)
     c.depth = c.depth - 1
-    move result
+    result
 }
 
-fn Checker.resolve_type(mut c: Checker, p: Program, n: Node) -> Ty {
+fn Checker.resolve_type(mut c: Checker, p: Program, n: Node) -> TyId {
     match n.kind {
         .Reference | .Heritage | .Implements => c.reference(p, n),
         .Annotation | .Constraint | .DefaultType | .TupleElement | .Remap => c.type_of(p, n.children[0]),
-        .LiteralType => literal_type(n.text),
+        .LiteralType => c.pool.literal(n.text),
         .Union => {
             let result = ty(.Union)
-            for item in n.children { result.include(c.type_of(p, item)) }
-            collapse(move result)
+            for item in n.children {
+                let member = c.type_of(p, item)
+                c.pool.include(mut result, member)
+            }
+            c.pool.collapse(move result)
         },
         .Intersection => {
-            let result = ty(.Unknown)
-            for item in n.children { result = intersect(move result, c.type_of(p, item)) }
-            move result
+            let result = TY_UNKNOWN
+            for item in n.children {
+                let member = c.type_of(p, item)
+                result = c.pool.intersect(result, member)
+            }
+            result
         },
-        .ArrayType => unary_type(.Array, c.type_of(p, n.children[0])),
+        .ArrayType => {
+            let element = c.type_of(p, n.children[0])
+            c.pool.unary(.Array, element)
+        },
         .TupleType => {
             let result = ty(.Tuple)
+            result.parts.reserve(n.children.len())
+            result.fields.reserve(n.children.len())
             for i in 0..n.children.len() {
                 let item = n.children[i]
                 let elem = c.type_of(p, item)
-                result.fields.push(Field { name: "$i", ty: elem.clone(), flags: item.flags })
-                result.parts.push(move elem)
+                result.fields.push(FieldData { name: c.pool.intern("$i"), ty: elem, flags: item.flags })
+                result.parts.push(elem)
             }
-            move result
+            c.pool.alloc(move result)
         },
         .ObjectType => {
             let result = ty(.Object)
             c.fill_object(p, n, mut result, false)
-            move result
+            c.pool.alloc(move result)
         },
         .FunctionType | .ConstructorType => c.signature(p, n, false),
         .KeyOf => {
             c.key_queries = c.key_queries + 1
             let operand = c.type_of(p, n.children[0])
-            c.demand(p, move operand, n).keys()
+            let shape = c.demand(p, operand, n)
+            c.pool.keys(shape)
         },
         .IndexedAccess => {
             c.indexed_accesses = c.indexed_accesses + 1
             let obj = c.type_of(p, n.children[0])
-            obj = c.demand(p, move obj, n)
+            obj = c.demand(p, obj, n)
             let key = c.type_of(p, n.children[1])
-            if obj.indexed(key, c.strict) is .Some(value) { return move value }
-            if key.is_literal() { c.no_property(p, n.children[1], obj, key.name) }
-            else { c.error(p, n, 2536, "Type '${key.display()}' cannot be used to index type '${obj.display()}'.") }
-            any_type()
+            if c.pool.indexed(obj, key, c.strict) is .Some(value) { return value }
+            if c.pool.is_literal(key) { c.no_property(p, n.children[1], obj, c.pool.get(key).name) }
+            else { c.error(p, n, 2536, "Type '${c.show(key)}' cannot be used to index type '${c.show(obj)}'.") }
+            TY_ANY
         },
         .MappedType => c.mapped(p, n),
         .ConditionalType => c.conditional(p, n),
         .ReadonlyType => {
-            let t = c.type_of(p, n.children[0])
+            let inner = c.type_of(p, n.children[0])
+            let t = c.pool.get(inner).to_owned()
             t.readonly = true
             for prop in mut t.fields { prop.flags.readonly = true }
-            move t
+            c.pool.alloc(move t)
         },
         .TypeQuery => c.query(p, n),
-        .Predicate => ty(.Boolean),
+        .Predicate => TY_BOOLEAN,
         .TemplateType => c.template_type(p, n),
-        .Infer | .TypeParameter => Ty { kind: .Variable, name: n.text.clone() },
+        .Infer | .TypeParameter => c.pool.variable(n.text),
         .ImportType => {
             if p.dependency(p.file_of(n), n.text) is .Some(file) && !n.children.is_empty() {
                 if p.exported(file, n.children[0].text) is .Some(key) { return c.instantiate(p, key, [], n) }
             }
-            any_type()
+            TY_ANY
         },
-        _ => any_type(),
+        _ => TY_ANY,
     }
 }
 
-fn Checker.annotation(mut c: Checker, p: Program, n: Node) -> Ty {
+fn Checker.annotation(mut c: Checker, p: Program, n: Node) -> TyId {
     if n.child(.Annotation) is .Some(ann) { return c.type_of(p, ann.children[0]) }
-    any_type()
+    TY_ANY
 }
 
-fn Checker.arguments(mut c: Checker, p: Program, n: Node) -> Vec<Ty> {
-    let result: Vec<Ty> = []
+fn Checker.arguments(mut c: Checker, p: Program, n: Node) -> Vec<TyId> {
+    let result: Vec<TyId> = []
     if n.child(.TypeArguments) is .Some(args) {
         for arg in args.children { result.push(c.type_of(p, arg)) }
     }
     move result
 }
 
-fn Checker.reference(mut c: Checker, p: Program, n: Node) -> Ty {
-    if primitive(n.text) is .Some(k) { return ty(k) }
-    if n.text == "object" { return Ty { kind: .Object, name: "object" } }
+fn Checker.reference(mut c: Checker, p: Program, n: Node) -> TyId {
+    if primitive(n.text) is .Some(k) { return c.pool.alloc(ty(k)) }
+    if n.text == "object" { return c.pool.object(n.text) }
     if n.text == "this" {
-        if !c.receivers.is_empty() { return c.receivers[c.receivers.len() - 1].clone() }
+        if !c.receivers.is_empty() { c.leak(); return c.receivers[c.receivers.len() - 1] }
         if !c.resolving.is_empty() {
-            return Ty { kind: .Deferred, target: .Some(c.resolving[c.resolving.len() - 1]), name: "this" }
+            let top = c.resolving.len() - 1
+            c.trace.reached = std.num.min(c.trace.reached, top)
+            return c.pool.alloc(TyData { kind: .Deferred, target: .Some(c.resolving[top]), name: c.pool.intern("this") })
         }
     }
-    if n.text == "intrinsic" && p.files[p.file_of(n)].declaration { return any_type() }
-    if c.substitution(n.text) is .Some(bound) { return move bound }
+    if n.text == "intrinsic" && p.files[p.file_of(n)].declaration { return TY_ANY }
+    let name = c.pool.intern(n.text)
+    if c.substitution(name) is .Some(bound) { return bound }
     let args = c.arguments(p, n)
     if p.type_key(n) is .Some(key) {
         let sym = p.bindings.symbol(key)
         if !sym.type_name {
             c.error(p, n, 2749, "'${n.text}' refers to a value, but is being used as a type here. Did you mean 'typeof ${n.text}'?")
-            return any_type()
+            return TY_ANY
         }
         return c.instantiate(p, key, args, n)
     }
-    if c.utility(p, n, args) is .Some(builtin) { return move builtin }
+    if c.utility(p, n, args) is .Some(builtin) { return builtin }
     c.error(p, n, 2304, "Cannot find name '${n.text}'.")
-    any_type()
+    TY_ANY
 }
 
 fn Program.type_key(p: Program, n: Node) -> Option<SymbolRef> {
@@ -154,7 +170,7 @@ fn Program.type_key(p: Program, n: Node) -> Option<SymbolRef> {
     .Some(p.follow(key))
 }
 
-fn Checker.type_params(mut c: Checker, p: Program, n: Node, args: Vec<Ty>, at: Node, validate: bool) {
+fn Checker.type_params(mut c: Checker, p: Program, n: Node, args: Vec<TyId>, at: Node, validate: bool) {
     let .Some(params) = n.child(.TypeParameters) else {
         if validate && !args.is_empty() { c.error(p, at, 2315, "Type '${n.text}' is not generic.") }
         return
@@ -168,31 +184,35 @@ fn Checker.type_params(mut c: Checker, p: Program, n: Node, args: Vec<Ty>, at: N
     }
     for i in 0..params.children.len() {
         let param = params.children[i]
-        let constraint = if param.child(.Constraint) is .Some(bound) { c.type_of(p, bound) } else { ty(.Unknown) }
+        let constraint = if param.child(.Constraint) is .Some(bound) { c.type_of(p, bound) } else { TY_UNKNOWN }
         let value = if i < args.len() {
-            if validate && !assignable(args[i], constraint, c.strict) {
-                c.error(p, at, 2344, "Type '${args[i].display()}' does not satisfy the constraint '${constraint.display()}'.")
+            if validate && !c.pool.assignable(args[i], constraint, c.strict) {
+                c.error(p, at, 2344, "Type '${c.show(args[i])}' does not satisfy the constraint '${c.show(constraint)}'.")
             }
-            args[i].clone()
+            args[i]
         } else if param.child(.DefaultType) is .Some(def) && validate { c.type_of(p, def) }
         else {
-            let variable = Ty { kind: .Variable, name: param.text.clone() }
-            if constraint.kind != .Unknown { variable.parts.push(move constraint) }
-            move variable
+            let variable = TyData { kind: .Variable, name: c.pool.intern(param.text) }
+            if constraint != TY_UNKNOWN { variable.parts.push(constraint) }
+            c.pool.alloc(move variable)
         }
-        c.bind_type(param.text, move value)
+        c.bind_type(param.text, value)
     }
 }
 
-fn type_name(name: str, args: Vec<Ty>) -> str {
-    if args.is_empty() { return name.clone() }
-    "$name<${list_types(args, ", ")}>"
+fn TyPool.type_name(mut pool: TyPool, name: str, args: Vec<TyId>) -> Name {
+    if args.is_empty() { return pool.intern(name) }
+    let text = "$name<${pool.list_types(args, ", ")}>"
+    pool.intern(text)
 }
 
-fn Checker.instantiate(mut c: Checker, p: Program, key: SymbolRef, args: Vec<Ty>, at: Node) -> Ty {
+fn Checker.instantiate(mut c: Checker, p: Program, key: SymbolRef, args: Vec<TyId>, at: Node) -> TyId {
     let sym = p.bindings.symbol(key)
     c.instantiations = c.instantiations + 1
     if c.resolving.is_empty() { c.expansion_start = c.type_count }
+    if c.closes_cycle(key) { return c.deferred(sym, key, args) }
+    let slot = InstanceKey { symbol: key, args: c.pool.list(args) }
+    if c.reuse(c.instances.lookup(slot)) is .Some(known) { return known }
     // A dense, mutually recursive declaration graph can have exponentially
     // many distinct simple paths. Keep a named edge once an expansion is
     // large, then unfold it only when a member or relation demands it.
@@ -200,46 +220,68 @@ fn Checker.instantiate(mut c: Checker, p: Program, key: SymbolRef, args: Vec<Ty>
     let large = (c.resolving.len() >= 8 && expanded > 8192) ||
         (c.resolving.len() >= 2 && expanded > 512 && args.is_empty() &&
         sym.sites[0].kind == .Interface && p.decl(sym.sites[0]).children.len() > 16)
-    if c.resolving.contains(key) || large {
-        return Ty { kind: .Deferred, target: .Some(key), name: type_name(sym.name, args), parts: args.clone() }
+    if large {
+        c.trace.cuts = c.trace.cuts + 1
+        return c.deferred(sym, key, args)
     }
+    if !p.bindings.module_level(key) {
+        // A local declaration may use the type parameters around it.
+        c.leak()
+        return c.expand(p, key, args, at)
+    }
+    let frame = c.open_trace()
+    let result = c.expand(p, key, args, at)
+    if c.close_trace(frame, result) is .Some(entry) { c.instances.insert(slot, entry) }
+    result
+}
+
+fn Checker.deferred(mut c: Checker, sym: Symbol, key: SymbolRef, args: Vec<TyId>) -> TyId {
+    let name = c.pool.type_name(sym.name, args)
+    c.pool.alloc(TyData { kind: .Deferred, target: .Some(key), name, parts: args.clone() })
+}
+
+fn Checker.expand(mut c: Checker, p: Program, key: SymbolRef, args: Vec<TyId>, at: Node) -> TyId {
+    let sym = p.bindings.symbol(key)
     c.resolving.push(key)
-    let result = Ty { kind: .Object, target: .Some(key), name: type_name(sym.name, args), parts: args.clone() }
+    let result = TyData { kind: .Object, target: .Some(key), name: c.pool.type_name(sym.name, args), parts: args.clone() }
     for site in sym.sites {
         let decl = p.decl(site)
         let save = c.substitutions.len()
         if decl.kind is .Alias | .Class | .Interface {
             c.type_params(p, decl, args, at, true)
             if decl.kind == .Alias {
-                result = c.annotation(p, decl)
+                let aliased = c.annotation(p, decl)
+                result = c.pool.get(aliased).to_owned()
                 if result.kind is .Object | .Intersection | .Union | .Tuple {
-                    result.name = type_name(decl.text, args)
+                    result.name = c.pool.type_name(decl.text, args)
                     result.target = .Some(key)
                 }
             } else { c.fill_object(p, decl, mut result, false) }
         } else if decl.kind == .TypeParameter {
-            result = Ty { kind: .Variable, name: decl.text.clone() }
+            result = TyData { kind: .Variable, name: c.pool.intern(decl.text) }
             if decl.child(.Constraint) is .Some(bound) { result.parts.push(c.type_of(p, bound)) }
-        } else if decl.kind == .Enum { result = enum_type(decl, key, false) }
-        else if decl.kind == .ImportSpecifier { result = any_type() }
+        } else if decl.kind == .Enum { result = c.pool.enum_type(decl, key, false) }
+        else if decl.kind == .ImportSpecifier { result = ty(.Any) }
         c.substitutions.truncate(save)
     }
     c.resolving.truncate(c.resolving.len() - 1)
-    move result
+    c.pool.alloc(move result)
 }
 
-fn Checker.fill_object(mut c: Checker, p: Program, decl: Node, mut result: Ty, is_static: bool) {
+fn Checker.fill_object(mut c: Checker, p: Program, decl: Node, mut result: TyData, is_static: bool) {
+    result.fields.reserve(decl.children.len())
     for member in decl.children {
         if member.kind == .Heritage {
             let base = c.type_of(p, member)
-            result.merge(base)
+            result.merge(c.pool.get(base))
             continue
         }
         if member.kind == .Constructor && !is_static {
             if member.child(.Parameters) is .Some(params) {
                 for param in params.children {
                     if param.flags.parameter_property {
-                        result.put(Field { name: param.text.clone(), ty: c.annotation(p, param), flags: param.flags, owner: result.target })
+                        let ty = c.annotation(p, param)
+                        result.put(FieldData { name: c.pool.intern(param.text), ty, flags: param.flags, owner: owner_id(result.target) })
                     }
                 }
             }
@@ -248,10 +290,13 @@ fn Checker.fill_object(mut c: Checker, p: Program, decl: Node, mut result: Ty, i
         if member.flags.is_static != is_static { continue }
         if member.kind == .IndexSignature {
             let key_type = c.annotation(p, member.children[0])
-            result.put(Field { name: key_type.display(), ty: c.annotation(p, member), flags: member.flags, index: true })
+            let ty = c.annotation(p, member)
+            let name = c.pool.intern(c.show(key_type))
+            result.put(FieldData { name, ty, flags: member.flags, index: true })
         } else if member.kind is .Property | .Method {
             let flags = member.flags
-            if flags.setter && result.field(member.text).is_some() { continue }
+            let name = c.pool.intern(member.text)
+            if flags.setter && result.field(name).is_some() { continue }
             let value = if flags.getter {
                 flags.readonly = true
                 for other in decl.children {
@@ -262,43 +307,43 @@ fn Checker.fill_object(mut c: Checker, p: Program, decl: Node, mut result: Ty, i
                 c.annotation(p, params.children[0])
             } else if member.kind == .Method { c.signature(p, member, false) }
             else if member.has(.Annotation) { c.annotation(p, member) }
-            else if member.child(.Initializer) is .Some(init) { c.expression(p, init.children[0]).widen() }
-            else { any_type() }
-            result.put(Field { name: member.text.clone(), ty: move value, flags, pos: member.pos, owner: result.target })
+            else if member.child(.Initializer) is .Some(init) { c.widened_expression(p, init.children[0]) }
+            else { TY_ANY }
+            result.put(FieldData { name, ty: value, flags, pos: member.pos, owner: owner_id(result.target) })
         }
     }
 }
 
-fn enum_type(decl: Node, key: SymbolRef, as_value: bool) -> Ty {
-    let result = Ty { kind: .Enum, target: .Some(key), name: decl.text.clone() }
+fn TyPool.enum_type(mut pool: TyPool, decl: Node, key: SymbolRef, as_value: bool) -> TyData {
+    let result = TyData { kind: .Enum, target: .Some(key), name: pool.intern(decl.text) }
     let next = 0u64
     for member in decl.children {
-        let value = literal_type("$next")
+        let value = pool.literal("$next")
         if member.child(.Initializer) is .Some(init) {
             let expr = init.children[0]
-            if expr.kind is .Number | .String { value = literal_type(expr.text) }
-            else { value = ty(.Number) }
+            value = if expr.kind is .Number | .String { pool.literal(expr.text) } else { TY_NUMBER }
         }
-        next = (std.num.parse_u64(value.name) ?? next).wrapping_add(1)
+        next = (std.num.parse_u64(pool.text(pool.get(value).name)) ?? next).wrapping_add(1)
         if as_value {
-            let item = Ty { kind: .Enum, target: .Some(key), name: "${decl.text}.${member.text}" }
-            item.parts.push(value.clone())
-            result.with_field(member.text, move item)
+            let name = pool.intern("${decl.text}.${member.text}")
+            let item = pool.alloc(TyData { kind: .Enum, target: .Some(key), name, parts: [value] })
+            result.with_field(pool.intern(member.text), item)
         }
-        result.parts.push(move value)
+        result.parts.push(value)
     }
     move result
 }
 
 // Structural operations start a fresh expansion when they encounter a named
 // edge. A genuinely recursive edge on the current stack remains finite.
-fn Checker.demand(mut c: Checker, p: Program, move t: Ty, at: Node) -> Ty {
-    if t.kind != .Deferred { return move t }
-    let .Some(key) = t.target else { return move t }
-    if c.resolving.contains(key) { return move t }
+fn Checker.demand(mut c: Checker, p: Program, move t: TyId, at: Node) -> TyId {
+    if c.pool.kind(t) != .Deferred { return t }
+    let .Some(key) = c.pool.get(t).target else { return t }
+    if c.closes_cycle(key) { return t }
     let start = c.expansion_start
     c.expansion_start = c.type_count
-    let structure = c.instantiate(p, key, t.parts, at)
+    let args = c.pool.get(t).parts.clone()
+    let structure = c.instantiate(p, key, args, at)
     c.expansion_start = start
-    move structure
+    structure
 }

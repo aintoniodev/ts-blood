@@ -9,89 +9,99 @@ fn always_exits(n: Node) -> bool {
     false
 }
 
-fn truth_part(t: Ty, truth: bool) -> Ty {
-    if t.kind == .Union {
+fn TyPool.truth_part(mut pool: TyPool, t: TyId, truth: bool) -> TyId {
+    let kind = pool.kind(t)
+    if kind == .Union {
         let out = ty(.Union)
-        for part in t.parts { out.include(truth_part(part, truth)) }
-        return collapse(move out)
+        for i in 0..pool.arity(t) {
+            let part = pool.truth_part(pool.part(t, i), truth)
+            pool.include(mut out, part)
+        }
+        return pool.collapse(move out)
     }
-    if t.kind == .Boolean { return literal_type(if truth { "true" } else { "false" }) }
-    if t.kind == .Number && !truth { return literal_type("0") }
-    if t.kind == .String && !truth { return string_literal("") }
-    let falsy = t.is_nullish() || (t.kind == .BooleanLiteral && t.name == "false") ||
-        (t.kind == .StringLiteral && t.name.is_empty()) || (t.kind == .NumberLiteral && t.name == "0")
-    if (truth && falsy) || (!truth && !falsy && !(t.kind is .Any | .Unknown | .Variable)) { return ty(.Never) }
-    t.clone()
+    if kind == .Boolean { return pool.literal(if truth { "true" } else { "false" }) }
+    if kind == .Number && !truth { return pool.literal("0") }
+    if kind == .String && !truth { return pool.string_literal("") }
+    let text = pool.text(pool.get(t).name)
+    let falsy = kind.is_nullish() || (kind == .BooleanLiteral && text == "false") ||
+        (kind == .StringLiteral && text.is_empty()) || (kind == .NumberLiteral && text == "0")
+    if (truth && falsy) || (!truth && !falsy && !(kind is .Any | .Unknown | .Variable)) { return TY_NEVER }
+    t
 }
 
 @derive(Copy, Eq)
 enum GuardKind { Truth, TypeOf, Instance, HasKey, Equals, Nullish }
 
+@derive(Copy)
 struct Guard {
     kind: GuardKind,
     positive: bool,
-    key: str = "",
-    value: Ty,
+    key: Name = NO_NAME,
+    value: TyId = TY_ANY,
 }
 
-fn narrowed(value: Ty, guard: Guard) -> Ty {
-    if value.kind == .Union {
+fn TyPool.narrowed(mut pool: TyPool, value: TyId, guard: Guard) -> TyId {
+    let kind = pool.kind(value)
+    if kind == .Union {
         let result = ty(.Union)
-        for part in value.parts { result.include(narrowed(part, guard)) }
-        return collapse(move result)
+        for i in 0..pool.arity(value) {
+            let part = pool.narrowed(pool.part(value, i), guard)
+            pool.include(mut result, part)
+        }
+        return pool.collapse(move result)
     }
     let yes = guard.positive
-    if guard.kind == .Truth { return truth_part(value, yes) }
+    if guard.kind == .Truth { return pool.truth_part(value, yes) }
     if guard.kind == .Nullish {
-        if value.kind is .Unknown | .Any && yes { return either(ty(.Null), ty(.Undefined)) }
-        if value.is_nullish() == yes { return value.clone() }
-        return ty(.Never)
+        if kind is .Unknown | .Any && yes { return pool.either(TY_NULL, TY_UNDEFINED) }
+        return if kind.is_nullish() == yes { value } else { TY_NEVER }
     }
     if guard.kind == .HasKey {
-        if value.field(guard.key) is .Some(field) {
-            if yes || field.flags.optional { return value.clone() }
-        } else if !yes || value.index_type(false).is_some() { return value.clone() }
-        else if value.kind is .Any | .Unknown || (value.kind == .Object && value.fields.is_empty()) {
+        if pool.get(value).field(guard.key) is .Some(field) {
+            if yes || field.flags.optional { return value }
+        } else if !yes || pool.get(value).index_type(false).is_some() { return value }
+        else if kind is .Any | .Unknown || (kind == .Object && pool.get(value).fields.is_empty()) {
             let extended = ty(.Object)
-            extended.with_field(guard.key, ty(.Unknown))
-            return move extended
+            extended.with_field(guard.key, TY_UNKNOWN)
+            return pool.alloc(move extended)
         }
-        return ty(.Never)
+        return TY_NEVER
     }
-    if value.kind is .Any | .Unknown {
-        if yes { return guard.value.clone() }
-        return value.clone()
-    }
+    if kind is .Any | .Unknown { return if yes { guard.value } else { value } }
     let matched = if guard.kind == .TypeOf {
-        if guard.key == "object" { value.kind is .Object | .Tuple | .Array | .Null | .Intersection | .Promise }
-        else { value.base() == guard.value.kind }
+        if guard.key == NAME_OBJECT { kind is .Object | .Tuple | .Array | .Null | .Intersection | .Promise }
+        else { pool.base(value) == pool.kind(guard.value) }
     } else if guard.kind == .Instance {
-        if value.target.is_some() && guard.value.target.is_some() { value.target == guard.value.target }
-        else { value.name == guard.value.name || assignable(value, guard.value, true) }
-    } else { assignable(value, guard.value, true) }
-    if matched == yes { return value.clone() }
-    if yes && guard.kind == .Equals && assignable(guard.value, value, true) { return guard.value.clone() }
-    ty(.Never)
+        let class = pool.get(guard.value).target
+        if pool.get(value).target.is_some() && class.is_some() { pool.get(value).target == class }
+        else { pool.get(value).name == pool.get(guard.value).name || pool.assignable(value, guard.value, true) }
+    } else { pool.assignable(value, guard.value, true) }
+    if matched == yes { return value }
+    if yes && guard.kind == .Equals && pool.assignable(guard.value, value, true) { return guard.value }
+    TY_NEVER
 }
 
-fn narrow_member(value: Ty, name: str, guard: Guard) -> Ty {
-    if value.kind == .Union {
+fn TyPool.narrow_member(mut pool: TyPool, value: TyId, name: Name, guard: Guard) -> TyId {
+    if pool.kind(value) == .Union {
         let result = ty(.Union)
-        for part in value.parts { result.include(narrow_member(part, name, guard)) }
-        return collapse(move result)
+        for i in 0..pool.arity(value) {
+            let part = pool.narrow_member(pool.part(value, i), name, guard)
+            pool.include(mut result, part)
+        }
+        return pool.collapse(move result)
     }
-    let .Some(prop) = value.property(name, true) else { return value.clone() }
-    let filtered = narrowed(prop, guard)
-    if filtered.kind == .Never { return ty(.Never) }
-    let result = value.clone()
+    let .Some(prop) = pool.property(value, name, true) else { return value }
+    let filtered = pool.narrowed(prop, guard)
+    if filtered == TY_NEVER { return TY_NEVER }
+    let result = pool.get(value).to_owned()
     for field in mut result.fields {
         if field.name == name {
             field.flags.optional = false
-            field.ty = move filtered
+            field.ty = filtered
             break
         }
     }
-    move result
+    pool.alloc(move result)
 }
 
 fn Checker.refine(mut c: Checker, p: Program, subject: Node, guard: Guard) {
@@ -101,22 +111,23 @@ fn Checker.refine(mut c: Checker, p: Program, subject: Node, guard: Guard) {
     if member && subject.children[0].kind != .Identifier { return }
     if !member && subject.kind != .Identifier { return }
     let .Some(key) = p.bindings.lookup(subject.scope_id, base) else { return }
-    let existing = if find_value(c.facts, key) is .Some(found) { move found } else { c.value(p, p.follow(key)) }
-    let value = if member { narrow_member(existing, subject.text, guard) } else { narrowed(existing, guard) }
-    c.facts.push(Fact { key, value: move value })
+    let existing = if find_value(c.facts, key) is .Some(found) { found } else { c.value(p, p.follow(key)) }
+    let value = if member { c.pool.narrow_member(existing, c.pool.intern(subject.text), guard) } else { c.pool.narrowed(existing, guard) }
+    c.facts.push(Fact { key, value })
 }
 
 fn Checker.equality_guard(mut c: Checker, p: Program, subject: Node, literal: Node, positive: bool, op: str) {
     if subject.kind == .Unary && subject.text == "typeof" && literal.kind == .String {
         let name = unquote(literal.text)
         let kind: TypeKind = if name == "object" { .Object } else if name == "function" { .Function } else { primitive(name) ?? .Unknown }
-        c.refine(p, subject.children[0], Guard { kind: .TypeOf, positive, key: move name, value: ty(kind) })
+        let value = c.pool.alloc(ty(kind))
+        c.refine(p, subject.children[0], Guard { kind: .TypeOf, positive, key: c.pool.intern(name), value })
         return
     }
     if !(literal.kind is .String | .Number | .Null | .Boolean | .BigInt) && literal.text != "undefined" { return }
     let value = c.expression(p, literal)
-    let kind: GuardKind = if op.len() == 2 && value.is_nullish() { .Nullish } else { .Equals }
-    c.refine(p, subject, Guard { kind, positive, value: move value })
+    let kind: GuardKind = if op.len() == 2 && c.pool.is_nullish(value) { .Nullish } else { .Equals }
+    c.refine(p, subject, Guard { kind, positive, value })
 }
 
 fn Checker.narrow(mut c: Checker, p: Program, n: Node, truth: bool) {
@@ -129,10 +140,10 @@ fn Checker.narrow(mut c: Checker, p: Program, n: Node, truth: bool) {
             c.narrow(p, a, truth)
             c.narrow(p, b, truth)
         } else if n.text == "in" && a.kind == .String {
-            c.refine(p, b, Guard { kind: .HasKey, positive: truth, key: unquote(a.text), value: any_type() })
+            c.refine(p, b, Guard { kind: .HasKey, positive: truth, key: c.pool.intern(unquote(a.text)) })
         } else if n.text == "instanceof" {
-            let instance = c.expression(p, b).result()
-            c.refine(p, a, Guard { kind: .Instance, positive: truth, value: move instance })
+            let class = c.expression(p, b)
+            c.refine(p, a, Guard { kind: .Instance, positive: truth, value: c.pool.result(class) })
         } else if n.text == "===" || n.text == "!==" || n.text == "==" || n.text == "!=" {
             let positive = truth == (n.text == "===" || n.text == "==")
             c.equality_guard(p, a, b, positive, n.text)
@@ -144,8 +155,8 @@ fn Checker.narrow(mut c: Checker, p: Program, n: Node, truth: bool) {
             let decl = p.decl(p.bindings.symbol(p.follow(key)).sites[0])
             if decl.child(.Annotation) is .Some(ret) && ret.child(.Predicate) is .Some(pred) && !pred.children.is_empty() {
                 let value = c.type_of(p, pred.children[0])
-                c.refine(p, n.children[1], Guard { kind: .Equals, positive: truth, value: move value })
+                c.refine(p, n.children[1], Guard { kind: .Equals, positive: truth, value })
             }
         }
-    } else { c.refine(p, n, Guard { kind: .Truth, positive: truth, value: any_type() }) }
+    } else { c.refine(p, n, Guard { kind: .Truth, positive: truth }) }
 }

@@ -1,11 +1,19 @@
 namespace tsblood
 
-struct Substitution { name: str, value: Ty }
-struct Fact { key: SymbolRef, value: Ty }
-struct ReturnFrame { expected: Ty, inferred: Ty, annotated: bool, is_async: bool }
+@derive(Copy)
+struct Substitution { name: Name, value: TyId }
+@derive(Copy)
+struct Fact { key: SymbolRef, value: TyId }
+// `inferred` is the union of the returned types while it is still being built.
+struct ReturnFrame { expected: TyId, inferred: TyData, annotated: bool, is_async: bool }
 
 struct Checker {
     strict: bool,
+    pool: TyPool,
+    instances: Map<InstanceKey, Resolved> = Map.new<InstanceKey, Resolved>(),
+    values: Map<SymbolRef, Resolved> = Map.new<SymbolRef, Resolved>(),
+    trace: Trace = Trace {},
+    barrier: u64 = 0,
     errors: Vec<Diagnostic> = [],
     type_count: u64 = 0,
     instantiations: u64 = 0,
@@ -15,7 +23,7 @@ struct Checker {
     substitutions: Vec<Substitution> = [],
     facts: Vec<Fact> = [],
     locals: Vec<Fact> = [],
-    receivers: Vec<Ty> = [],
+    receivers: Vec<TyId> = [],
     returns: Vec<ReturnFrame> = [],
     resolving: Vec<SymbolRef> = [],
     expansion_start: u64 = 0,
@@ -25,46 +33,53 @@ struct Checker {
 }
 
 fn Checker.error(mut c: Checker, p: Program, n: Node, code: u64, move message: str) {
+    c.leak()
     let file = p.files[p.file_of(n)]
     if file.declaration && p.options.skip_lib_check { return }
     report(mut c.errors, file.path, n.pos, code, move message)
 }
 
-fn Checker.bind_type(mut c: Checker, name: str, move value: Ty) {
-    c.substitutions.push(Substitution { name: name.clone(), value: move value })
+fn Checker.bind_type(mut c: Checker, name: str, value: TyId) {
+    c.substitutions.push(Substitution { name: c.pool.intern(name), value })
 }
 
-fn Checker.substitution(c: Checker, name: str) -> Option<Ty> {
+fn Checker.substitution(c: Checker, name: Name) -> Option<TyId> {
     let i = c.substitutions.len()
-    while i > 0 {
+    while i > c.barrier {
         i = i - 1
-        if c.substitutions[i].name == name { return .Some(c.substitutions[i].value.clone()) }
+        if c.substitutions[i].name == name { return .Some(c.substitutions[i].value) }
     }
     .None
 }
 
-fn find_value(values: Vec<Fact>, key: SymbolRef) -> Option<Ty> {
+fn find_value(values: Vec<Fact>, key: SymbolRef) -> Option<TyId> {
     let i = values.len()
     while i > 0 {
         i = i - 1
-        if values[i].key == key { return .Some(values[i].value.clone()) }
+        if values[i].key == key { return .Some(values[i].value) }
     }
     .None
 }
 
-fn Checker.remember(mut c: Checker, p: Program, n: Node, move value: Ty) {
+fn Checker.remember(mut c: Checker, p: Program, n: Node, move value: TyId) {
     if p.bindings.lookup(n.scope_id, n.text) is .Some(key) {
-        c.locals.push(Fact { key, value: move value })
+        c.locals.push(Fact { key, value })
     }
 }
 
-fn Checker.mismatch(mut c: Checker, p: Program, n: Node, source: Ty, target: Ty, code: u64) {
-    let actual = if source.is_literal() && !target.is_literal() && target.kind != .Union { source.widen().display() } else { source.display() }
-    let expected = target.display()
-    if code == 2322 && source.kind == .StringLiteral && target.kind == .Union {
-        for choice in target.parts {
-            if choice.kind == .StringLiteral && similar_spelling(source.name, choice.name) {
-                c.error(p, n, 2820, "Type '$actual' is not assignable to type '$expected'. Did you mean '${choice.display()}'?")
+fn Checker.show(c: Checker, t: TyId) -> str { c.pool.display(t) }
+
+fn Checker.mismatch(mut c: Checker, p: Program, n: Node, source: TyId, target: TyId, code: u64) {
+    let choices = c.pool.kind(target) == .Union
+    let shown = if c.pool.is_literal(source) && !c.pool.is_literal(target) && !choices { c.pool.widen(source) } else { source }
+    let actual = c.show(shown)
+    let expected = c.show(target)
+    if code == 2322 && c.pool.kind(source) == .StringLiteral && choices {
+        for i in 0..c.pool.arity(target) {
+            let choice = c.pool.part(target, i)
+            if c.pool.kind(choice) == .StringLiteral &&
+                similar_spelling(c.pool.text(c.pool.get(source).name), c.pool.text(c.pool.get(choice).name)) {
+                c.error(p, n, 2820, "Type '$actual' is not assignable to type '$expected'. Did you mean '${c.show(choice)}'?")
                 return
             }
         }
@@ -77,46 +92,43 @@ fn Checker.mismatch(mut c: Checker, p: Program, n: Node, source: Ty, target: Ty,
     c.error(p, n, code, move message)
 }
 
-fn Ty.recognizes(t: Ty, name: str) -> bool {
-    if t.kind == .Union {
-        for part in t.parts { if part.recognizes(name) { return true } }
-        return false
-    }
-    t.kind is .Any | .Unknown || t.field(name).is_some() || t.index_type(numeric_key(name)).is_some()
-}
-
-fn Checker.compare(mut c: Checker, p: Program, n: Node, source: Ty, target: Ty, code: u64) {
-    if source.fresh && source.kind == .Object && target.kind is .Object | .Union | .Intersection &&
-        (!target.fields.is_empty() || target.kind == .Union) {
-        for field in source.fields {
-            if !recognizes_literal(target, source, field.name) {
+fn Checker.compare(mut c: Checker, p: Program, n: Node, source: TyId, target: TyId, code: u64) {
+    let from = c.pool.kind(source)
+    let to = c.pool.kind(target)
+    let fresh = c.pool.get(source).fresh
+    if fresh && from == .Object && to is .Object | .Union | .Intersection &&
+        (!c.pool.get(target).fields.is_empty() || to == .Union) {
+        for i in 0..c.pool.get(source).fields.len() {
+            let field = c.pool.get(source).fields[i]
+            if !c.pool.recognizes_literal(target, source, field.name) {
                 let at = Node { kind: .Field, pos: field.pos, scope_id: n.scope_id }
-                c.error(p, at, 2353, "Object literal may only specify known properties, and '${field.name}' does not exist in type '${target.display()}'.")
+                c.error(p, at, 2353, "Object literal may only specify known properties, and '${c.pool.text(field.name)}' does not exist in type '${c.show(target)}'.")
                 return
             }
         }
     }
-    if assignable(source, target, c.strict) { return }
-    if target.recursive() && c.recursive_relation(p, source, target, n, 0) { return }
-    if target.kind is .Object | .Intersection && source.kind is .Object | .Intersection {
+    if c.pool.assignable(source, target, c.strict) { return }
+    if c.pool.get(target).recursive && c.recursive_relation(p, source, target, n, 0) { return }
+    if to is .Object | .Intersection && from is .Object | .Intersection {
         let missing: Vec<str> = []
-        for wanted in target.fields {
-            if !wanted.flags.optional && !wanted.index && source.field(wanted.name).is_none() {
-                missing.push(wanted.name.clone())
+        for wanted in c.pool.get(target).fields {
+            if !wanted.flags.optional && !wanted.index && c.pool.get(source).field(wanted.name).is_none() {
+                missing.push(c.pool.text(wanted.name).to_owned())
             }
         }
         if code == 2322 && missing.len() == 1 {
-            c.error(p, n, 2741, "Property '${missing[0]}' is missing in type '${source.display()}' but required in type '${target.display()}'.")
+            c.error(p, n, 2741, "Property '${missing[0]}' is missing in type '${c.show(source)}' but required in type '${c.show(target)}'.")
             return
         }
         if code == 2322 && missing.len() > 1 {
-            c.error(p, n, 2739, "Type '${source.display()}' is missing the following properties from type '${target.display()}': ${std.text.join(missing, ", ")}")
+            c.error(p, n, 2739, "Type '${c.show(source)}' is missing the following properties from type '${c.show(target)}': ${std.text.join(missing, ", ")}")
             return
         }
-        if source.fresh {
-            for field in source.fields {
-                if target.field(field.name) is .Some(wanted) {
-                    if !assignable(field.ty, wanted.ty, c.strict) && !(wanted.flags.optional && field.ty.kind == .Undefined) {
+        if fresh {
+            for i in 0..c.pool.get(source).fields.len() {
+                let field = c.pool.get(source).fields[i]
+                if c.pool.get(target).field(field.name) is .Some(wanted) {
+                    if !c.pool.assignable(field.ty, wanted.ty, c.strict) && !(wanted.flags.optional && field.ty == TY_UNDEFINED) {
                         let at = Node { kind: .Field, pos: field.pos, scope_id: n.scope_id }
                         c.mismatch(p, at, field.ty, wanted.ty, 2322)
                         return
@@ -167,7 +179,7 @@ pub fn check_program(p: Program, mut stats: Stats, mut errors: Vec<Diagnostic>) 
     let allocs = std.perf.heap_allocs()
     let bytes = std.perf.heap_bytes()
     let copies = std.perf.buffer_copies()
-    let c = Checker { strict: p.options.strict }
+    let c = Checker { strict: p.options.strict, pool: TyPool.new() }
     for file in p.files {
         for statement in file.tree.children { c.check_statement(p, statement) }
         c.locals.clear()

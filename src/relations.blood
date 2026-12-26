@@ -1,119 +1,153 @@
 namespace tsblood
 
-// Structural assignability, deliberately recomputed for each relation. The
-// active stack in the type resolver bounds recursive declarations, not a cache.
-pub fn assignable(source: Ty, target: Ty, strict: bool) -> bool {
-    if source.kind == .Never || target.kind is .Any | .Unknown { return true }
-    if target.kind == .Never { return false }
-    if source.kind == .Any { return true }
-    if !strict && source.is_nullish() { return true }
-    if source.kind == .Undefined && target.kind == .Void { return true }
-    if source.kind == .Union {
-        for part in source.parts { if !assignable(part, target, strict) { return false } }
-        return true
-    }
-    if target.kind == .Union {
-        for part in target.parts { if assignable(source, part, strict) { return true } }
-        return false
-    }
-    if target.kind == .Intersection {
-        for part in target.parts { if !assignable(source, part, strict) { return false } }
-        return true
-    }
-    if source.kind == .Intersection {
-        for part in source.parts { if assignable(part, target, strict) { return true } }
-    }
-    if source.kind == .Variable {
-        if target.kind == .Variable && source.name == target.name { return true }
-        return !source.parts.is_empty() && assignable(source.parts[0], target, strict)
-    }
-    if target.kind == .Variable { return false }
-    if source.kind == .Deferred || target.kind == .Deferred {
-        if source.target.is_some() && source.target == target.target { return true }
-        if target.kind == .Deferred { return source.kind == .Object && source.name == target.name }
-        return source.name == target.name
-    }
-    if source.kind == .Unknown { return false }
-    if target.kind == .Object {
-        if source.is_nullish() { return false }
-        if target.name == "object" && source.primitive() { return false }
-        return structural(source, target, strict)
-    }
-    if target.kind == .Array {
-        if source.readonly && !target.readonly { return false }
-        if source.kind == .Tuple {
-            for part in source.parts { if !assignable(part, target.parts[0], strict) { return false } }
-            return true
-        }
-        return source.kind == .Array && assignable(source.parts[0], target.parts[0], strict)
-    }
-    if target.kind == .Tuple {
-        if source.kind != .Tuple || (source.readonly && !target.readonly) { return false }
-        let count = target.parts.len()
-        let required = if target.fields.is_empty() { count } else { target.min_args() }
-        if source.parts.len() < required || (source.parts.len() > count && !target.variadic()) { return false }
-        for i in 0..source.parts.len() {
-            if target.variadic() && i + 1 >= count {
-                if !assignable(source.parts[i], target.parts[count - 1].element(), strict) { return false }
-            } else if !assignable(source.parts[i], target.parts[i], strict) { return false }
-        }
-        return true
-    }
-    if target.kind == .Function {
-        if source.kind != .Function || (source.min_args() > target.fields.len() && !target.variadic()) { return false }
-        for i in 0..std.num.min(source.fields.len(), target.fields.len()) {
-            if source.fields[i].flags.rest || target.fields[i].flags.rest {
-                let from = source.parameter(i)
-                let to = target.parameter(i)
-                if !assignable(to, from, strict) && (strict || !assignable(from, to, strict)) { return false }
-            } else {
-                let from = source.fields[i].ty
-                let to = target.fields[i].ty
-                if !assignable(to, from, strict) && (strict || !assignable(from, to, strict)) { return false }
-            }
-        }
-        return target.parts.is_empty() || target.parts[0].kind == .Void || source.parts.is_empty() ||
-            assignable(source.parts[0], target.parts[0], strict)
-    }
-    if target.kind == .Promise {
-        return source.kind == .Promise && assignable(source.parts[0], target.parts[0], strict)
-    }
-    if target.kind == .Enum {
-        if source.kind == .Enum { return source.target == target.target }
-        if source.kind == .Number && target.base() == .Number { return true }
-        if source.kind == .NumberLiteral {
-            for member in target.parts { if member.same(source) { return true } }
-        }
-        return false
-    }
-    if source.kind == .Enum && source.parts.len() == 1 && target.is_literal() {
-        return assignable(source.parts[0], target, strict)
-    }
-    if target.kind is .Class | .Module { return target.kind == source.kind && target.target == source.target }
-    if target.is_literal() { return source.kind == target.kind && source.name == target.name }
-    source.base() == target.kind
+fn TypeKind.structured(k: TypeKind) -> bool {
+    k is .Object | .Union | .Intersection | .Function | .Tuple | .Array | .Promise
 }
 
-fn structural(source: Ty, target: Ty, strict: bool) -> bool {
-    for want in target.fields {
+// Structural assignability. Pooled types are immutable and acyclic, so the
+// answer for a pair of handles never changes and needs no assumptions about
+// comparisons in progress. Only pairs with structure on both sides are stored.
+fn TyPool.assignable(mut pool: TyPool, source: TyId, target: TyId, strict: bool) -> bool {
+    if source == target { return true }
+    let from = pool.kind(source)
+    let to = pool.kind(target)
+    if from == .Never || to is .Any | .Unknown { return true }
+    if to == .Never { return false }
+    if from == .Any { return true }
+    if !strict && from.is_nullish() { return true }
+    if from == .Undefined && to == .Void { return true }
+    if !from.structured() || !to.structured() { return pool.relate(source, target, strict) }
+    let key = (source.id.to_u64() << 33) | (target.id.to_u64() << 1) | (if strict { 1u64 } else { 0u64 })
+    if pool.relations.lookup(key) is .Some(known) { return known }
+    let answer = pool.relate(source, target, strict)
+    pool.relations.insert(key, answer)
+    answer
+}
+
+priv fn TyPool.relate(mut pool: TyPool, source: TyId, target: TyId, strict: bool) -> bool {
+    let from = pool.kind(source)
+    let to = pool.kind(target)
+    if from == .Union {
+        for i in 0..pool.arity(source) { if !pool.assignable(pool.part(source, i), target, strict) { return false } }
+        return true
+    }
+    if to == .Union {
+        for i in 0..pool.arity(target) { if pool.assignable(source, pool.part(target, i), strict) { return true } }
+        return false
+    }
+    if to == .Intersection {
+        for i in 0..pool.arity(target) { if !pool.assignable(source, pool.part(target, i), strict) { return false } }
+        return true
+    }
+    if from == .Intersection {
+        for i in 0..pool.arity(source) { if pool.assignable(pool.part(source, i), target, strict) { return true } }
+    }
+    let same_name = pool.get(source).name == pool.get(target).name
+    let same_target = pool.get(source).target == pool.get(target).target
+    if from == .Variable {
+        if to == .Variable && same_name { return true }
+        return pool.arity(source) > 0 && pool.assignable(pool.part(source, 0), target, strict)
+    }
+    if to == .Variable { return false }
+    if from == .Deferred || to == .Deferred {
+        if pool.get(source).target.is_some() && same_target { return true }
+        if to == .Deferred { return from == .Object && same_name }
+        return same_name
+    }
+    if from == .Unknown { return false }
+    if to == .Object {
+        if from.is_nullish() { return false }
+        if pool.get(target).name == NAME_OBJECT && from.primitive() { return false }
+        return pool.structural(source, target, strict)
+    }
+    if to == .Array {
+        if pool.get(source).readonly && !pool.get(target).readonly { return false }
+        let element = pool.part(target, 0)
+        if from == .Tuple {
+            for i in 0..pool.arity(source) { if !pool.assignable(pool.part(source, i), element, strict) { return false } }
+            return true
+        }
+        return from == .Array && pool.assignable(pool.part(source, 0), element, strict)
+    }
+    if to == .Tuple { return pool.relate_tuples(source, target, strict) }
+    if to == .Function { return pool.relate_signatures(source, target, strict) }
+    if to == .Promise {
+        return from == .Promise && pool.assignable(pool.part(source, 0), pool.part(target, 0), strict)
+    }
+    if to == .Enum {
+        if from == .Enum { return same_target }
+        if from == .Number && pool.base(target) == .Number { return true }
+        if from == .NumberLiteral {
+            for member in pool.get(target).parts { if pool.same(member, source) { return true } }
+        }
+        return false
+    }
+    if from == .Enum && pool.arity(source) == 1 && to.is_literal() {
+        return pool.assignable(pool.part(source, 0), target, strict)
+    }
+    if to is .Class | .Module { return to == from && same_target }
+    if to.is_literal() { return from == to && same_name }
+    pool.base(source) == to
+}
+
+priv fn TyPool.relate_tuples(mut pool: TyPool, source: TyId, target: TyId, strict: bool) -> bool {
+    let want = pool.get(target)
+    if pool.kind(source) != .Tuple || (pool.get(source).readonly && !want.readonly) { return false }
+    let count = want.parts.len()
+    let variadic = want.variadic()
+    let required = if want.fields.is_empty() { count } else { want.min_args() }
+    let given = pool.arity(source)
+    if given < required || (given > count && !variadic) { return false }
+    for i in 0..given {
+        let wanted = if variadic && i + 1 >= count { pool.element(pool.part(target, count - 1)) } else { pool.part(target, i) }
+        if !pool.assignable(pool.part(source, i), wanted, strict) { return false }
+    }
+    true
+}
+
+priv fn TyPool.relate_signatures(mut pool: TyPool, source: TyId, target: TyId, strict: bool) -> bool {
+    if pool.kind(source) != .Function { return false }
+    let given = pool.get(source).fields.len()
+    let wanted = pool.get(target).fields.len()
+    if pool.get(source).min_args() > wanted && !pool.get(target).variadic() { return false }
+    for i in 0..std.num.min(given, wanted) {
+        let from = pool.get(source).fields[i]
+        let to = pool.get(target).fields[i]
+        if from.flags.rest || to.flags.rest {
+            from.ty = pool.parameter(source, i)
+            to.ty = pool.parameter(target, i)
+        }
+        if !pool.assignable(to.ty, from.ty, strict) && (strict || !pool.assignable(from.ty, to.ty, strict)) { return false }
+    }
+    pool.arity(target) == 0 || pool.kind(pool.part(target, 0)) == .Void || pool.arity(source) == 0 ||
+        pool.assignable(pool.part(source, 0), pool.part(target, 0), strict)
+}
+
+priv fn TyPool.structural(mut pool: TyPool, source: TyId, target: TyId, strict: bool) -> bool {
+    let from = pool.kind(source)
+    for i in 0..pool.get(target).fields.len() {
+        let want = pool.get(target).fields[i]
         if want.index {
-            if source.index_type(want.name == "number") is .Some(idx) {
-                if !assignable(idx.ty, want.ty, strict) { return false }
+            if pool.get(source).index_type(want.name == NAME_NUMBER) is .Some(idx) {
+                if !pool.assignable(idx.ty, want.ty, strict) { return false }
             }
-            for have in source.fields {
-                if have.index || (want.name == "number" && !numeric_key(have.name)) { continue }
-                if !assignable(have.ty, want.ty, strict) { return false }
+            for j in 0..pool.get(source).fields.len() {
+                let have = pool.get(source).fields[j]
+                if have.index || (want.name == NAME_NUMBER && !numeric_key(pool.text(have.name))) { continue }
+                if !pool.assignable(have.ty, want.ty, strict) { return false }
             }
             continue
         }
-        if source.field(want.name) is .Some(have) {
+        if pool.get(source).field(want.name) is .Some(have) {
             if have.flags.optional && !want.flags.optional { return false }
             if (have.flags.visibility != .Public || want.flags.visibility != .Public) && have.owner != want.owner { return false }
-            if !assignable(have.ty, want.ty, strict) {
-                if !want.flags.optional || !assignable(have.ty, either(want.ty.clone(), ty(.Undefined)), strict) { return false }
+            if !pool.assignable(have.ty, want.ty, strict) {
+                if !want.flags.optional { return false }
+                let widened = pool.either(want.ty, TY_UNDEFINED)
+                if !pool.assignable(have.ty, widened, strict) { return false }
             }
         } else if !want.flags.optional {
-            if want.name == "length" && source.kind is .Array | .Tuple | .String | .StringLiteral && want.ty.kind == .Number { continue }
+            if want.name == NAME_LENGTH && from is .Array | .Tuple | .String | .StringLiteral && pool.kind(want.ty) == .Number { continue }
             return false
         }
     }
@@ -126,143 +160,167 @@ fn numeric_key(key: str) -> bool {
     true
 }
 
-fn Ty.property(t: Ty, name: str, strict: bool) -> Option<Ty> {
-    if t.kind == .Any { return .Some(any_type()) }
-    if t.kind == .Variable && !t.parts.is_empty() { return t.parts[0].property(name, strict) }
-    if t.kind == .Union {
+fn TyPool.property(mut pool: TyPool, t: TyId, name: Name, strict: bool) -> Option<TyId> {
+    let kind = pool.kind(t)
+    if kind == .Any { return .Some(TY_ANY) }
+    if kind == .Variable && pool.arity(t) > 0 { return pool.property(pool.part(t, 0), name, strict) }
+    if kind == .Union {
         let combined = ty(.Union)
-        for part in t.parts {
-            if part.is_nullish() && !strict { continue }
-            let .Some(prop) = part.property(name, strict) else { return .None }
-            combined.include(move prop)
+        for i in 0..pool.arity(t) {
+            let part = pool.part(t, i)
+            if pool.is_nullish(part) && !strict { continue }
+            let .Some(prop) = pool.property(part, name, strict) else { return .None }
+            pool.include(mut combined, prop)
         }
-        return .Some(collapse(move combined))
+        return .Some(pool.collapse(move combined))
     }
-    if t.field(name) is .Some(f) {
-        if strict && f.flags.optional { return .Some(either(f.ty.clone(), ty(.Undefined))) }
-        return .Some(f.ty.clone())
+    if pool.get(t).field(name) is .Some(f) {
+        if strict && f.flags.optional { return .Some(pool.either(f.ty, TY_UNDEFINED)) }
+        return .Some(f.ty)
     }
-    if name == "length" && (t.kind is .Array | .Tuple || t.base() == .String) { return .Some(ty(.Number)) }
-    if numeric_key(name) {
-        if t.kind == .Tuple {
-            let i = std.num.parse_u64(name) ?? t.parts.len()
-            if i < t.parts.len() { return .Some(t.parts[i].clone()) }
+    let text = pool.base(t) == .String
+    if name == NAME_LENGTH && (kind is .Array | .Tuple || text) { return .Some(TY_NUMBER) }
+    let numeric = numeric_key(pool.text(name))
+    if numeric {
+        if kind == .Tuple {
+            let i = std.num.parse_u64(pool.text(name)) ?? pool.arity(t)
+            if i < pool.arity(t) { return .Some(pool.part(t, i)) }
             return .None
         }
-        if t.kind == .Array || t.base() == .String { return .Some(t.element()) }
+        if kind == .Array || text { return .Some(pool.element(t)) }
     }
-    if t.index_type(numeric_key(name)) is .Some(idx) { return .Some(idx.ty.clone()) }
+    if pool.get(t).index_type(numeric) is .Some(idx) { return .Some(idx.ty) }
     .None
 }
 
-fn Ty.keys(t: Ty) -> Ty {
-    if t.kind == .Variable && !t.parts.is_empty() { return t.parts[0].keys() }
+fn TyPool.keys(mut pool: TyPool, t: TyId) -> TyId {
+    let kind = pool.kind(t)
+    if kind == .Variable && pool.arity(t) > 0 { return pool.keys(pool.part(t, 0)) }
     let result = ty(.Union)
-    if t.kind == .Any {
-        result.include(ty(.String))
-        result.include(ty(.Number))
-        result.include(ty(.Symbol))
-    } else if t.kind == .Union && !t.parts.is_empty() {
-        for f in t.parts[0].fields {
-            if t.property(f.name, true).is_some() { result.include(string_literal(f.name)) }
+    if kind == .Any {
+        result.parts = [TY_STRING, TY_NUMBER, TY_SYMBOL]
+    } else if kind == .Union && pool.arity(t) > 0 {
+        let first = pool.part(t, 0)
+        for i in 0..pool.get(first).fields.len() {
+            let name = pool.get(first).fields[i].name
+            if pool.property(t, name, true).is_some() {
+                let key = pool.alloc(TyData { kind: .StringLiteral, name })
+                pool.include(mut result, key)
+            }
         }
     } else {
-        for f in t.fields {
+        for i in 0..pool.get(t).fields.len() {
+            let f = pool.get(t).fields[i]
             if f.flags.visibility != .Public { continue }
             if f.index {
-                if f.name == "string" { result.include(ty(.String)) }
-                result.include(ty(.Number))
-            } else { result.include(string_literal(f.name)) }
+                if f.name == NAME_STRING { pool.include(mut result, TY_STRING) }
+                pool.include(mut result, TY_NUMBER)
+            } else {
+                let key = pool.alloc(TyData { kind: .StringLiteral, name: f.name })
+                pool.include(mut result, key)
+            }
         }
-        if t.kind is .Tuple | .Array {
-            result.include(ty(.Number))
-            result.include(string_literal("length"))
+        if kind is .Tuple | .Array {
+            pool.include(mut result, TY_NUMBER)
+            let key = pool.string_literal("length")
+            pool.include(mut result, key)
         }
     }
-    collapse(move result)
+    pool.collapse(move result)
 }
 
-fn Ty.indexed(t: Ty, key: Ty, strict: bool) -> Option<Ty> {
-    if key.kind == .Never { return .Some(ty(.Never)) }
-    if key.kind == .Union {
+fn TyPool.indexed(mut pool: TyPool, t: TyId, key: TyId, strict: bool) -> Option<TyId> {
+    let by = pool.kind(key)
+    let kind = pool.kind(t)
+    if by == .Never { return .Some(TY_NEVER) }
+    if by == .Union {
         let combined = ty(.Union)
-        for k in key.parts {
-            let .Some(prop) = t.indexed(k, strict) else { return .None }
-            combined.include(move prop)
+        for i in 0..pool.arity(key) {
+            let .Some(prop) = pool.indexed(t, pool.part(key, i), strict) else { return .None }
+            pool.include(mut combined, prop)
         }
-        return .Some(collapse(move combined))
+        return .Some(pool.collapse(move combined))
     }
-    if key.is_literal() { return t.property(key.name, strict) }
-    if key.kind == .Number && (t.kind is .Array | .Tuple || t.base() == .String) { return .Some(t.element()) }
-    if t.kind == .Any || key.kind == .Any || t.kind == .Variable || key.kind == .Variable { return .Some(any_type()) }
-    if t.index_type(key.kind == .Number) is .Some(f) { return .Some(f.ty.clone()) }
+    if by.is_literal() {
+        let name = pool.get(key).name
+        return pool.property(t, name, strict)
+    }
+    if by == .Number && (kind is .Array | .Tuple || pool.base(t) == .String) { return .Some(pool.element(t)) }
+    if kind is .Any | .Variable || by is .Any | .Variable { return .Some(TY_ANY) }
+    if pool.get(t).index_type(by == .Number) is .Some(f) { return .Some(f.ty) }
     .None
 }
 
-fn Ty.contains_key(t: Ty, name: str) -> bool {
-    if t.kind == .Union {
-        for item in t.parts { if item.contains_key(name) { return true } }
+fn TyPool.contains_key(pool: TyPool, t: TyId, name: Name) -> bool {
+    let kind = pool.kind(t)
+    if kind == .Union {
+        for item in pool.get(t).parts { if pool.contains_key(item, name) { return true } }
         return false
     }
-    t.kind is .String | .Any || (t.kind == .Number && numeric_key(name)) || (t.is_literal() && t.name == name)
+    kind is .String | .Any || (kind == .Number && numeric_key(pool.text(name))) || (kind.is_literal() && pool.get(t).name == name)
 }
 
-fn compatible_tag(candidate: Ty, literal: Ty) -> bool {
-    for f in candidate.fields {
-        if !f.ty.is_literal() { continue }
-        if literal.field(f.name) is .Some(actual) && actual.ty.is_literal() && !actual.ty.same(f.ty) { return false }
+fn TyPool.recognizes(pool: TyPool, t: TyId, name: Name) -> bool {
+    let kind = pool.kind(t)
+    if kind == .Union {
+        for part in pool.get(t).parts { if pool.recognizes(part, name) { return true } }
+        return false
+    }
+    kind is .Any | .Unknown || pool.get(t).field(name).is_some() || pool.get(t).index_type(numeric_key(pool.text(name))).is_some()
+}
+
+fn TyPool.compatible_tag(pool: TyPool, candidate: TyId, literal: TyId) -> bool {
+    for f in pool.get(candidate).fields {
+        if !pool.is_literal(f.ty) { continue }
+        if pool.get(literal).field(f.name) is .Some(actual) && pool.is_literal(actual.ty) && !pool.same(actual.ty, f.ty) { return false }
     }
     true
 }
 
-fn recognizes_literal(target: Ty, literal: Ty, name: str) -> bool {
-    if target.kind != .Union { return target.recognizes(name) }
+fn TyPool.recognizes_literal(pool: TyPool, target: TyId, literal: TyId, name: Name) -> bool {
+    if pool.kind(target) != .Union { return pool.recognizes(target, name) }
     let has_variant = false
-    for part in target.parts {
-        if compatible_tag(part, literal) {
+    for part in pool.get(target).parts {
+        if pool.compatible_tag(part, literal) {
             has_variant = true
-            if part.recognizes(name) { return true }
+            if pool.recognizes(part, name) { return true }
         }
     }
-    !has_variant && target.recognizes(name)
-}
-
-fn Ty.recursive(t: Ty) -> bool {
-    if t.kind == .Deferred { return true }
-    for part in t.parts { if part.recursive() { return true } }
-    for field in t.fields { if field.ty.recursive() { return true } }
-    false
+    !has_variant && pool.recognizes(target, name)
 }
 
 // Unfold a recursive reference only along the finite source value being
 // compared. In particular a recursive binary tree must not expand both
 // branches speculatively at every level.
-fn Checker.recursive_relation(mut c: Checker, p: Program, source: Ty, target: Ty, at: Node, depth: u64) -> bool {
-    if assignable(source, target, c.strict) { return true }
+fn Checker.recursive_relation(mut c: Checker, p: Program, source: TyId, target: TyId, at: Node, depth: u64) -> bool {
+    if c.pool.assignable(source, target, c.strict) { return true }
     if depth >= 64 { return false }
-    if source.kind == .Union {
-        for item in source.parts {
-            if !c.recursive_relation(p, item, target, at, depth + 1) { return false }
+    let from = c.pool.kind(source)
+    let to = c.pool.kind(target)
+    if from == .Union {
+        for i in 0..c.pool.arity(source) {
+            if !c.recursive_relation(p, c.pool.part(source, i), target, at, depth + 1) { return false }
         }
         return true
     }
-    if target.kind == .Union {
-        for item in target.parts {
-            if c.recursive_relation(p, source, item, at, depth + 1) { return true }
+    if to == .Union {
+        for i in 0..c.pool.arity(target) {
+            if c.recursive_relation(p, source, c.pool.part(target, i), at, depth + 1) { return true }
         }
         return false
     }
-    if target.kind == .Deferred && target.target.is_some() {
-        let expanded = c.demand(p, target.clone(), at)
-        if expanded.kind == .Deferred { return false }
+    if to == .Deferred && c.pool.get(target).target.is_some() {
+        let expanded = c.demand(p, target, at)
+        if c.pool.kind(expanded) == .Deferred { return false }
         return c.recursive_relation(p, source, expanded, at, depth + 1)
     }
-    if target.kind == .Array && source.kind == .Array {
-        return c.recursive_relation(p, source.parts[0], target.parts[0], at, depth + 1)
+    if to == .Array && from == .Array {
+        return c.recursive_relation(p, c.pool.part(source, 0), c.pool.part(target, 0), at, depth + 1)
     }
-    if target.kind == .Object && source.kind == .Object {
-        for required in target.fields {
-            if source.field(required.name) is .Some(given) {
+    if to == .Object && from == .Object {
+        for i in 0..c.pool.get(target).fields.len() {
+            let required = c.pool.get(target).fields[i]
+            if c.pool.get(source).field(required.name) is .Some(given) {
                 if !c.recursive_relation(p, given.ty, required.ty, at, depth + 1) { return false }
             } else if !required.flags.optional { return false }
         }

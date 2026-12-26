@@ -1,0 +1,135 @@
+namespace tsblood
+
+// Types live in one flat, append-only pool per checker and refer to each other
+// by index. A handle is four bytes, so passing, storing and caching a type never
+// copies its structure. Pooled types are immutable: building or changing one
+// means filling an owned TyData and handing it to `alloc`, which returns the
+// existing handle when an identical type is already present.
+@derive(Copy, Eq, Hash)
+pub struct TyId { id: u32 }
+
+// Property and type names are interned as well, so comparing them is comparing
+// integers and a field is plain data.
+@derive(Copy, Eq, Hash)
+pub struct Name { id: u32 }
+
+const TY_ANY: TyId = TyId { id: 0 }
+const TY_UNKNOWN: TyId = TyId { id: 1 }
+const TY_NEVER: TyId = TyId { id: 2 }
+const TY_VOID: TyId = TyId { id: 3 }
+const TY_UNDEFINED: TyId = TyId { id: 4 }
+const TY_NULL: TyId = TyId { id: 5 }
+const TY_STRING: TyId = TyId { id: 6 }
+const TY_NUMBER: TyId = TyId { id: 7 }
+const TY_BOOLEAN: TyId = TyId { id: 8 }
+const TY_BIGINT: TyId = TyId { id: 9 }
+const TY_SYMBOL: TyId = TyId { id: 10 }
+
+const NO_NAME: Name = Name { id: 0 }
+const NAME_LENGTH: Name = Name { id: 1 }
+const NAME_STRING: Name = Name { id: 2 }
+const NAME_SYMBOL: Name = Name { id: 3 }
+const NAME_NUMBER: Name = Name { id: 4 }
+const NAME_OBJECT: Name = Name { id: 5 }
+
+struct TyPool {
+    types: Vec<TyData> = [],
+    names: Map<str, Name> = Map.new<str, Name>(),
+    interned: Map<u64, TyId> = Map.new<u64, TyId>(),
+    relations: Map<u64, bool> = Map.new<u64, bool>(),
+}
+
+fn TyPool.new() -> TyPool {
+    let pool = TyPool {}
+    // The order fixes the TY_* and NAME_* handles above.
+    for kind in [TypeKind.Any, .Unknown, .Never, .Void, .Undefined, .Null, .String, .Number, .Boolean, .BigInt, .Symbol] {
+        let _ = pool.alloc(ty(kind))
+    }
+    for text in ["", "length", "string", "symbol", "number", "object"] { let _ = pool.intern(text) }
+    move pool
+}
+
+fn TyPool.get(pool: TyPool, t: TyId) -> view TyData from { pool } { pool.types[t.id] }
+fn TyPool.kind(pool: TyPool, t: TyId) -> TypeKind { pool.types[t.id].kind }
+fn TyPool.part(pool: TyPool, t: TyId, i: u64) -> TyId { pool.types[t.id].parts[i] }
+fn TyPool.arity(pool: TyPool, t: TyId) -> u64 { pool.types[t.id].parts.len() }
+fn TyPool.text(pool: TyPool, name: Name) -> view str from { pool } { pool.names.keys_view()[name.id] }
+
+fn TyPool.intern(mut pool: TyPool, text: str) -> Name {
+    if pool.names.lookup(text) is .Some(name) { return name }
+    let name = Name { id: pool.names.len().to_u32() }
+    pool.names.insert(text.clone(), name)
+    name
+}
+
+@overflow(wrap)
+fn mix(a: u64, b: u64) -> u64 {
+    let h = (a ^ b) * 0x9E3779B97F4A7C15
+    h ^ (h >> 32)
+}
+
+fn target_hash(target: Option<SymbolRef>) -> u64 {
+    if target is .Some(key) { mix(key.scope_id + 1, key.index) } else { 0 }
+}
+
+fn TyPool.alloc(mut pool: TyPool, move data: TyData) -> TyId {
+    // `shape` covers exactly what `same` compares; `exact` adds the rest.
+    let shape = mix(mix(data.kind.hash(), data.name.id.to_u64()), target_hash(data.target))
+    shape = mix(shape, data.parts.len() * 2 + (if data.readonly { 1u64 } else { 0u64 }))
+    let exact = if data.fresh { 1u64 } else { 0u64 }
+    let recursive = data.kind == .Deferred
+    let generic = data.kind == .Variable
+    for part in data.parts {
+        let inner = pool.types[part.id]
+        shape = mix(shape, inner.shape)
+        exact = mix(exact, part.id.to_u64())
+        recursive = recursive || inner.recursive
+        generic = generic || inner.generic
+    }
+    for field in data.fields {
+        let inner = pool.types[field.ty.id]
+        let bits = (if field.flags.optional { 1u64 } else { 0u64 }) + (if field.flags.readonly { 2u64 } else { 0u64 })
+        shape = mix(mix(shape, inner.shape), field.name.id.to_u64() * 4 + bits)
+        exact = mix(mix(exact, field.ty.id.to_u64()), field.pos.offset)
+        recursive = recursive || inner.recursive
+        generic = generic || inner.generic
+    }
+    data.shape = shape
+    data.recursive = recursive
+    data.generic = generic
+    let hash = mix(shape, exact)
+    // Different types with one hash are merely not shared.
+    if pool.interned.lookup(hash) is .Some(known) && pool.types[known.id].identical(data) { return known }
+    let id = TyId { id: pool.types.len().to_u32() }
+    pool.types.push(move data)
+    pool.interned.insert(hash, id)
+    id
+}
+
+fn TyPool.unary(mut pool: TyPool, kind: TypeKind, element: TyId) -> TyId {
+    pool.alloc(TyData { kind, parts: [element] })
+}
+
+fn TyPool.object(mut pool: TyPool, text: str) -> TyId {
+    let name = pool.intern(text)
+    pool.alloc(TyData { kind: .Object, name })
+}
+
+fn TyPool.variable(mut pool: TyPool, text: str) -> TyId {
+    let name = pool.intern(text)
+    pool.alloc(TyData { kind: .Variable, name })
+}
+
+// An argument list is keyed by the tuple of its members.
+fn TyPool.list(mut pool: TyPool, parts: Vec<TyId>) -> TyId {
+    if parts.is_empty() { return TY_NEVER }
+    pool.alloc(TyData { kind: .Tuple, parts: parts.clone() })
+}
+
+// Object literals are fresh only where they are written.
+fn TyPool.regular(mut pool: TyPool, t: TyId) -> TyId {
+    if !pool.get(t).fresh { return t }
+    let data = pool.get(t).to_owned()
+    data.fresh = false
+    pool.alloc(move data)
+}

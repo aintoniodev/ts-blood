@@ -26,7 +26,7 @@ pub enum Kind {
 @derive(Copy, Eq)
 pub enum Visibility { Public, Private, Protected }
 
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct Modifiers {
     exported: bool = false,
     is_default: bool = false,

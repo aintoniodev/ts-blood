@@ -66,14 +66,17 @@ tests/conformance/assignment.ts(1,14): error TS2322: Type 'string' is not assign
 | Load and resolve | `src/project.blood` and `src/driver.blood` enumerate project inputs, load imports outside the root set, and record file-to-file dependency edges. |
 | Bind | `src/binder.blood` records lexical scopes, declaration paths, merged interfaces/namespaces, imported names, exports and flow markers. |
 | Check | `src/checker.blood`, `src/statements.blood`, `src/expressions.blood`, `src/values.blood`, `src/functions.blood`, `src/flow.blood` and `src/jsx.blood` check declarations, calls, contextual expressions and narrowed branches. |
-| Types | `src/types.blood`, `src/relations.blood`, `src/type_resolution.blood` and `src/type_operators.blood` implement structural relations, generic substitutions, literal/union/intersection types, tuples, mapped and conditional types, indexed access and utility types. |
+| Types | `src/type_pool.blood`, `src/type_cache.blood`, `src/types.blood`, `src/relations.blood`, `src/type_resolution.blood` and `src/type_operators.blood` implement structural relations, generic substitutions, literal/union/intersection types, tuples, mapped and conditional types, indexed access and utility types. |
 | Report and emit | `src/diagnostics.blood` formats diagnostics. `src/emitter.blood` applies source edits, removes type-only bindings, and lowers runtime enums, namespaces and constructor parameter properties. |
 
-Names and type structures are owned, scopes use linear lookup, and relations
-and key sets are computed recursively without persistent caches. Named edges
-bound recursive expansion. Declaration files are scanned, parsed, bound and
+Types live in a flat, append-only pool owned by the checker. They refer to each
+other through 4-byte `TyId` handles and share interned names, and identical types
+get one handle. Structural relations, module-level symbol types and generic
+instantiations are cached by handle; a type whose resolution depended on an
+active cycle, flow state, a receiver or an error is resolved again. Scopes use
+linear lookup and named edges bound recursive expansion. Declaration files are scanned, parsed, bound and
 visited even with `--skipLibCheck`; that flag suppresses their semantic
-diagnostics. There is no SIMD scanner, type interning arena, sharding, or
+diagnostics. There is no SIMD scanner, sharding, or
 parallel checker in this baseline.
 
 ## Verification
