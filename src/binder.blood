@@ -20,7 +20,7 @@ pub struct Symbol {
     namespace_exports: Option<u64> = .None,
 }
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, Hash)
 pub struct SymbolRef { scope_id: u64, index: u64 }
 
 pub struct Scope {

@@ -27,22 +27,24 @@ test "compiler diagnostics have one-based locations and tsc text" {
 }
 
 test "normalization eliminates never and subtypes regardless of order" {
-    let a = either(literal_type("1"), ty(.Number))
-    let b = either(ty(.Number), literal_type("2"))
-    assert a.same(b)
-    assert a.kind == .Number
-    assert either(ty(.Never), ty(.Boolean)).kind == .Boolean
-    assert either(literal_type("true"), literal_type("false")).kind == .Boolean
-    assert intersect(ty(.String), ty(.Number)).kind == .Never
+    let pool = TyPool.new()
+    let one = pool.literal("1")
+    let two = pool.literal("2")
+    assert pool.either(one, TY_NUMBER) == TY_NUMBER
+    assert pool.either(TY_NUMBER, two) == TY_NUMBER
+    assert pool.either(TY_NEVER, TY_BOOLEAN) == TY_BOOLEAN
+    assert pool.either(pool.literal("true"), pool.literal("false")) == TY_BOOLEAN
+    assert pool.intersect(TY_STRING, TY_NUMBER) == TY_NEVER
 }
 
 test "unknown is not any; null and undefined respect strictness" {
-    assert !assignable(ty(.Unknown), ty(.Number), true)
-    assert assignable(ty(.Number), ty(.Unknown), true)
-    assert assignable(any_type(), ty(.Number), true)
-    assert !assignable(ty(.Null), ty(.String), true)
-    assert assignable(ty(.Null), ty(.String), false)
-    assert assignable(ty(.Undefined), ty(.Void), true)
+    let pool = TyPool.new()
+    assert !pool.assignable(TY_UNKNOWN, TY_NUMBER, true)
+    assert pool.assignable(TY_NUMBER, TY_UNKNOWN, true)
+    assert pool.assignable(TY_ANY, TY_NUMBER, true)
+    assert !pool.assignable(TY_NULL, TY_STRING, true)
+    assert pool.assignable(TY_NULL, TY_STRING, false)
+    assert pool.assignable(TY_UNDEFINED, TY_VOID, true)
 }
 
 test "object freshness differs from ordinary structural assignability" {

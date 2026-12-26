@@ -1,286 +1,79 @@
 namespace tsblood
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, Hash)
 pub enum TypeKind {
     Any, Unknown, Never, Void, Undefined, Null, String, Number, Boolean, BigInt, Symbol,
     StringLiteral, NumberLiteral, BooleanLiteral, BigIntLiteral,
     Object, Union, Intersection, Array, Tuple, Function, Promise, Variable, Deferred, Module, Class, Enum,
 }
 
-// Ordinary owned types. A function stores parameters in fields and the result
-// in parts[0]; a structured reference carries its instantiated type arguments.
-// A Deferred edge closes a recursive reference without building an infinite tree.
-pub struct Ty {
+// One node of the type graph; edges are handles into the TyPool. A function
+// stores parameters in fields and the result in parts[0]; a structured reference
+// carries its instantiated type arguments. A Deferred edge closes a recursive
+// reference, which keeps the graph acyclic.
+pub struct TyData {
     kind: TypeKind,
-    name: str = "",
-    parts: Vec<Ty> = [],
-    fields: Vec<Field> = [],
+    name: Name = NO_NAME,
+    parts: Vec<TyId> = [],
+    fields: Vec<FieldData> = [],
     target: Option<SymbolRef> = .None,
     readonly: bool = false,
     fresh: bool = false,
+    recursive: bool = false,   // reaches a Deferred edge; set by alloc
+    generic: bool = false,     // reaches a Variable; set by alloc
+    shape: u64 = 0,            // hash of what `same` compares; set by alloc
 }
 
-pub struct Field {
-    name: str,
-    ty: Ty,
+@derive(Copy, Eq)
+pub struct FieldData {
+    name: Name,
+    ty: TyId,
     flags: Modifiers = Modifiers {},
     pos: Position = Position {},
     index: bool = false,
-    owner: Option<SymbolRef> = .None,
+    owner: u64 = 0,   // declaring class or interface, see `owner_id`
 }
 
-fn ty(kind: TypeKind) -> Ty { Ty { kind } }
-fn any_type() -> Ty { ty(.Any) }
-
-fn unary_type(kind: TypeKind, move element: Ty) -> Ty {
-    let result = ty(kind)
-    result.parts.push(move element)
-    move result
+fn owner_id(target: Option<SymbolRef>) -> u64 {
+    if target is .Some(key) { ((key.scope_id + 1) << 32) | key.index } else { 0 }
 }
 
-fn Ty.field(t: Ty, name: str) -> Option<view Field> from { t } {
-    for i in 0..t.fields.len() {
-        if t.fields[i].name == name && !t.fields[i].index { return .Some(t.fields[i]) }
+fn ty(kind: TypeKind) -> TyData { TyData { kind } }
+
+fn TyData.field(t: TyData, name: Name) -> Option<FieldData> {
+    for f in t.fields { if f.name == name && !f.index { return .Some(f) } }
+    .None
+}
+
+fn TyData.index_type(t: TyData, numeric: bool) -> Option<FieldData> {
+    for f in t.fields {
+        if f.index && (f.name == NAME_STRING || numeric || f.name == NAME_SYMBOL) { return .Some(f) }
     }
     .None
 }
 
-fn Ty.index_type(t: Ty, numeric: bool) -> Option<view Field> from { t } {
-    for i in 0..t.fields.len() {
-        let f = t.fields[i]
-        if f.index && (f.name == "string" || numeric || f.name == "symbol") { return .Some(t.fields[i]) }
-    }
-    .None
-}
-
-fn Ty.put(mut t: Ty, move field: Field) {
+fn TyData.put(mut t: TyData, field: FieldData) {
     for i in 0..t.fields.len() {
         if t.fields[i].name == field.name && t.fields[i].index == field.index {
-            t.fields[i] = move field
+            t.fields[i] = field
             return
         }
     }
-    t.fields.push(move field)
+    t.fields.push(field)
 }
 
-fn Ty.with_field(mut t: Ty, name: str, move value: Ty) {
-    t.put(Field { name: name.clone(), ty: move value })
+fn TyData.with_field(mut t: TyData, name: Name, value: TyId) { t.put(FieldData { name, ty: value }) }
+
+fn TyData.merge(mut result: TyData, other: TyData) {
+    for field in other.fields { result.put(field) }
 }
 
-fn Ty.is_literal(t: Ty) -> bool {
-    t.kind is .StringLiteral | .NumberLiteral | .BooleanLiteral | .BigIntLiteral
+fn TyData.identical(t: TyData, other: TyData) -> bool {
+    t.shape == other.shape && t.kind == other.kind && t.name == other.name && t.target == other.target &&
+        t.readonly == other.readonly && t.fresh == other.fresh && t.parts == other.parts && t.fields == other.fields
 }
 
-fn Ty.base(t: Ty) -> TypeKind {
-    if t.kind == .Enum && !t.parts.is_empty() {
-        let base = t.parts[0].base()
-        for part in t.parts { if part.base() != base { return .Enum } }
-        return base
-    }
-    match t.kind {
-        .StringLiteral => .String, .NumberLiteral => .Number, .BooleanLiteral => .Boolean,
-        .BigIntLiteral => .BigInt, _ => t.kind,
-    }
-}
-
-fn Ty.widen(t: Ty) -> Ty {
-    if t.is_literal() { return ty(t.base()) }
-    if t.kind == .Union {
-        let result = ty(.Union)
-        for part in t.parts { result.include(part.widen()) }
-        return collapse(move result)
-    }
-    t.clone()
-}
-
-fn Ty.is_nullish(t: Ty) -> bool { t.kind is .Null | .Undefined | .Void }
-
-fn Ty.has_kind(t: Ty, kind: TypeKind) -> bool {
-    if t.kind == kind { return true }
-    if t.kind == .Union {
-        for part in t.parts { if part.kind == kind { return true } }
-    }
-    false
-}
-
-fn Ty.non_nullable(t: Ty) -> Ty {
-    if t.is_nullish() { return ty(.Never) }
-    if t.kind != .Union { return t.clone() }
-    let result = ty(.Union)
-    for part in t.parts { if !part.is_nullish() { result.include(part.clone()) } }
-    collapse(move result)
-}
-
-fn Ty.same(t: Ty, other: Ty) -> bool {
-    if t.kind != other.kind || t.name != other.name || t.readonly != other.readonly { return false }
-    if t.parts.len() != other.parts.len() || t.fields.len() != other.fields.len() { return false }
-    if t.target != other.target { return false }
-    for i in 0..t.parts.len() {
-        if !t.parts[i].same(other.parts[i]) { return false }
-    }
-    for i in 0..t.fields.len() {
-        let a = t.fields[i]
-        let b = other.fields[i]
-        if a.name != b.name || a.flags.optional != b.flags.optional || a.flags.readonly != b.flags.readonly ||
-            !a.ty.same(b.ty) { return false }
-    }
-    true
-}
-
-// Normalize unions during construction: flatten, ignore never, discard
-// duplicates and subsumed literals, and combine false | true into boolean.
-fn Ty.include(mut result: Ty, move member: Ty) {
-    if result.kind != .Union || member.kind == .Never { return }
-    if member.kind == .Union {
-        for item in move member.parts { result.include(move item) }
-        return
-    }
-    if member.kind == .Any {
-        result = any_type()
-        return
-    }
-    if member.kind == .Unknown { result.parts.clear(); result.parts.push(move member); return }
-    let i = 0u64
-    while i < result.parts.len() {
-        if result.parts[i].kind == .Unknown || result.parts[i].same(member) { return }
-        if member.is_literal() && result.parts[i].kind == member.base() { return }
-        if member.kind == .BooleanLiteral && result.parts[i].kind == .BooleanLiteral {
-            result.parts[i] = ty(.Boolean)
-            return
-        }
-        if result.parts[i].is_literal() && result.parts[i].base() == member.kind {
-            let removed = result.parts.swap_remove(i) ?? ty(.Never)
-            if removed.kind == .Never { break }
-        } else { i = i + 1 }
-    }
-    result.parts.push(move member)
-}
-
-fn collapse(move result: Ty) -> Ty {
-    if result.kind != .Union { return move result }
-    if result.parts.len() == 1 { return result.parts.pop() ?? ty(.Never) }
-    if result.parts.is_empty() { return ty(.Never) }
-    move result
-}
-
-fn either(move a: Ty, move b: Ty) -> Ty {
-    let result = ty(.Union)
-    result.include(move a)
-    result.include(move b)
-    collapse(move result)
-}
-
-fn Ty.merge(mut result: Ty, other: Ty) {
-    for field in other.fields { result.put(field.clone()) }
-}
-
-fn intersect(move a: Ty, move b: Ty) -> Ty {
-    if a.kind == .Never || b.kind == .Never { return ty(.Never) }
-    if a.kind == .Any || b.kind == .Any { return any_type() }
-    if a.kind == .Unknown || a.same(b) { return move b }
-    if b.kind == .Unknown { return move a }
-    if a.kind == .Union || b.kind == .Union {
-        let result = ty(.Union)
-        if a.kind == .Union {
-            for part in a.parts { result.include(intersect(part.clone(), b.clone())) }
-        } else {
-            for part in b.parts { result.include(intersect(a.clone(), part.clone())) }
-        }
-        return collapse(move result)
-    }
-    if a.is_literal() && b.kind == a.base() { return move a }
-    if b.is_literal() && a.kind == b.base() { return move b }
-    if a.primitive() && b.primitive() { return ty(.Never) }
-    let result = ty(.Intersection)
-    result.merge(a)
-    for prop in b.fields {
-        let merged = prop.clone()
-        if result.field(prop.name) is .Some(prev) {
-            merged.ty = intersect(prev.ty.clone(), prop.ty.clone())
-            merged.flags.optional = prev.flags.optional && prop.flags.optional
-        }
-        result.put(move merged)
-    }
-    result.parts.push(move a)
-    result.parts.push(move b)
-    move result
-}
-
-fn Ty.primitive(t: Ty) -> bool {
-    t.is_literal() || t.kind is .String | .Number | .Boolean | .BigInt | .Symbol | .Null | .Undefined | .Void
-}
-
-fn Ty.result(t: Ty) -> Ty {
-    if t.parts.is_empty() { return any_type() }
-    t.parts[0].clone()
-}
-
-fn Ty.element(t: Ty) -> Ty {
-    if t.kind == .Variable && !t.parts.is_empty() { return t.parts[0].element() }
-    if t.kind == .Tuple || t.kind == .Union {
-        let result = ty(.Union)
-        for e in t.parts {
-            if t.kind == .Union { result.include(e.element()) } else { result.include(e.clone()) }
-        }
-        return collapse(move result)
-    }
-    if t.base() == .String { return ty(.String) }
-    if t.kind == .Array { return t.result() }
-    if t.index_type(true) is .Some(idx) { return idx.ty.clone() }
-    any_type()
-}
-
-fn string_literal(value: str) -> Ty { Ty { kind: .StringLiteral, name: value.clone() } }
-
-fn literal_type(text: str) -> Ty {
-    if text.starts_with("\"") || text.starts_with("'") || text.starts_with("`") {
-        return string_literal(unquote(text))
-    }
-    if text == "true" || text == "false" { return Ty { kind: .BooleanLiteral, name: text.clone() } }
-    let kind: TypeKind = if text.ends_with("n") { .BigIntLiteral } else { .NumberLiteral }
-    Ty { kind, name: text.replace("_", "") }
-}
-
-fn list_types(parts: Vec<Ty>, separator: str) -> str {
-    let values: Vec<str> = []
-    for item in parts { values.push(item.display()) }
-    std.text.join(values, separator)
-}
-
-fn Ty.display(t: Ty) -> str {
-    if t.kind == .StringLiteral { return std.json.encode(t.name) }
-    if !t.name.is_empty() { return t.name.clone() }
-    match t.kind {
-        .Any => "any", .Unknown => "unknown", .Never => "never", .Void => "void", .Null => "null",
-        .Undefined => "undefined", .String => "string", .Number => "number", .Boolean => "boolean",
-        .BigInt => "bigint", .Symbol => "symbol", .StringLiteral => "\"\"",
-        .NumberLiteral | .BigIntLiteral | .BooleanLiteral | .Variable | .Deferred | .Module | .Enum | .Class => t.name.clone(),
-        .Union => list_types(t.parts, " | "),
-        .Intersection => list_types(t.parts, " & "),
-        .Array => {
-            let prefix = if t.readonly { "readonly " } else { "" }
-            let elem = t.result()
-            if elem.kind is .Union | .Intersection | .Function { "${prefix}(${elem.display()})[]" }
-            else { "${prefix}${elem.display()}[]" }
-        },
-        .Promise => "Promise<${t.result().display()}>",
-        .Tuple => "[${list_types(t.parts, ", ")}]",
-        .Function | .Object => {
-            let fields: Vec<str> = []
-            for f in t.fields {
-                let key = if f.index { "[key: ${f.name}]" } else { f.name.clone() }
-                let ro = if f.flags.readonly { "readonly " } else { "" }
-                let optional = if f.flags.optional { "?" } else { "" }
-                fields.push("$ro$key$optional: ${f.ty.display()}")
-            }
-            if t.kind == .Function { "(${std.text.join(fields, ", ")}) => ${t.result().display()}" }
-            else if fields.is_empty() { "{}" }
-            else { "{ ${std.text.join(fields, "; ")}; }" }
-        },
-    }
-}
-
-fn Ty.min_args(t: Ty) -> u64 {
+fn TyData.min_args(t: TyData) -> u64 {
     let required = 0u64
     for i in 0..t.fields.len() {
         if !t.fields[i].flags.optional && !t.fields[i].flags.rest { required = i + 1 }
@@ -288,10 +81,254 @@ fn Ty.min_args(t: Ty) -> u64 {
     required
 }
 
-fn Ty.variadic(t: Ty) -> bool { !t.fields.is_empty() && t.fields[t.fields.len() - 1].flags.rest }
+fn TyData.variadic(t: TyData) -> bool { !t.fields.is_empty() && t.fields[t.fields.len() - 1].flags.rest }
 
-fn Ty.parameter(t: Ty, i: u64) -> Ty {
-    if t.variadic() && i + 1 >= t.fields.len() { return t.fields[t.fields.len() - 1].ty.element() }
-    if i < t.fields.len() { return t.fields[i].ty.clone() }
-    any_type()
+fn TypeKind.is_literal(k: TypeKind) -> bool {
+    k is .StringLiteral | .NumberLiteral | .BooleanLiteral | .BigIntLiteral
+}
+
+fn TypeKind.is_nullish(k: TypeKind) -> bool { k is .Null | .Undefined | .Void }
+
+fn TypeKind.primitive(k: TypeKind) -> bool {
+    k.is_literal() || k.is_nullish() || k is .String | .Number | .Boolean | .BigInt | .Symbol
+}
+
+fn TyPool.is_literal(pool: TyPool, t: TyId) -> bool { pool.kind(t).is_literal() }
+fn TyPool.is_nullish(pool: TyPool, t: TyId) -> bool { pool.kind(t).is_nullish() }
+fn TyPool.primitive(pool: TyPool, t: TyId) -> bool { pool.kind(t).primitive() }
+
+fn TyPool.base(pool: TyPool, t: TyId) -> TypeKind {
+    let kind = pool.kind(t)
+    if kind == .Enum && pool.arity(t) > 0 {
+        let base = pool.base(pool.part(t, 0))
+        for part in pool.get(t).parts { if pool.base(part) != base { return .Enum } }
+        return base
+    }
+    match kind {
+        .StringLiteral => .String, .NumberLiteral => .Number, .BooleanLiteral => .Boolean,
+        .BigIntLiteral => .BigInt, _ => kind,
+    }
+}
+
+fn widened(literal: TypeKind) -> TyId {
+    match literal {
+        .StringLiteral => TY_STRING, .NumberLiteral => TY_NUMBER, .BooleanLiteral => TY_BOOLEAN, _ => TY_BIGINT,
+    }
+}
+
+fn TyPool.widen(mut pool: TyPool, t: TyId) -> TyId {
+    let kind = pool.kind(t)
+    if kind.is_literal() { return widened(kind) }
+    if kind != .Union { return t }
+    let result = ty(.Union)
+    for i in 0..pool.arity(t) {
+        let part = pool.widen(pool.part(t, i))
+        pool.include(mut result, part)
+    }
+    pool.collapse(move result)
+}
+
+fn TyPool.has_kind(pool: TyPool, t: TyId, kind: TypeKind) -> bool {
+    if pool.kind(t) == kind { return true }
+    if pool.kind(t) == .Union {
+        for part in pool.get(t).parts { if pool.kind(part) == kind { return true } }
+    }
+    false
+}
+
+fn TyPool.non_nullable(mut pool: TyPool, t: TyId) -> TyId {
+    if pool.is_nullish(t) { return TY_NEVER }
+    if pool.kind(t) != .Union { return t }
+    let result = ty(.Union)
+    for part in pool.get(t).parts { if !pool.is_nullish(part) { pool.include(mut result, part) } }
+    pool.collapse(move result)
+}
+
+fn TyPool.same(pool: TyPool, x: TyId, y: TyId) -> bool {
+    if x == y { return true }
+    let t = pool.get(x)
+    let other = pool.get(y)
+    if t.shape != other.shape || t.kind != other.kind || t.name != other.name || t.readonly != other.readonly { return false }
+    if t.parts.len() != other.parts.len() || t.fields.len() != other.fields.len() || t.target != other.target { return false }
+    for i in 0..t.parts.len() {
+        if !pool.same(t.parts[i], other.parts[i]) { return false }
+    }
+    for i in 0..t.fields.len() {
+        let a = t.fields[i]
+        let b = other.fields[i]
+        if a.name != b.name || a.flags.optional != b.flags.optional || a.flags.readonly != b.flags.readonly ||
+            !pool.same(a.ty, b.ty) { return false }
+    }
+    true
+}
+
+// Normalize unions during construction: flatten, ignore never, discard
+// duplicates and subsumed literals, and combine false | true into boolean.
+fn TyPool.include(pool: TyPool, mut result: TyData, member: TyId) {
+    let kind = pool.kind(member)
+    if result.kind != .Union || kind == .Never { return }
+    if kind == .Union {
+        for item in pool.get(member).parts { pool.include(mut result, item) }
+        return
+    }
+    if kind == .Any {
+        result = ty(.Any)
+        return
+    }
+    if kind == .Unknown { result.parts.clear(); result.parts.push(member); return }
+    let literal = kind.is_literal()
+    let i = 0u64
+    while i < result.parts.len() {
+        let present = result.parts[i]
+        let other = pool.kind(present)
+        if other == .Unknown || pool.same(present, member) { return }
+        if literal && other == pool.base(member) { return }
+        if kind == .BooleanLiteral && other == .BooleanLiteral {
+            result.parts[i] = TY_BOOLEAN
+            return
+        }
+        if other.is_literal() && pool.base(present) == kind {
+            let _ = result.parts.swap_remove(i) ?? TY_NEVER
+        } else { i = i + 1 }
+    }
+    result.parts.push(member)
+}
+
+fn TyPool.collapse(mut pool: TyPool, move result: TyData) -> TyId {
+    if result.kind == .Any { return TY_ANY }
+    if result.kind == .Union {
+        if result.parts.is_empty() { return TY_NEVER }
+        if result.parts.len() == 1 { return result.parts[0] }
+    }
+    pool.alloc(move result)
+}
+
+fn TyPool.either(mut pool: TyPool, a: TyId, b: TyId) -> TyId {
+    let result = ty(.Union)
+    pool.include(mut result, a)
+    pool.include(mut result, b)
+    pool.collapse(move result)
+}
+
+fn TyPool.intersect(mut pool: TyPool, a: TyId, b: TyId) -> TyId {
+    let left = pool.kind(a)
+    let right = pool.kind(b)
+    if left == .Never || right == .Never { return TY_NEVER }
+    if left == .Any || right == .Any { return TY_ANY }
+    if left == .Unknown || pool.same(a, b) { return b }
+    if right == .Unknown { return a }
+    if left == .Union || right == .Union {
+        let result = ty(.Union)
+        let whole = if left == .Union { a } else { b }
+        for i in 0..pool.arity(whole) {
+            let part = pool.part(whole, i)
+            let both = if left == .Union { pool.intersect(part, b) } else { pool.intersect(a, part) }
+            pool.include(mut result, both)
+        }
+        return pool.collapse(move result)
+    }
+    if left.is_literal() && right == pool.base(a) { return a }
+    if right.is_literal() && left == pool.base(b) { return b }
+    if left.primitive() && right.primitive() { return TY_NEVER }
+    let result = ty(.Intersection)
+    result.merge(pool.get(a))
+    for i in 0..pool.get(b).fields.len() {
+        let merged = pool.get(b).fields[i]
+        if result.field(merged.name) is .Some(prev) {
+            merged.ty = pool.intersect(prev.ty, merged.ty)
+            merged.flags.optional = prev.flags.optional && merged.flags.optional
+        }
+        result.put(merged)
+    }
+    result.parts.push(a)
+    result.parts.push(b)
+    pool.alloc(move result)
+}
+
+fn TyPool.result(pool: TyPool, t: TyId) -> TyId {
+    if pool.arity(t) == 0 { TY_ANY } else { pool.part(t, 0) }
+}
+
+fn TyPool.element(mut pool: TyPool, t: TyId) -> TyId {
+    let kind = pool.kind(t)
+    if kind == .Variable && pool.arity(t) > 0 { return pool.element(pool.part(t, 0)) }
+    if kind == .Tuple || kind == .Union {
+        let result = ty(.Union)
+        for i in 0..pool.arity(t) {
+            let item = pool.part(t, i)
+            if kind == .Union { item = pool.element(item) }
+            pool.include(mut result, item)
+        }
+        return pool.collapse(move result)
+    }
+    if pool.base(t) == .String { return TY_STRING }
+    if kind == .Array { return pool.result(t) }
+    if pool.get(t).index_type(true) is .Some(idx) { return idx.ty }
+    TY_ANY
+}
+
+fn TyPool.string_literal(mut pool: TyPool, value: str) -> TyId {
+    let name = pool.intern(value)
+    pool.alloc(TyData { kind: .StringLiteral, name })
+}
+
+fn TyPool.literal(mut pool: TyPool, text: str) -> TyId {
+    let first = if text.is_empty() { 0u8 } else { text.byte(0) }
+    if first == 34 || first == 39 || first == 96 { return pool.string_literal(unquote(text)) }
+    let kind: TypeKind = if text == "true" || text == "false" { .BooleanLiteral }
+        else if text.ends_with("n") { .BigIntLiteral } else { .NumberLiteral }
+    let name = if text.contains("_") { pool.intern(text.replace("_", "")) } else { pool.intern(text) }
+    pool.alloc(TyData { kind, name })
+}
+
+fn TyPool.list_types(pool: TyPool, parts: Vec<TyId>, separator: str) -> str {
+    let values: Vec<str> = []
+    for item in parts { values.push(pool.display(item)) }
+    std.text.join(values, separator)
+}
+
+fn TyPool.display(pool: TyPool, id: TyId) -> str {
+    let t = pool.get(id)
+    if t.kind == .StringLiteral { return std.json.encode(pool.text(t.name).to_owned()) }
+    if t.name != NO_NAME { return pool.text(t.name).to_owned() }
+    match t.kind {
+        .Any => "any", .Unknown => "unknown", .Never => "never", .Void => "void", .Null => "null",
+        .Undefined => "undefined", .String => "string", .Number => "number", .Boolean => "boolean",
+        .BigInt => "bigint", .Symbol => "symbol", .StringLiteral => "\"\"",
+        .NumberLiteral | .BigIntLiteral | .BooleanLiteral | .Variable | .Deferred | .Module | .Enum | .Class => "",
+        .Union => pool.list_types(t.parts, " | "),
+        .Intersection => pool.list_types(t.parts, " & "),
+        .Array => {
+            let prefix = if t.readonly { "readonly " } else { "" }
+            let elem = pool.result(id)
+            if pool.kind(elem) is .Union | .Intersection | .Function { "${prefix}(${pool.display(elem)})[]" }
+            else { "${prefix}${pool.display(elem)}[]" }
+        },
+        .Promise => "Promise<${pool.display(pool.result(id))}>",
+        .Tuple => "[${pool.list_types(t.parts, ", ")}]",
+        .Function | .Object => {
+            let fields: Vec<str> = []
+            for f in t.fields {
+                let name = pool.text(f.name)
+                let key = if f.index { "[key: $name]" } else { name.to_owned() }
+                let ro = if f.flags.readonly { "readonly " } else { "" }
+                let optional = if f.flags.optional { "?" } else { "" }
+                fields.push("$ro$key$optional: ${pool.display(f.ty)}")
+            }
+            if t.kind == .Function { "(${std.text.join(fields, ", ")}) => ${pool.display(pool.result(id))}" }
+            else if fields.is_empty() { "{}" }
+            else { "{ ${std.text.join(fields, "; ")}; }" }
+        },
+    }
+}
+
+fn TyPool.parameter(mut pool: TyPool, t: TyId, i: u64) -> TyId {
+    let sig = pool.get(t)
+    let count = sig.fields.len()
+    if sig.variadic() && i + 1 >= count {
+        let rest = sig.fields[count - 1].ty
+        return pool.element(rest)
+    }
+    if i < count { return sig.fields[i].ty }
+    TY_ANY
 }
