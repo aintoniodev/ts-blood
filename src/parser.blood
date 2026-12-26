@@ -42,7 +42,8 @@ fn Parser.take(mut p: Parser, s: str) -> bool {
 }
 
 fn Parser.word(mut p: Parser) -> str {
-    let s = p.tokens[p.index].text.clone()
+    // Consumed tokens are never read again except for their position.
+    let s = std.mem.take(mut p.tokens[p.index].text)
     p.bump()
     move s
 }
@@ -80,7 +81,7 @@ fn Parser.leaf(mut p: Parser, kind: Kind) -> Node {
 fn Parser.name(mut p: Parser, kind: Kind) -> Node {
     if p.is_name() || p.look(0).kind is .String | .Number {
         let n = p.leaf(kind)
-        n.text = unquote(n.text)
+        if quote_mark(n.text) { n.text = unquote(n.text) }
         return move n
     }
     p.error(1003, "Identifier expected.")
@@ -321,6 +322,8 @@ pub fn parse(move path: str, move source: str, move scanned: Scan, mut errors: V
         file: path.clone(), source: move source, tokens: move scanned.tokens, errors: move scanned.errors, tsx: path.ends_with(".tsx"),
     }
     let tree = Node { kind: .SourceFile, pos: Position {}, end: p.source.len() }
+    tree.children.reserve(p.tokens.len() / 64 + 4)
+    if !declaration { p.edits.reserve(p.tokens.len() / 8) }
     p.statements(mut tree, false)
     errors.append_move(move p.errors)
     SourceFile {

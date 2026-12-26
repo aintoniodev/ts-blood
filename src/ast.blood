@@ -73,7 +73,25 @@ pub fn Node.has(n: Node, kind: Kind) -> bool {
     n.child(kind).is_some()
 }
 
+// Usual child count, reserved on the first add. Most of a tree is unary or
+// binary, where Vec's default room for four children is mostly waste.
+priv fn Kind.fanout(k: Kind) -> u64 {
+    match k {
+        .Annotation | .Initializer | .Member | .TypeArguments | .TypeParameters | .TypeParameter | .Parameter |
+        .Property | .Return | .Throw | .Variable | .VariableList | .Field | .Alias | .ExpressionStatement |
+        .ArrayType | .Update | .Unary | .Spread | .ImportSpecifier | .ExportSpecifier | .Heritage | .Implements |
+        .KeyOf | .ReadonlyType | .Constraint | .DefaultType | .Remap | .Group | .NonNull | .Namespace |
+        .EnumMember | .TupleElement | .BindingElement | .JsxAttribute | .Finally | .Label => 1,
+        .Binary | .Call | .New | .Element | .If | .While | .DoWhile | .Case | .Parameters | .Constructor |
+        .Arrow | .FunctionType | .ConstructorType | .Union | .Intersection | .IndexedAccess | .MappedType |
+        .AssertType | .Satisfies | .TaggedTemplate | .Catch | .Import | .Export => 2,
+        .Function | .Method | .Conditional | .ForOf | .ForIn | .Try => 3,
+        _ => 4,
+    }
+}
+
 pub fn Node.add(mut n: Node, move child: Node) {
+    if n.children.is_empty() { n.children.reserve(n.kind.fanout()) }
     n.children.push(move child)
 }
 
@@ -97,6 +115,12 @@ pub struct SourceFile {
 pub struct Dependency {
     specifier: str,
     target: u64,
+}
+
+fn quote_mark(text: str) -> bool {
+    if text.is_empty() { return false }
+    let b = text.byte(0)
+    b == 39 || b == 34 || b == 96
 }
 
 pub fn unquote(text: str) -> str {
