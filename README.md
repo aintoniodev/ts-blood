@@ -19,7 +19,7 @@ mkdir -p target
 blood check
 blood test
 blood lint
-blood build --opt 3 -o target/ts-blood
+blood build --release -o target/ts-blood
 
 target/ts-blood --version
 target/ts-blood --noEmit --strict tests/conformance/generics.ts
@@ -27,7 +27,7 @@ target/ts-blood -p tests/conformance/project-valid --noEmit --diagnostics
 target/ts-blood -p tests/emit
 ```
 
-Blood 0.0.19 requires a value after `--opt`. The last example writes ES modules
+The last example writes ES modules
 under `target/emit-test/`. Omit `--noEmit` to erase TypeScript syntax; a
 `noEmit: true` configuration can be overridden with `--noEmit false`.
 
@@ -80,12 +80,16 @@ get one handle. Structural relations, module-level symbol types and generic
 instantiations are cached by handle; a type whose resolution depended on an
 active cycle, flow state, a receiver or an error is resolved again. Named edges
 bound recursive expansion. Checkers share only the read-only program, so nothing
-in a pool needs a lock and each shard resolves the types it needs itself.
+in a pool needs a lock and each shard resolves the types it needs itself. There
+are about four shards per worker: directories stay together so a shard's caches
+stay warm, and fast cores can still take extra work.
 
 Declaration files are always scanned, parsed and bound. With `--skipLibCheck` the
 checker does not visit them: it resolves a declaration when source code refers to
 it, and does not report semantic errors located in a `.d.ts`. Syntax errors there
 are still reported.
+
+The process exits without freeing the program, once all output has been written.
 
 ## Verification
 
@@ -138,7 +142,9 @@ corpus digests, revision, and per-phase medians. A failed compilation aborts
 the run. Each phase is measured independently, so the medians need not sum to
 the median total. `lines` in compiler diagnostics counts the final empty line
 after a trailing newline; the generator counts physical LOC. `types` counts
-type/expression evaluations, **not** distinct interned types. `io_ms`, `scan_ms`
+type/expression evaluations, **not** distinct interned types. It and the other
+checker counters are sums over the shards, so they vary slightly with the number
+of workers. `check_ms` is wall time. `io_ms`, `scan_ms`
 and `parse_ms` split the wall time of parallel loading in proportion to the time
 spent in each phase across all threads.
 

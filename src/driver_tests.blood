@@ -41,11 +41,12 @@ test "cross-module aliases transport types, not just exported names" {
 test "CLI honors explicit --noEmit and accepts baseline worker options" {
     provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
         std.sys.write_text("input.ts", "const n: number = 2;")?
+        let kept: Option<Program> = .None
         let argv: Vec<str> = ["--noEmit", "--diagnostics", "--strict", "--checkers", "4", "--fast", "--singleThreaded", "input.ts"]
-        assert cli(argv)? == 0
+        assert cli(argv, mut kept)? == 0
         assert !std.sys.Fs.exists("input.js")?
         std.sys.write_text("input.ts", "const n: number = 'two';")?
-        assert cli(argv)? == 1
+        assert cli(argv, mut kept)? == 1
     }
 }
 
