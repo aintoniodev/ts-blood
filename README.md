@@ -73,11 +73,13 @@ Types live in a flat, append-only pool owned by the checker. They refer to each
 other through 4-byte `TyId` handles and share interned names, and identical types
 get one handle. Structural relations, module-level symbol types and generic
 instantiations are cached by handle; a type whose resolution depended on an
-active cycle, flow state, a receiver or an error is resolved again. Scopes use
-linear lookup and named edges bound recursive expansion. Declaration files are scanned, parsed, bound and
-visited even with `--skipLibCheck`; that flag suppresses their semantic
-diagnostics. There is no SIMD scanner, sharding, or
-parallel checker in this baseline.
+active cycle, flow state, a receiver or an error is resolved again. Named edges
+bound recursive expansion.
+
+Declaration files are always scanned, parsed and bound. With `--skipLibCheck` the
+checker does not visit them: it resolves a declaration when source code refers to
+it, and does not report semantic errors located in a `.d.ts`. Syntax errors there
+are still reported.
 
 ## Verification
 
