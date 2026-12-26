@@ -37,16 +37,28 @@ ts-blood [file.ts ... | -p <directory-or-tsconfig.json>]
   --noEmit [true|false]       --diagnostics
   --rootDir <dir>             --outDir <dir>
   --singleThreaded            --checkers <positive integer>     --fast
+  --listFilesOnly             --ignoreConfig
   --version                   --help
 ```
 
 With no file arguments the CLI looks for `tsconfig.json` in the working
 directory. Project mode understands JSON with comments and trailing commas,
 `files`, `include`, `exclude`, `strict`, `skipLibCheck`, `noEmit`, `baseUrl`,
-`paths`, `rootDir`, `outDir`, `target` and `module`. Relative imports, index files,
-extension substitution, path aliases, declaration entry points and re-exports
-are resolved transitively. `target` and `module` are read as project metadata;
-the emitter preserves modern JS and ES modules rather than downlevelling them.
+`paths`, `rootDir`, `outDir`, `target`, `module`, `moduleResolution`,
+`customConditions`, `types`, `typeRoots`, `resolveJsonModule`, `allowJs`,
+`checkJs`, `jsx`, `lib` and `noLib`. `extends` takes a path, a package or an array of them;
+inherited paths stay relative to the file that sets them. `target`, `module`, `jsx`,
+`lib` and `noLib` are read as project metadata; the emitter preserves modern JS and
+ES modules rather than downlevelling them.
+
+Imports resolve as in `bundler`, `node16` and `nodenext`: relative files with
+extension substitution, `paths`, `#imports`, a package's own name, and
+`node_modules` up the tree with `exports` conditions and patterns, `typesVersions`,
+`types`, `typings`, `main` and `@types`. `/// <reference>` directives and `types`
+packages join the program. `--listFilesOnly` prints the resulting files and stops.
+
+Syntax and configuration errors stop the compiler before checking. Binding
+errors, such as duplicate declarations, do not.
 
 Files are read, scanned, parsed and bound in parallel on every core, and **checked in
 parallel** by independent checkers. Emission uses one thread. By
@@ -67,9 +79,9 @@ tests/conformance/assignment.ts(1,14): error TS2322: Type 'string' is not assign
 | Stage | Implementation |
 | --- | --- |
 | Scan | `src/scanner.blood` owns token text, tracks byte spans and UTF-16 positions, and resumes templates or JSX after embedded expressions. |
-| Parse | `src/ast.blood`, `src/parser.blood`, `src/declarations.blood`, `src/modules.blood`, `src/expression_parser.blood` and `src/type_parser.blood` build an ordered tree with recursive descent, expression precedence and recovery. |
-| Load and resolve | `src/project.blood` and `src/driver.blood` enumerate project inputs, load imports outside the root set, and record file-to-file dependency edges. Each wave of newly found files loads in parallel and is linked in path order, so file order and diagnostics match a serial load. |
-| Bind | `src/binder.blood` records lexical scopes, declaration paths, merged interfaces/namespaces, imported names, exports and flow markers. Files bind independently and merge in file order; a file whose globals clash with an earlier file, or reopen its namespace, is bound again at its turn. Scopes with more than 16 names get a hash index; export tables and import origins are resolved once, before checking. |
+| Parse | `src/ast.blood`, `src/parser.blood`, `src/declarations.blood`, `src/modules.blood`, `src/expression_parser.blood`, `src/type_parser.blood` and `src/lookahead.blood` build an ordered tree with recursive descent, expression precedence and recovery. |
+| Load and resolve | `src/project.blood`, `src/resolution.blood` and `src/driver.blood` read configurations, enumerate project inputs, resolve specifiers, load imports outside the root set, and record file-to-file dependency edges. Each wave of newly found files loads in parallel and is linked in path order, so file order and diagnostics match a serial load. |
+| Bind | `src/binder.blood` records lexical scopes, declaration paths, merged declarations, exports and flow markers. `src/aliases.blood` follows imports, `import =`, `export =` and ambient modules to what they name. Files bind independently and merge in file order; a file whose globals clash with an earlier file, or reopen its namespace, is bound again at its turn. Scopes with more than 16 names get a hash index; export tables and import origins are resolved once, before checking. |
 | Check | `src/sharding.blood` splits the files by directory and size among independent checkers and merges their diagnostics in file order. `src/checker.blood`, `src/statements.blood`, `src/expressions.blood`, `src/values.blood`, `src/functions.blood`, `src/flow.blood` and `src/jsx.blood` check declarations, calls, contextual expressions and narrowed branches. |
 | Types | `src/type_pool.blood`, `src/type_cache.blood`, `src/types.blood`, `src/relations.blood`, `src/type_resolution.blood` and `src/type_operators.blood` implement structural relations, generic substitutions, literal/union/intersection types, tuples, mapped and conditional types, indexed access and utility types. |
 | Report and emit | `src/diagnostics.blood` formats diagnostics. `src/emitter.blood` applies source edits, removes type-only bindings, and lowers runtime enums, namespaces and constructor parameter properties. |
@@ -151,9 +163,12 @@ spent in each phase across all threads.
 ## Compatibility boundaries
 
 The compiler targets the features covered by the included fixtures. It does
-not bundle the entire TypeScript standard library or implement the full
-Node package-exports algorithm, project references, incremental/watch mode,
-declaration generation, source maps, decorators, or JSX-to-JavaScript lowering.
+not bundle the entire TypeScript standard library, so names such as
+`Uint8Array` or `HTMLElement` are unknown, nor implement project references,
+module augmentation, incremental/watch mode, declaration generation, source maps,
+decorator emit, or JSX-to-JavaScript lowering. Decorators are parsed and their
+expressions checked, but not their signatures. JavaScript files are parsed, and
+checked only with `checkJs` or `// @ts-check`; JSDoc types are ignored.
 JSX is preserved in `.jsx` output. Advanced inference, contextual typing,
 recursive types, flow analysis and error recovery can differ from `tsc`;
 diagnostic wording and positions are not compared byte-for-byte by the parity

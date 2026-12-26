@@ -37,6 +37,17 @@ fn Checker.generic_slots(mut c: Checker, decl: Node, mut sig: TyData) {
     }
 }
 
+// Members that interfaces of the same name add to a class. A generic one would
+// need its parameters matched with the class's, so it is left out.
+fn Checker.merged_interfaces(mut c: Checker, p: Program, key: SymbolRef, mut instance: TyData) {
+    let sites = p.bindings.symbol(key).sites
+    if sites.len() < 2 { return }
+    for site in sites {
+        let decl = p.decl(site)
+        if decl.kind == .Interface && !decl.has(.TypeParameters) { c.fill_object(p, decl, mut instance, false) }
+    }
+}
+
 fn Checker.class_value(mut c: Checker, p: Program, decl: Node, key: SymbolRef) -> TyId {
     let save = c.substitutions.len()
     c.type_params(p, decl, [], decl, false)
@@ -58,6 +69,7 @@ fn Checker.class_value(mut c: Checker, p: Program, decl: Node, key: SymbolRef) -
     for i in 1..sig.parts.len() { instance.parts.push(sig.parts[i]) }
     c.resolving.push(key)
     c.fill_object(p, decl, mut instance, false)
+    c.merged_interfaces(p, key, mut instance)
     c.resolving.truncate(c.resolving.len() - 1)
     sig.parts[0] = c.pool.alloc(move instance)
     c.substitutions.truncate(save)
@@ -101,12 +113,15 @@ fn Checker.check_function(mut c: Checker, p: Program, n: Node, contextual: TyId)
         }
     }
     let annotated = n.has(.Annotation)
-    let expected = if n.flags.is_async { c.pool.awaited(sig.parts[0]) } else { sig.parts[0] }
+    let expected = if n.flags.generator { TY_ANY } else if n.flags.is_async { c.pool.awaited(sig.parts[0]) } else { sig.parts[0] }
     c.returns.push(ReturnFrame { expected, inferred: ty(.Union), annotated, is_async: n.flags.is_async })
     if n.child(.Block) is .Some(body) { c.check_statement(p, body) }
     else if n.child(.Initializer) is .Some(body) { c.return_value(p, body.children[0], body.children[0]) }
     let frame = c.returns.pop() ?? ReturnFrame { expected: TY_ANY, inferred: ty(.Any), annotated: false, is_async: false }
-    if !annotated && (n.has(.Block) || n.has(.Initializer)) {
+    if n.flags.generator {
+        // A generator's object is built by the runtime, not returned by the body.
+        if !annotated { sig.parts[0] = TY_ANY }
+    } else if !annotated && (n.has(.Block) || n.has(.Initializer)) {
         let result = c.pool.collapse(move frame.inferred)
         if result == TY_NEVER { result = TY_VOID }
         if n.flags.is_async { result = c.pool.unary(.Promise, c.pool.awaited(result)) }
@@ -242,6 +257,12 @@ fn Checker.specialize(mut c: Checker, p: Program, n: Node, sig: TyId, explicit: 
 fn Checker.call(mut c: Checker, p: Program, n: Node) -> TyId {
     let callee = n.children[0]
     let sig = c.expression(p, callee)
+    sig = c.demand(p, sig, n)
+    if c.pool.kind(sig) is .Object | .Intersection {
+        // `(x): T` and `new (x): T` members are stored under these names.
+        let member = c.pool.intern(if n.kind == .New { "new" } else { "" })
+        if c.pool.get(sig).field(member) is .Some(signature) { sig = signature.ty }
+    }
     let explicit = c.arguments(p, n)
     if n.kind == .New && callee.text == "Promise" && c.pool.text(c.pool.get(sig).name) == "Promise" {
         let result = if explicit.is_empty() { TY_UNKNOWN } else { explicit[0] }

@@ -24,10 +24,19 @@ fn checker_workers(options: Options, files: u64, width: u64) -> u64 {
 // Every file is scanned, parsed and bound. Under skipLibCheck, declaration
 // files are not visited here: a reference from source code resolves the bound
 // declaration on demand. `error` still drops diagnostics located inside them.
-fn checked_files(files: Vec<SourceFile>, skip_lib_check: bool) -> Vec<u64> {
+// JavaScript is checked on request, for the project or by a file's own comment.
+priv fn SourceFile.checked(file: SourceFile, check_js: bool) -> bool {
+    let first = if file.tree.children.is_empty() { 0 } else { file.tree.children[0].pos.offset }
+    let head: view str = file.source[0..first]
+    if head.contains("@ts-nocheck") { return false }
+    !javascript(file.path) || check_js || head.contains("@ts-check")
+}
+
+fn checked_files(files: Vec<SourceFile>, opt: Options) -> Vec<u64> {
     let checked: Vec<u64> = []
     for i in 0..files.len() {
-        if !(files[i].declaration && skip_lib_check) { checked.push(i) }
+        if files[i].declaration && opt.skip_lib_check || !files[i].checked(opt.check_js) { continue }
+        checked.push(i)
     }
     move checked
 }
@@ -81,6 +90,8 @@ fn check_shard(p: Program, shard: Shard) -> ShardResult {
             let errors: Vec<Diagnostic> = []
             errors.append_move(move c.errors)
             c.errors = []
+            p.files[file].apply_directives(mut errors)
+            if errors.is_empty() { continue }
             files.push(FileDiagnostics { file, errors: move errors })
         }
     }
@@ -95,6 +106,27 @@ fn check_shard(p: Program, shard: Shard) -> ShardResult {
         check_copies: std.perf.buffer_copies() - copies,
     }
     ShardResult { files: move files, stats: move stats }
+}
+
+// `// @ts-ignore` and `// @ts-expect-error` silence the next line of code.
+fn SourceFile.apply_directives(file: SourceFile, mut errors: Vec<Diagnostic>) {
+    if !file.source.contains("@ts-ignore") && !file.source.contains("@ts-expect-error") { return }
+    let lines = file.source.split("\n")
+    let kept: Vec<Diagnostic> = []
+    for item in std.mem.take(mut errors) {
+        let silenced = false
+        let line = item.pos.line.to_u64()
+        // Comments and blank lines may stand between a directive and its target.
+        while line > 1 && item.file == file.path {
+            line = line - 1
+            let text = lines[line - 1].trim()
+            let comment = text.starts_with("//") || text.starts_with("/*") || text.starts_with("*") || text.starts_with("{/*")
+            if comment && (text.contains("@ts-ignore") || text.contains("@ts-expect-error")) { silenced = true; break }
+            if !comment && !text.is_empty() { break }
+        }
+        if !silenced { kept.push(item.clone()) }
+    }
+    errors = move kept
 }
 
 fn Stats.reset_check(mut s: Stats) {
@@ -120,12 +152,12 @@ fn Stats.add_check(mut s: Stats, part: Stats) {
 }
 
 pub fn check_program(p: Program, mut stats: Stats, mut errors: Vec<Diagnostic>) needs { std.tasks.Tasks } {
-    let checked = checked_files(p.files, p.options.skip_lib_check).len()
+    let checked = checked_files(p.files, p.options).len()
     check_with(p, checker_workers(p.options, checked, std.tasks.Tasks.width()), mut stats, mut errors)
 }
 
 fn check_with(p: Program, workers: u64, mut stats: Stats, mut errors: Vec<Diagnostic>) needs { std.tasks.Tasks } {
-    let shards = plan_shards(p.files, checked_files(p.files, p.options.skip_lib_check), workers)
+    let shards = plan_shards(p.files, checked_files(p.files, p.options), workers)
     let results = std.tasks.for_n_bounded(shards.len(), workers) { i => check_shard(p, shards[i]) }
     merge_shards(move results, mut stats, mut errors)
 }

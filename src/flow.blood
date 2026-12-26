@@ -3,7 +3,11 @@ namespace tsblood
 fn always_exits(n: Node) -> bool {
     if n.kind is .Return | .Throw | .Break | .Continue { return true }
     if n.kind == .If && n.children.len() == 3 { return always_exits(n.children[1]) && always_exits(n.children[2]) }
-    if n.kind is .Block | .Function | .Arrow | .Method && !n.children.is_empty() {
+    if n.kind is .Function | .Arrow | .Method {
+        if n.child(.Block) is .Some(body) { return always_exits(body) }
+        return false
+    }
+    if n.kind == .Block && !n.children.is_empty() {
         return always_exits(n.children[n.children.len() - 1])
     }
     false

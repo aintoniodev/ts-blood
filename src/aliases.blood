@@ -1,0 +1,149 @@
+namespace tsblood
+
+// Aliases are names that stand for another declaration: import specifiers,
+// `import a = b.c`, `import a = require("m")`, `export * as ns from "m"`, and the
+// entity named by `export =` or `export default`. Binding records them; linking
+// resolves each once.
+
+// Longest chain of aliases and qualified names followed for one name.
+const ALIAS_BUDGET: u64 = 24
+
+const EXPORT_EQUALS: str = "export="
+
+fn alias_kind(kind: Kind) -> bool { kind is .ImportSpecifier | .ImportEquals | .ExportSpecifier }
+
+// The module a declaration refers to as a whole, as opposed to one export of it.
+fn whole_module(decl: Node) -> bool {
+    if decl.kind is .ImportSpecifier | .ExportSpecifier { return !decl.children.is_empty() && decl.children[0].text == "*" }
+    decl.kind == .ImportEquals && decl.has(.ModuleName)
+}
+
+// The entity an alias without a module names, such as `b.c`.
+fn alias_entity(decl: Node) -> Option<str> {
+    if decl.children.is_empty() { return .None }
+    let target = decl.children[0]
+    if decl.kind == .ImportEquals { return if target.kind == .Reference { .Some(target.text.clone()) } else { .None } }
+    if decl.kind is .ExportAssignment | .ExpressionStatement { return entity_name(target) }
+    .None
+}
+
+// The scope 0 symbol for `declare module "spec"`, exact or with a wildcard.
+pub fn Bindings.ambient_module(b: Bindings, spec: str) -> Option<SymbolRef> {
+    if b.own(0, ambient_name(spec)) is .Some(key) { return .Some(key) }
+    for pattern in b.patterns {
+        if alias_capture(copy_range(pattern, 1, pattern.len() - 1), spec).is_some() { return b.own(0, pattern) }
+    }
+    .None
+}
+
+fn Bindings.settle(b: Bindings, files: Vec<SourceFile>, key: SymbolRef, budget: u64) -> SymbolRef {
+    if !b.symbol(key).alias { return key }
+    b.origins.get_cloned(key) ?? resolve_alias(files, b, key, budget)
+}
+
+// What module `spec`, as written in `file`, exports as `name`.
+fn module_member(files: Vec<SourceFile>, b: Bindings, file: u64, spec: str, name: str, budget: u64) -> Option<SymbolRef> {
+    if budget == 0 { return .None }
+    if files[file].dependencies.get_cloned_str(spec) is .Some(target) { return find_export(files, b, target, name) }
+    ambient_export(files, b, b.ambient_module(spec)?, name, budget)
+}
+
+priv fn ambient_export(files: Vec<SourceFile>, b: Bindings, key: SymbolRef, name: str, budget: u64) -> Option<SymbolRef> {
+    if budget == 0 { return .None }
+    let module_symbol = b.symbol(key)
+    if module_symbol.namespace_exports is .Some(scope_id) {
+        if name == "default" {
+            let table = b.scopes[scope_id].symbols
+            for i in 0..table.len() { if table[i].is_default { return .Some(SymbolRef { scope_id, index: i }) } }
+        }
+        if b.own(scope_id, name) is .Some(found) { return .Some(found) }
+        if b.own(scope_id, EXPORT_EQUALS) is .Some(assigned) {
+            if through_assignment(files, b, assigned, name, budget) is .Some(found) { return .Some(found) }
+        }
+    }
+    for site in module_symbol.sites {
+        let decl = follow_site(files[site.file].tree, site.trail, 0)
+        let .Some(body) = decl.child(.Block) else { continue }
+        for stmt in body.children {
+            if stmt.kind != .Export { continue }
+            for item in stmt.children {
+                if item.kind != .ExportSpecifier || (item.text != name && item.text != "*") { continue }
+                if item.text == "*" && name == "default" { continue }
+                let remote: view str = if item.text == "*" { name } else { item.children[0].text }
+                let found = if stmt.text.is_empty() { b.lookup(body.scope_id, remote) }
+                    else if remote == "*" { b.own(body.scope_id, "* as ${item.text}") }
+                    else { module_member(files, b, site.file, stmt.text, remote, budget - 1) }
+                if found.is_some() { return found }
+            }
+        }
+    }
+    .None
+}
+
+// Under `export = X`, the default import is X and the named ones its members.
+fn through_assignment(files: Vec<SourceFile>, b: Bindings, assigned: SymbolRef, name: str, budget: u64) -> Option<SymbolRef> {
+    if name == EXPORT_EQUALS || budget == 0 { return .None }
+    if name == "default" { return .Some(assigned) }
+    member_symbol(files, b, b.settle(files, assigned, budget - 1), name, budget - 1)
+}
+
+// The exported member `name` of a namespace, module alias or enum. Members of
+// an enum have no type symbol of their own here, so the enum stands for them.
+fn member_symbol(files: Vec<SourceFile>, b: Bindings, key: SymbolRef, name: str, budget: u64) -> Option<SymbolRef> {
+    if budget == 0 { return .None }
+    let owner = b.symbol(key)
+    if owner.namespace_exports is .Some(scope_id) && b.own(scope_id, name) is .Some(found) { return .Some(found) }
+    if owner.sites[0].kind == .Enum { return .Some(key) }
+    if owner.alias {
+        let site = owner.sites[0]
+        if whole_module(follow_site(files[site.file].tree, site.trail, 0)) {
+            return module_member(files, b, site.file, owner.module_name, name, budget - 1)
+        }
+    }
+    .None
+}
+
+// `a.b.c` as seen from a scope, with every step's alias followed.
+fn resolve_entity(files: Vec<SourceFile>, b: Bindings, scope_id: u64, text: str, budget: u64) -> Option<SymbolRef> {
+    if budget == 0 { return .None }
+    let parts = text.split(".")
+    let key = b.settle(files, b.lookup(scope_id, parts[0])?, budget - 1)
+    for i in 1..parts.len() {
+        key = b.settle(files, member_symbol(files, b, key, parts[i], budget - 1)?, budget - 1)
+    }
+    .Some(key)
+}
+
+// Whether a name ends at an import nothing is known about, so it may be anything.
+fn Bindings.opaque(b: Bindings, files: Vec<SourceFile>, key: SymbolRef) -> bool {
+    let symbol = b.symbol(key)
+    if !symbol.alias { return false }
+    if symbol.module_name.is_empty() { return true }
+    let site = symbol.sites[0]
+    if !whole_module(follow_site(files[site.file].tree, site.trail, 0)) { return true }
+    files[site.file].dependencies.get_cloned_str(symbol.module_name).is_none() && b.ambient_module(symbol.module_name).is_none()
+}
+
+fn resolve_alias(files: Vec<SourceFile>, b: Bindings, key: SymbolRef, budget: u64) -> SymbolRef {
+    let current = key
+    if budget == 0 { return current }
+    for _ in 0..64 {
+        let symbol = b.symbol(current)
+        if !symbol.alias { break }
+        let site = symbol.sites[0]
+        let decl = follow_site(files[site.file].tree, site.trail, 0)
+        let next = if symbol.module_name.is_empty() {
+            let .Some(entity) = alias_entity(decl) else { break }
+            // Every step of the entity is settled already. Following the result
+            // again would redo that work at each level of a circular chain.
+            return resolve_entity(files, b, decl.scope_id, entity, budget - 1) ?? current
+        } else {
+            let remote = if whole_module(decl) { EXPORT_EQUALS } else { decl.children[0].text }
+            module_member(files, b, site.file, symbol.module_name, remote, budget - 1)
+        }
+        let .Some(found) = next else { break }
+        if found == current || found == key { break }
+        current = found
+    }
+    current
+}

@@ -86,15 +86,29 @@ fn Checker.resolve_type(mut c: Checker, p: Program, n: Node) -> TyId {
             for prop in mut t.fields { prop.flags.readonly = true }
             c.pool.alloc(move t)
         },
-        .TypeQuery => c.query(p, n),
-        .Predicate => TY_BOOLEAN,
+        .TypeQuery => {
+            let queried = c.query(p, n)
+            let args = c.arguments(p, n)
+            c.applied(p, n, queried, args)
+        },
+        .Predicate => if n.flags.is_static { TY_VOID } else { TY_BOOLEAN },
         .TemplateType => c.template_type(p, n),
         .Infer | .TypeParameter => c.pool.variable(n.text),
         .ImportType => {
-            if p.dependency(p.file_of(n), n.text) is .Some(file) && !n.children.is_empty() {
-                if p.exported(file, n.children[0].text) is .Some(key) { return c.instantiate(p, key, [], n) }
+            if n.children.is_empty() { return TY_ANY }
+            let member = n.children[0]
+            let key: Option<SymbolRef> = .None
+            for part in member.text.split(".") {
+                key = if key is .Some(owner) { member_symbol(p.files, p.bindings, owner, part, ALIAS_BUDGET) }
+                    else { module_member(p.files, p.bindings, p.file_of(n), n.text, part, ALIAS_BUDGET) }
+                let .Some(found) = key else { return TY_ANY }
+                key = .Some(p.follow(found))
             }
-            TY_ANY
+            let .Some(symbol) = key else { return TY_ANY }
+            if n.flags.is_static { return c.value(p, symbol) }
+            if !p.bindings.symbol(symbol).type_name { return TY_ANY }
+            let args = c.arguments(p, member)
+            c.instantiate(p, symbol, args, n)
         },
         _ => TY_ANY,
     }
@@ -137,37 +151,34 @@ fn Checker.reference(mut c: Checker, p: Program, n: Node) -> TyId {
         return c.instantiate(p, key, args, n)
     }
     if c.utility(p, n, args) is .Some(builtin) { return builtin }
-    c.error(p, n, 2304, "Cannot find name '${n.text}'.")
+    c.unresolved_type(p, n)
     TY_ANY
 }
 
 fn Program.type_key(p: Program, n: Node) -> Option<SymbolRef> {
-    if !n.text.contains(".") {
-        let sym = p.bindings.lookup(n.scope_id, n.text)?
-        return .Some(p.follow(sym))
-    }
+    if n.text.contains(".") { return p.entity(n, n.text) }
+    .Some(p.follow(p.bindings.lookup(n.scope_id, n.text)?))
+}
+
+// Explain why a qualified type name did not resolve.
+fn Checker.unresolved_type(mut c: Checker, p: Program, n: Node) {
     let parts = n.text.split(".")
-    let key = p.bindings.lookup(n.scope_id, parts[0])?
-    for i in 1..parts.len() {
-        let sym = p.bindings.symbol(key)
-        let site = sym.sites[0]
-        if !sym.module_name.is_empty() {
-            let file = p.dependency(site.file, sym.module_name)?
-            key = p.exported(file, parts[i])?
-        } else {
-            let mut_key: Option<SymbolRef> = .None
-            for namespace_site in sym.sites {
-                let decl = p.decl(namespace_site)
-                if decl.kind == .Enum { return .Some(key) }
-                if decl.child(.Block) is .Some(block) {
-                    mut_key = p.bindings.local(block.scope_id, parts[i])
-                    if mut_key.is_some() { break }
-                }
-            }
-            key = mut_key?
-        }
+    if parts.len() == 1 { c.error(p, n, 2304, "Cannot find name '${n.text}'."); return }
+    let .Some(head) = p.entity(n, parts[0]) else {
+        c.error(p, n, 2503, "Cannot find namespace '${parts[0]}'.")
+        return
     }
-    .Some(p.follow(key))
+    let path = parts[0].clone()
+    for i in 1..parts.len() {
+        if p.bindings.opaque(p.files, head) { return }
+        let owner = move path
+        path = "$owner.${parts[i]}"
+        let .Some(next) = p.entity(n, path) else {
+            c.error(p, n, 2694, "Namespace '$owner' has no exported member '${parts[i]}'.")
+            return
+        }
+        head = next
+    }
 }
 
 fn Checker.type_params(mut c: Checker, p: Program, n: Node, args: Vec<TyId>, at: Node, validate: bool) {
@@ -206,10 +217,16 @@ fn TyPool.type_name(mut pool: TyPool, name: str, args: Vec<TyId>) -> Name {
     pool.intern(text)
 }
 
+// Instantiations one root expansion may take before it only names what it needs.
+const EXPANSION_WORK: u64 = 256
+
 fn Checker.instantiate(mut c: Checker, p: Program, key: SymbolRef, args: Vec<TyId>, at: Node) -> TyId {
     let sym = p.bindings.symbol(key)
     c.instantiations = c.instantiations + 1
-    if c.resolving.is_empty() { c.expansion_start = c.type_count }
+    if c.resolving.is_empty() {
+        c.expansion_start = c.type_count
+        c.expansion_work = c.instantiations
+    }
     if c.closes_cycle(key) { return c.deferred(sym, key, args) }
     let slot = InstanceKey { symbol: key, args: c.pool.list(args) }
     if c.reuse(c.instances.lookup(slot)) is .Some(known) { return known }
@@ -217,7 +234,10 @@ fn Checker.instantiate(mut c: Checker, p: Program, key: SymbolRef, args: Vec<TyI
     // many distinct simple paths. Keep a named edge once an expansion is
     // large, then unfold it only when a member or relation demands it.
     let expanded = c.type_count - c.expansion_start
-    let large = (c.resolving.len() >= 8 && expanded > 8192) ||
+    // Types that repeat are pooled, so the count of new ones can stand still
+    // while the paths multiply; instantiations count the work itself.
+    let worked = c.instantiations - c.expansion_work
+    let large = (c.resolving.len() >= 8 && expanded > 8192) || (c.resolving.len() >= 2 && worked > EXPANSION_WORK) ||
         (c.resolving.len() >= 2 && expanded > 512 && args.is_empty() &&
         sym.sites[0].kind == .Interface && p.decl(sym.sites[0]).children.len() > 16)
     if large {
@@ -261,7 +281,7 @@ fn Checker.expand(mut c: Checker, p: Program, key: SymbolRef, args: Vec<TyId>, a
             result = TyData { kind: .Variable, name: c.pool.intern(decl.text) }
             if decl.child(.Constraint) is .Some(bound) { result.parts.push(c.type_of(p, bound)) }
         } else if decl.kind == .Enum { result = c.pool.enum_type(decl, key, false) }
-        else if decl.kind == .ImportSpecifier { result = ty(.Any) }
+        else if alias_kind(decl.kind) || decl.kind is .ExpressionStatement | .ExportAssignment { result = ty(.Any) }
         c.substitutions.truncate(save)
     }
     c.resolving.truncate(c.resolving.len() - 1)
@@ -272,7 +292,12 @@ fn Checker.fill_object(mut c: Checker, p: Program, decl: Node, mut result: TyDat
     result.fields.reserve(decl.children.len())
     for member in decl.children {
         if member.kind == .Heritage {
-            let base = c.type_of(p, member)
+            let base = c.base_type(p, member)
+            if base == TY_ANY {
+                // Nothing is known about the base, so any member may come from it.
+                result.put(FieldData { name: NAME_STRING, ty: TY_ANY, index: true })
+                continue
+            }
             result.merge(c.pool.get(base))
             continue
         }
@@ -314,6 +339,18 @@ fn Checker.fill_object(mut c: Checker, p: Program, decl: Node, mut result: TyDat
     }
 }
 
+// The instance type a class or interface extends. A class may extend the
+// result of an expression.
+fn Checker.base_type(mut c: Checker, p: Program, base: Node) -> TyId {
+    if !base.text.is_empty() {
+        // `extends a.b` names a value; only a declared class has a type here.
+        if base.child(.TypeArguments).is_none() && p.type_key(base) is .Some(key) && !p.bindings.symbol(key).type_name { return TY_ANY }
+        return c.type_of(p, base)
+    }
+    let value = c.expression(p, base.children[0])
+    if c.pool.kind(value) == .Class { c.pool.result(value) } else { TY_ANY }
+}
+
 fn TyPool.enum_type(mut pool: TyPool, decl: Node, key: SymbolRef, as_value: bool) -> TyData {
     let result = TyData { kind: .Enum, target: .Some(key), name: pool.intern(decl.text) }
     let next = 0u64
@@ -341,9 +378,12 @@ fn Checker.demand(mut c: Checker, p: Program, move t: TyId, at: Node) -> TyId {
     let .Some(key) = c.pool.get(t).target else { return t }
     if c.closes_cycle(key) { return t }
     let start = c.expansion_start
+    let work = c.expansion_work
     c.expansion_start = c.type_count
+    c.expansion_work = c.instantiations
     let args = c.pool.get(t).parts.clone()
     let structure = c.instantiate(p, key, args, at)
     c.expansion_start = start
+    c.expansion_work = work
     structure
 }

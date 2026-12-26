@@ -55,7 +55,7 @@ test "barrels forward names in statement order and let own exports win" {
         assert export_origin(p, "two") == "b.ts:two"
         assert export_origin(p, "uno") == "a.ts:one"
         assert export_origin(p, "renamed") == "b.ts:two"
-        assert export_origin(p, "first") == "a.ts:default"
+        assert export_origin(p, "first") == "a.ts:one"  // `export default one` stands for `one`
         assert export_origin(p, "shown") == "index.ts:local"
         for name in ["hidden", "local", "missing", "default", "absent"] { assert export_origin(p, name) == "-" }
     }
@@ -313,5 +313,77 @@ test "parallel binding keeps indexed scopes, re-exports and hidden .d.ts clashes
         assert !hidden.contains("f4.d.ts(")
         assert hidden.contains("f0.ts(7,5): error TS2451: Cannot redeclare block-scoped variable 'g3'.")
         assert hidden.contains("f5.ts(1,7): error TS2451: Cannot redeclare block-scoped variable 'h5'.")
+    }
+}
+
+fn program_codes(files: Vec<(str, str)>) -> Vec<u64> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    write_all(files)?
+    let errors: Vec<Diagnostic> = []
+    let p = load_entry(files[0].0, mut errors)
+    let stats = Stats {}
+    if errors.is_empty() { check_program(p, mut stats, mut errors) }
+    let out: Vec<u64> = []
+    for e in errors { out.push(e.code) }
+    move out
+}
+
+test "a local name in a merged namespace is not looked up in the shared export scope" {
+    // The second body used to index its own table with a position in the shared one.
+    let found = codes(r#"
+        namespace N { export const a = 1; export const b = 2; export const c = 3; }
+        namespace N { const c = "own"; const s: string = c; export const d = a + b; }
+        namespace N { function c() { return 1; } c(); }
+        const n: number = N.c + N.d;
+    "#)
+    assert found.is_empty()
+}
+
+test "declarations merge only where TypeScript lets them" {
+    assert codes("type Shape = { a: 1 }; namespace Shape { export const make = 1; } const s: Shape = { a: 1 }; Shape.make;").is_empty()
+    assert codes("interface I { a: 1 } namespace I { export type T = 2; } const i: I = { a: 1 }; const t: I.T = 2;").is_empty()
+    assert codes("class C {} interface C { a: number } namespace C { export const x = 1; } C.x; new C().a;").is_empty()
+    assert codes("function f() {} namespace f { export const x = 1; } f.x; f();").is_empty()
+    assert codes("type A = 1; const A = 2; enum E { X } enum E { Y = 1 } var v = 1; var v = 2;").is_empty()
+    assert codes("type A = 1; type A = 2;")[0] == 2300
+    assert codes("class C {} class C {}")[0] == 2300
+    assert codes("const x = 1; const x = 2;")[0] == 2451
+}
+
+test "a qualified type name follows imports and renamed re-exports" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        assert program_codes([
+            ("a.ts", r#"
+                import { Shape } from "./b"; import { outer, Form } from "./c"; import * as all from "./c";
+                const box: Shape.Box = { w: 1 }; const form: Form.Box = { w: 2 }; const third: all.Form.Box = { w: 3 };
+                const kept: Shape = { k: "a" }; const text: string = outer(1);
+                const wrong: Form.Box = { w: "x" };"#),
+            ("b.d.ts", r#"declare function inner(x: number): string; declare namespace Shape { interface Box { w: number } }
+                interface Shape { k: string } export { inner, Shape };"#),
+            ("c.d.ts", r#"export { inner as outer, Shape as Form } from "./b";"#),
+        ])? == [2322]
+    }
+}
+
+test "export assignment, import equals and ambient modules reach their target" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        assert program_codes([
+            ("a.ts", r#"/// <reference path="./ambient.d.ts" />
+                import lib = require("./lib"); import { size } from "virtual"; import icon from "./a.svg";
+                import Inner = lib.Inner; const i: Inner = { a: 1 }; const n: number = lib.make();
+                const s: number = size; const u: string = icon; const bad: string = lib.make();"#),
+            ("lib.d.ts", "declare namespace lib { interface Inner { a: number } function make(): number; } export = lib;"),
+            ("ambient.d.ts", r#"declare module "virtual" { export const size: number; } declare module "*.svg" { const url: string; export default url; }"#),
+        ])? == [2322]
+    }
+}
+
+test "circular aliases end without an exponential walk" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        assert program_codes([
+            ("a.ts", r#"/// <reference path="./loop.d.ts" />
+                import c = require("moduleC"); export const x: c = 1;"#),
+            ("loop.d.ts", r#"declare module "moduleC" { import self = require("moduleD"); export = self; }
+                declare module "moduleD" { import self = require("moduleC"); export = self; }"#),
+        ])?.len() < 8
     }
 }

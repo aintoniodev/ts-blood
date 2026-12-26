@@ -24,6 +24,7 @@ fn cli(args: Vec<str>, mut kept: Option<Program>) -> u8 needs { std.sys.Fs, std.
     let single_threaded = false
     let fast = false
     let ignore_config = false
+    let list_files = false
     let out_dir = ""
     let root_dir = ""
     let i = 0u64
@@ -33,6 +34,7 @@ fn cli(args: Vec<str>, mut kept: Option<Program>) -> u8 needs { std.sys.Fs, std.
         if arg == "--version" || arg == "-v" { print_line("ts-blood 0.1.0")?; return 0 }
         if arg == "--help" || arg == "-h" {
             print_line("ts-blood [files ... | -p <tsconfig.json>] [--noEmit] [--strict] [--skipLibCheck] [--diagnostics]")?
+            print_line("  --listFilesOnly prints the files of the program and exits.")?
             print_line("  --singleThreaded uses one thread, --checkers N caps the workers, --fast checks on every core.")?
             return 0
         }
@@ -46,7 +48,7 @@ fn cli(args: Vec<str>, mut kept: Option<Program>) -> u8 needs { std.sys.Fs, std.
             else { project = args[i].clone() }
             i = i + 1
         } else if arg == "--strict" || arg == "--noEmit" || arg == "--skipLibCheck" || arg == "--diagnostics" ||
-            arg == "--singleThreaded" || arg == "--fast" || arg == "--pretty" || arg == "--ignoreConfig" {
+            arg == "--singleThreaded" || arg == "--fast" || arg == "--pretty" || arg == "--listFilesOnly" || arg == "--ignoreConfig" {
             let enabled = true
             if i < args.len() && (args[i] == "true" || args[i] == "false") {
                 enabled = args[i] == "true"
@@ -56,6 +58,7 @@ fn cli(args: Vec<str>, mut kept: Option<Program>) -> u8 needs { std.sys.Fs, std.
             else if arg == "--noEmit" { no_emit = .Some(enabled) }
             else if arg == "--skipLibCheck" { skip_lib = .Some(enabled) }
             else if arg == "--diagnostics" { diagnostics = enabled }
+            else if arg == "--listFilesOnly" { list_files = enabled }
             else if arg == "--ignoreConfig" { ignore_config = enabled }
             else if arg == "--singleThreaded" { single_threaded = enabled }
             else if arg == "--fast" { fast = enabled }
@@ -74,9 +77,14 @@ fn cli(args: Vec<str>, mut kept: Option<Program>) -> u8 needs { std.sys.Fs, std.
     options.diagnostics = diagnostics
     options.checkers = if single_threaded { 1 } else { checkers }
     options.fast = fast
+    options.list_files = list_files
     let stats = Stats { io: std.perf.now_ns() - start }
     let p = load_program(move options, mut stats, mut errors)
-    let parse_ok = errors.is_empty()
+    if p.options.list_files {
+        for file in p.files { print_line(file.path)? }
+        return 0
+    }
+    let parse_ok = p.checkable
     let checking = std.perf.now_ns()
     if parse_ok { check_program(p, mut stats, mut errors) }
     stats.check = std.perf.now_ns() - checking

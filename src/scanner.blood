@@ -39,6 +39,8 @@ priv struct Lexer {
     closing: bool = false,
     elements: Vec<Mode> = [],
     escaped: bool = false,
+    // Open type argument lists of the JSX tag being scanned.
+    angles: u64 = 0,
 }
 
 priv fn Lexer.byte(l: Lexer, delta: u64) -> u8 {
@@ -121,7 +123,8 @@ priv fn Lexer.trivia(mut l: Lexer) {
             }
             l.step()
             l.step()
-        } else { break }
+        } else if b >= 60 && l.conflict_marker() { continue }
+        else { break }
     }
 }
 
@@ -163,7 +166,16 @@ priv fn Lexer.ident(l: Lexer, first: bool) -> bool {
     }
     let cp = std.text.decode_char(l.source, l.pos.offset).c
     std.text.is_alphabetic(cp) || (!first && (std.text.is_alphanumeric(cp) ||
-        cp == 8204 || cp == 8205 || (cp >= 768 && cp <= 879)))
+        cp == 8204 || cp == 8205 || combining_mark(cp)))
+}
+
+// Marks that continue an identifier: the general blocks, Hebrew, Arabic, the
+// Indic scripts, Thai, Lao, and variation selectors.
+priv fn combining_mark(cp: u32) -> bool {
+    (cp >= 768 && cp <= 879) || (cp >= 1155 && cp <= 1159) || (cp >= 1425 && cp <= 1479) || (cp >= 1552 && cp <= 1562) ||
+        (cp >= 1611 && cp <= 1641) || (cp >= 1750 && cp <= 1773) || (cp >= 2304 && cp <= 3583 && cp != 2404 && cp != 2405) ||
+        (cp >= 3633 && cp <= 3662) || (cp >= 3761 && cp <= 3790) || (cp >= 6832 && cp <= 6911) || (cp >= 7616 && cp <= 7679) ||
+        cp == 8255 || cp == 8256 || (cp >= 8400 && cp <= 8447) || (cp >= 65024 && cp <= 65039) || (cp >= 65056 && cp <= 65071)
 }
 
 @inline
@@ -324,6 +336,11 @@ priv fn Lexer.expression_start(l: Lexer) -> bool {
     if l.result.tokens.is_empty() { return true }
     let prev = l.result.tokens[l.result.tokens.len() - 1]
     if prev.kind is .TemplateHead | .TemplateMiddle { return true }
+    // `import { h } from "h"` without a semicolon.
+    if prev.kind == .String && prev.pos.line < l.pos.line && l.result.tokens.len() > 1 &&
+        l.result.tokens[l.result.tokens.len() - 2].text == "from" { return true }
+    // A block ended on an earlier line: an operator would rarely start this one.
+    if prev.text == "}" && prev.pos.line < l.pos.line { return l.byte(1) > 32 }
     if prev.text == ")" {
         let i = l.result.tokens.len()
         let depth = 0u64
@@ -344,7 +361,7 @@ priv fn Lexer.expression_start(l: Lexer) -> bool {
     }
     match prev.text {
         "(" | "[" | "{" | "," | ";" | ":" | "?" | "return" | "throw" | "case" | "delete" |
-        "void" | "typeof" | "in" | "of" | "yield" | "await" | "default" | "else" => true,
+        "void" | "typeof" | "in" | "of" | "yield" | "await" | "default" | "else" | "new" | "do" | "instanceof" => true,
         "++" | "--" | "." | "?." => false,
         _ => prev.kind == .Operator,
     }
@@ -387,13 +404,33 @@ priv fn Lexer.operator_width(l: Lexer) -> u64 {
     1
 }
 
+// `<Tag<T> attribute>`: the inner list belongs to the tag's type arguments.
+priv fn Lexer.tag_arguments(mut l: Lexer) {
+    if l.angles > 0 { l.angles = l.angles + 1; return }
+    let count = l.result.tokens.len()
+    if count > 1 && l.result.tokens[count - 1].kind is .Identifier | .Keyword &&
+        l.result.tokens[count - 2].text is "<" | "." { l.angles = 1 }
+}
+
 priv fn Lexer.opens_element(l: Lexer) -> bool {
     if !l.tsx { return false }
     if l.mode == .JsxText { return true }
+    // `<a b=<c /> />`
+    if l.mode == .JsxTag { return !l.result.tokens.is_empty() && l.result.tokens[l.result.tokens.len() - 1].text == "=" }
     if l.mode != .Normal || !l.expression_start() { return false }
     let n = l.byte(1)
     if n == 62 { return true }
-    if !(std.text.is_ascii_alpha(n) || n == 95 || n == 36 || n >= 128) { return false }
+    if n == 32 || n == 47 {
+        // `< /* comment */ >` still opens a fragment.
+        let after = l.pos.offset + 1
+        while after + 1 < l.bytes.len() {
+            if l.bytes[after] == 32 { after = after + 1; continue }
+            if l.bytes[after] != 47 || l.bytes[after + 1] != 42 { break }
+            after = (l.source.find_from("*/", after + 2) ?? l.bytes.len()) + 2
+        }
+        return after < l.bytes.len() && l.bytes[after] == 62
+    }
+    if !(std.text.is_ascii_alpha(n) || n == 95 || n == 36 || n >= 128) || l.at("<const ") { return false }
     // A trailing comma or constraint disambiguates a generic arrow in TSX.
     let i = l.pos.offset + 1
     while i < l.source.len() {
@@ -402,7 +439,43 @@ priv fn Lexer.opens_element(l: Lexer) -> bool {
         i = i + 1
     }
     let tail: view str = l.source[i..l.source.len()]
+    if tail.starts_with(">(") && arrow_follows(l.bytes, i + 1) { return false }
     !tail.starts_with(",") && !tail.starts_with(" extends ") && !tail.starts_with(" = ")
+}
+
+// Whether the parentheses opening at `at` are followed by `=>`, as in a generic
+// function type.
+priv fn arrow_follows(src: [u8], at: u64) -> bool {
+    let depth = 0u64
+    let i = at
+    while i < src.len() {
+        if src[i] == 40 { depth = depth + 1 }
+        else if src[i] == 41 {
+            depth = depth - 1
+            if depth == 0 { break }
+        } else if src[i] == 60 && i + 1 < src.len() && src[i + 1] == 47 { return false }
+        i = i + 1
+    }
+    i = i + 1
+    while i < src.len() && (src[i] == 32 || src[i] == 10 || src[i] == 13) { i = i + 1 }
+    i + 1 < src.len() && src[i] == 61 && src[i + 1] == 62
+}
+
+// A merge conflict marker fills the start of a line. The part between `=======`
+// and `>>>>>>>` is skipped with its markers.
+priv fn Lexer.conflict_marker(mut l: Lexer) -> bool {
+    if l.pos.column != 1 { return false }
+    let base = l.at("=======") || l.at("|||||||")
+    if !base && !l.at("<<<<<<< ") && !l.at(">>>>>>> ") { return false }
+    report(mut l.result.errors, l.file, l.pos, 1185, "Merge conflict marker encountered.")
+    let at_end = false
+    while l.pos.offset < l.source.len() {
+        while l.pos.offset < l.source.len() && !l.line_break() { l.step() }
+        if !base || at_end || l.pos.offset == l.source.len() { break }
+        l.step()
+        at_end = l.at(">>>>>>> ")
+    }
+    true
 }
 
 priv fn Lexer.next_kind(mut l: Lexer) -> TokenKind {
@@ -411,12 +484,18 @@ priv fn Lexer.next_kind(mut l: Lexer) -> TokenKind {
         while l.pos.offset < l.source.len() && l.byte(0) != 60 && l.byte(0) != 123 { l.step(); l.run(60, 123, 123) }
         return .JsxText
     }
-    if b == 60 && l.opens_element() {
+    if b == 60 && l.angles == 0 && l.opens_element() {
         l.closing = l.byte(1) == 47
         if !l.closing { l.elements.push(l.mode) }
         l.mode = .JsxTag
         l.step()
         return .Punctuation
+    }
+    if l.mode == .JsxTag && b == 60 { l.tag_arguments() }
+    if l.mode == .JsxTag && b == 62 && l.angles > 0 {
+        l.angles = l.angles - 1
+        l.step()
+        return .Operator
     }
     if l.mode == .JsxTag && b == 62 {
         let self_closed = l.pos.offset > 0 && l.source.byte(l.pos.offset - 1) == 47
@@ -459,8 +538,15 @@ priv fn Lexer.next_kind(mut l: Lexer) -> TokenKind {
     }
 }
 
+// JavaScript files may contain JSX whatever their extension.
+fn jsx_file(path: str) -> bool { path.ends_with(".tsx") || javascript(path) }
+
+fn javascript(path: str) -> bool {
+    path.ends_with(".js") || path.ends_with(".jsx") || path.ends_with(".mjs") || path.ends_with(".cjs")
+}
+
 pub fn scan(file: str, source: str) -> Scan {
-    let l = Lexer { file: file.clone(), source, bytes: source, tsx: file.ends_with(".tsx") }
+    let l = Lexer { file: file.clone(), source, bytes: source, tsx: jsx_file(file) }
     l.result.tokens.reserve(source.len() / 4 + 16)
     while l.pos.offset < source.len() {
         if l.mode != .JsxText { l.trivia() }

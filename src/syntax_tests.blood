@@ -1,0 +1,186 @@
+namespace tsblood
+
+// One construct per line, so a failure names the line that did not parse.
+fn rejected(path: str, sources: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for source in sources {
+        let errors: Vec<Diagnostic> = []
+        let _ = fixture(path, source, mut errors)
+        if !errors.is_empty() { out.push("$source => ${errors[0].code} ${errors[0].message}") }
+    }
+    move out
+}
+
+fn parsed(source: str) -> Node {
+    let errors: Vec<Diagnostic> = []
+    let f = fixture("one.ts", source, mut errors)
+    assert errors.is_empty()
+    f.tree.children[0].clone()
+}
+
+// The first node of a kind, depth first.
+fn find_kind(n: Node, kind: Kind) -> Option<Node> {
+    if n.kind == kind { return .Some(n.clone()) }
+    for child in n.children {
+        let found = find_kind(child, kind)
+        if found.is_some() { return move found }
+    }
+    .None
+}
+
+fn first_code(source: str) -> u64 {
+    let errors: Vec<Diagnostic> = []
+    let _ = fixture("one.ts", source, mut errors)
+    if errors.is_empty() { 0 } else { errors[0].code }
+}
+
+test "arrow functions with return types, tuples, functions and generics" {
+    assert rejected("a.ts", [
+        "const f = (x: number): string => '';",
+        "const f = (): [number, string] => [1, ''];",
+        "const f = (): ((ctx: number) => void) => (ctx) => {};",
+        "const f = (): (() => void) | undefined => undefined;",
+        "const f = async <T,>(x: T): Promise<T> => x;",
+        "const f = <T extends { a: 1 }, U = T>(x: T, ...r: U[]): x is T => true;",
+        "const f = ({ a, b: [c] }: X = {}, [d = 1] = []) => a;",
+        "const f = c ? (x) : (y) => y;",
+        "const f = c ? (x): number => x : 0;",
+        "const f = (a, b,) => a;",
+    ]).is_empty()
+    let arrow = find_kind(parsed("const f = (): ((ctx: number) => void) => g;"), .Arrow)
+    assert arrow.is_some()
+    // `a ? (b) : c => d` keeps the conditional: its branch is not an arrow.
+    let branch = find_kind(parsed("const f = a ? (b) : c => d;"), .Conditional)
+    assert branch.is_some()
+}
+
+test "type arguments in calls, new, tags and instantiation expressions" {
+    assert rejected("a.ts", [
+        "f<string>(1); f<A<B<C>>>(x); new Map<string, () => void>();",
+        "new Map<string, number>; tag<string>`a$${1}b`; a?.b<T>(1);",
+        "const make = Box<string>; const g = f<number>, h = 1;",
+        "f<{ a: 1 }>({ a: 1 }); f<typeof x[number]>(x); f<'a' | 'b'>('a');",
+        "if (a < b && c > d) {} f(a < b, c > d);",
+    ]).is_empty()
+    let made = find_kind(parsed("const make = Box<string>;"), .Instantiation)
+    assert made.is_some()
+    let compared = find_kind(parsed("const c = a < b > d;"), .Instantiation)
+    assert compared.is_none()
+}
+
+test "nested, computed and defaulted destructuring" {
+    assert rejected("a.ts", [
+        "const { a: { b = 1, ...rest }, [key]: c = 2, 'd-e': d, 0: z } = x;",
+        "const [, [a, , b] = [], ...[c]] = x;",
+        "function f({ a = 1, b: { c } = {} }: X, [d]: number[] = []) {}",
+        "for (const [k, { v }] of xs) {} for (const { a } = x; ;) {}",
+        "({ a, b: [c.d], ...e } = x); [a.b, c = 1] = x;",
+        "try {} catch ({ message }) {} try {} catch {}",
+    ]).is_empty()
+}
+
+test "meta properties, private names, and other expressions" {
+    assert rejected("a.ts", [
+        "function F() { return new.target; } const u = import.meta.url;",
+        "const m = import('./a'); const n = await import('./b');",
+        "class A { #x = 1; static has(o: A) { return #x in o && o.#x; } }",
+        "function* g() { yield; yield* g(); const x = yield 1; }",
+        "async function* g() { for await (const x of y) yield x; }",
+        "const o = { a: 1 } satisfies X as Y; const p = <const>['a'];",
+        "{ using a = f(); } async function f() { await using b = g(); }",
+        "label: for (;;) { continue label; } var using = 1; using;",
+        "const o = { get a() { return 1 }, set a(v) {}, async *b() {}, [c]: 1, 'd'() {} };",
+        "a ??= b; a ||= c; a &&= d; a **= 2; const x = a?.[0]?.(b)!;",
+    ]).is_empty()
+    assert find_kind(parsed("const u = import.meta.url;"), .MetaProperty).is_some()
+}
+
+test "module forms" {
+    assert rejected("a.ts", [
+        "import a = require('m'); export import b = a.c; import type T = a.T;",
+        "import d, * as ns from 'm'; import type { A } from 'm'; import { type B, default as C } from 'm';",
+        "import 'side'; import data from './d.json' with { type: 'json' };",
+        "import { 'string name' as x } from 'm'; export { x as 'other name' };",
+        "export * from 'm'; export * as ns from 'm'; export type * from 'm'; export type * as t from 'm';",
+        "export default class {} ", "export default function () {}", "export default abstract class A {}",
+        "export default interface I {}", "export default async () => 1;", "export = a;",
+        "export type { A } from 'm'; export type B = 1; export declare const c: number;",
+        "declare module 'm' { export = x; } declare module 'n'; declare global { interface W {} }",
+        "namespace A.B.C { export const x = 1; } export as namespace Lib;",
+    ]).is_empty()
+    let required = parsed("import fs = require('fs');")
+    let alias = find_kind(required, .ImportEquals)
+    assert alias.is_some()
+    let assigned = find_kind(parsed("export = a.b;"), .ExportAssignment)
+    assert assigned.is_some()
+}
+
+test "decorators" {
+    assert rejected("a.ts", [
+        "@dec class A {}", "@dec() @ns.other({ a: 1 }) export class A {}", "export @dec class A {}",
+        "@(f ? a : b) class A {}", "const A = @dec class {};",
+        "class A { @dec x = 1; @dec() static m() {} @dec get y() { return 1 } @dec accessor z = 1; }",
+        "class A { constructor(@Inject() private readonly a: B, @opt b?: C) {} m(@p() x) {} }",
+    ]).is_empty()
+    let class_node = find_kind(parsed("@dec() class A { @prop x = 1 }"), .Class)
+    assert class_node.is_some()
+    assert find_kind(parsed("class A { @prop x = 1 }"), .Decorator).is_some()
+}
+
+test "class member forms" {
+    assert rejected("a.ts", [
+        "abstract class A<in out T> extends B<T> implements C, D<T> { abstract m(): void; abstract x: number; protected abstract get y(): 1; }",
+        "class A extends B { override m() {} static override readonly x = 1; declare y: string; accessor z = 1; static accessor w; }",
+        "class A { #a?: number; #m() {} static #s = 1; get #g() { return 1 } static { this.#s = 2; } }",
+        "class A { [key: string]: unknown; static [key: number]: string; readonly [k: symbol]: 1; }",
+        "class A { constructor(public a: 1, protected readonly b = 2, override c?: 3) { super(); } }",
+        "class A { static = 1; get = 2; set; async() {} readonly?: 1; declare() {} accessor; type!: string }",
+        "class A { m(): void; m(x?: 1): void {} *g() {} async *h() {} [Symbol.iterator]() {} 'q'() {} 1() {} }",
+        "class A extends (class {}) {} class B extends mixin(A)<T> {} class C { ; }",
+    ]).is_empty()
+    let block = find_kind(parsed("class A { static x = 1; static { A.x = 2; } }"), .Class)
+    assert block.is_some()
+}
+
+test "type forms" {
+    assert rejected("a.ts", [
+        "type A = `on$${Capitalize<K>}-$${number}`; type B = [first: string, second?: number, ...rest: X[]];",
+        "declare const s: unique symbol; type R = readonly [1, 2]; type Q = readonly string[];",
+        "type C = abstract new (...args: any[]) => object; type D = new <T>(x: T) => T;",
+        "function f<const T extends readonly unknown[]>(x: T) {} interface I<in T, out U> {}",
+        "type G = | 'a' | 'b'; type H = & A & B; type N = -1 | 1n;",
+        "type I = import('./a').B<string>['c']; type J = typeof import('./a'); type K = typeof a.b<string>;",
+        "type L = T extends [infer H extends string, ...infer R] ? H : never;",
+        "type M = { +readonly [K in keyof T as `x$${K}`]+?: T[K] }; type O = { get a(): 1; set a(v: 2); new (): O; <T>(x: T): T };",
+        "function g(x: unknown): asserts x is string {} function h(x): asserts x {} class T { is(): this is U { return true } }",
+        "type P = A[number]['b'][]; type S = (new () => A) | (() => B); type U = (a: 1, b?: 2) => (c) => void;",
+        "let x: undefined | null; type V = { a: 1, b: 2; c: 3 }; type W = asserts; type X = { readonly: 1 };",
+    ]).is_empty()
+    assert find_kind(parsed("type A = `a$${B}`;"), .TemplateType).is_some()
+}
+
+test "contextual keywords stay usable as names" {
+    assert rejected("a.ts", [
+        "let type = 1, of = 2, as = 3, async = 4, get = 5, namespace = 6, module = 7, declare = 8;",
+        "type = 2; declare = 3; module = 4; namespace\n.x; async(1); type\n= 3;",
+        "interface type { type: type } function abstract() {} abstract();",
+    ]).is_empty()
+}
+
+test "JSX with type arguments, namespaces, fragments and comments" {
+    assert rejected("a.tsx", [
+        "const a = <Foo<string> x={1} {...r} data-a='b' />;",
+        "const a = <><a.b.c>text &amp; {/* note */}{...xs}</a.b.c></>;",
+        "const a = < /*open*/ ></ /*close*/>;",
+        "const a = <svg:rect xlink:href='x' />; const b = <A b=<i /> />;",
+        "const f = <T,>(x: T) => x; const g = <T extends X>(x: T) => <p>{x}</p>;",
+        "import { h } from 'h'\n<h></h>",
+    ]).is_empty()
+}
+
+test "invalid forms report the codes tsc reports" {
+    assert first_code("const = 1;") == 1134
+    assert first_code("let x: = 1;") == 1110
+    assert first_code("f(1") == 1005
+    assert first_code("if (a) }") == 1109
+}

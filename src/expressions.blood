@@ -35,6 +35,11 @@ fn Checker.expression_inner(mut c: Checker, p: Program, n: Node, expected: TyId)
         .Call | .New => c.call(p, n),
         .Binary => c.binary(p, n),
         .Unary | .Update => c.unary(p, n),
+        .Instantiation => {
+            let value = c.expression(p, n.children[0])
+            let args = c.arguments(p, n)
+            c.applied(p, n, value, args)
+        },
         .Conditional => {
             let condition = n.children[0]
             c.evaluate(p, condition)
@@ -100,6 +105,10 @@ fn Checker.object_literal(mut c: Checker, p: Program, n: Node, expected: TyId) -
             result.merge(c.pool.get(value))
             continue
         }
+        if field.flags.computed {
+            c.computed_field(p, field, mut result)
+            continue
+        }
         let name = c.pool.intern(field.text)
         let expected_field = c.pool.property(expected, name, c.strict) ?? TY_ANY
         let value = if field.kind == .Method { c.check_function(p, field, expected_field) }
@@ -111,6 +120,16 @@ fn Checker.object_literal(mut c: Checker, p: Program, n: Node, expected: TyId) -
         result.put(FieldData { name, ty: value, flags: field.flags, pos: field.pos })
     }
     c.pool.alloc(move result)
+}
+
+// `[key]: value` has a known name only when the key has a literal type.
+fn Checker.computed_field(mut c: Checker, p: Program, field: Node, mut result: TyData) {
+    let key = c.expression(p, field.children[0])
+    let value = if field.kind == .Method { c.check_function(p, field, TY_ANY) } else { c.widened_expression(p, field.children[field.children.len() - 1]) }
+    let named = c.pool.is_literal(key) || c.pool.kind(key) == .Symbol
+    let name = if c.pool.is_literal(key) { c.pool.get(key).name } else if named { c.pool.intern(field.text) } else { NAME_STRING }
+    if !named && result.index_type(false) is .Some(other) { value = c.pool.either(value, other.ty) }
+    result.put(FieldData { name, ty: value, index: !named, pos: field.pos })
 }
 
 fn Checker.array_literal(mut c: Checker, p: Program, n: Node, expected: TyId) -> TyId {
@@ -154,11 +173,22 @@ fn Checker.const_expr(mut c: Checker, p: Program, n: Node) -> TyId {
     c.expression(p, n)
 }
 
+// `f<string>` without a call: a signature whose type parameters are gone.
+fn Checker.applied(mut c: Checker, p: Program, n: Node, value: TyId, args: Vec<TyId>) -> TyId {
+    if args.is_empty() || c.pool.kind(value) != .Function || c.pool.arity(value) < 2 { return value }
+    let applied = c.specialize(p, n, value, args, [])
+    let plain = c.pool.get(applied).to_owned()
+    plain.parts.truncate(1)
+    plain.target = .None
+    c.pool.alloc(move plain)
+}
+
 fn Checker.unary(mut c: Checker, p: Program, n: Node) -> TyId {
+    if n.children.is_empty() { return TY_ANY }
     let value = c.expression(p, n.children[0])
     match n.text {
         "typeof" => TY_STRING, "!" | "delete" => TY_BOOLEAN, "void" => TY_UNDEFINED,
-        "await" => c.pool.awaited(value), "yield" => value,
+        "await" => c.pool.awaited(value), "yield" => TY_ANY,
         "-" if c.pool.kind(value) is .NumberLiteral | .BigIntLiteral => c.pool.literal("-${c.pool.text(c.pool.get(value).name)}"),
         _ => {
             if n.kind == .Update { c.writable(p, n.children[0]) }
@@ -180,7 +210,7 @@ fn Checker.writable(mut c: Checker, p: Program, left: Node) {
     if left.kind == .Identifier && p.bindings.lookup(left.scope_id, left.text) is .Some(key) {
         let declaration = p.decl(p.bindings.symbol(key).sites[0])
         if declaration.flags.constant { c.error(p, left, 2588, "Cannot assign to '${left.text}' because it is a constant.") }
-        if declaration.kind == .ImportSpecifier { c.error(p, left, 2632, "Cannot assign to '${left.text}' because it is an import.") }
+        if alias_kind(declaration.kind) { c.error(p, left, 2632, "Cannot assign to '${left.text}' because it is an import.") }
     } else if left.kind is .Element | .Member {
         let receiver = c.expression(p, left.children[0])
         let ro_index = if c.pool.get(receiver).index_type(true) is .Some(idx) { idx.flags.readonly } else { false }
@@ -196,6 +226,7 @@ fn Checker.binary(mut c: Checker, p: Program, n: Node) -> TyId {
     let lhs = n.children[0]
     let rhs = n.children[1]
     let op = n.text
+    if op == "in" && lhs.text.starts_with("#") { c.evaluate(p, rhs); return TY_BOOLEAN }
     let left = c.expression(p, lhs)
     if op == "&&" || op == "||" || op == "??" {
         let saved = c.facts.len()

@@ -32,11 +32,16 @@ const NAME_SYMBOL: Name = Name { id: 3 }
 const NAME_NUMBER: Name = Name { id: 4 }
 const NAME_OBJECT: Name = Name { id: 5 }
 
+@derive(Copy, Eq, Hash)
+struct TypePair { left: TyId, right: TyId }
+
 struct TyPool {
     types: Vec<TyData> = [],
     names: Map<str, Name> = Map.new<str, Name>(),
     interned: Map<u64, TyId> = Map.new<u64, TyId>(),
     relations: Map<u64, bool> = Map.new<u64, bool>(),
+    // Intersections already built.
+    meets: std.Map<TypePair, TyId> = std.Map.new<TypePair, TyId>(),
 }
 
 fn TyPool.new() -> TyPool {

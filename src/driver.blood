@@ -38,16 +38,31 @@ fn Stats.format(s: Stats, p: Program) -> str {
     move text
 }
 
-priv fn link_source(opt: Options, mut file: SourceFile, mut paths: Vec<str>, mut indices: std.Map<str, u64>) needs { std.sys.Fs } {
-    for stmt in file.tree.children {
-        if !(stmt.kind is .Import | .Export) || stmt.text.is_empty() { continue }
-        let .Some(dep) = resolve_module(opt, file.path, stmt.text) else { continue }
-        let target = indices.get_cloned_str(dep) ?? paths.len()
-        if target == paths.len() {
-            indices.insert(dep.clone(), target)
-            paths.push(move dep)
-        }
-        file.dependencies.insert(stmt.text.clone(), target)
+// Paths to load, in the order found, and the index of each.
+priv struct Queue { paths: Vec<str> = [], indices: std.Map<str, u64> = std.Map.new<str, u64>() }
+
+priv fn Queue.add(mut q: Queue, move path: str) -> u64 {
+    if q.indices.get_cloned_str(path) is .Some(index) { return index }
+    let index = q.paths.len()
+    q.indices.insert(path.clone(), index)
+    q.paths.push(move path)
+    index
+}
+
+priv fn link_source(opt: Options, mut resolver: Resolver, mut file: SourceFile, mut queue: Queue, mut errors: Vec<Diagnostic>) needs { std.sys.Fs } {
+    for reference in file.references {
+        if reference.path {
+            let path = join_path(parent_dir(file.path), reference.name)
+            if file_exists(path) { let _ = queue.add(move path) }
+            else if !is_source(path) && first_file(path, false) is .Some(found) { let _ = queue.add(move found) }
+            else { report(mut errors, file.path, Position {}, 6053, "File '$path' not found.") }
+        } else if resolver.type_package(opt, file.path, reference.name) is .Some(path) { let _ = queue.add(move path) }
+        else if !file.declaration { report(mut errors, file.path, Position {}, 2688, "Cannot find type definition file for '${reference.name}'.") }
+    }
+    for spec in file.requests {
+        let .Some(path) = resolver.resolve(opt, file.path, spec) else { continue }
+        if is_source(path) || (javascript(path) && opt.allow_js) { file.dependencies.insert(spec.clone(), queue.add(move path)) }
+        else { file.untyped.insert(spec.clone(), move path) }
     }
 }
 
@@ -122,29 +137,40 @@ pub fn load_program(move options: Options, mut stats: Stats, mut errors: Vec<Dia
             Vec.new<str>()
         },
     }
-    if paths.is_empty() && errors.is_empty() {
+    if paths.is_empty() && errors.is_empty() && !options.references {
         report(mut errors, "", Position {}, 18003, "No inputs were found in config file.")
     }
     stats.io = stats.io + std.perf.now_ns() - start
-    let indices = std.Map.new<str, u64>()
-    for i in 0..paths.len() { if !indices.contains_str(paths[i]) { indices.insert(paths[i].clone(), i) } }
+    let queue = Queue {}
+    for path in move paths { let _ = queue.add(move path) }
+    let resolver = Resolver {}
+    let anchor = join_path(options.base, "tsconfig.json")
+    let wanted = if options.types.contains("*") { all_type_packages(options) } else { options.types.clone() }
+    for name in wanted {
+        if name == "*" { continue }
+        if resolver.type_package(options, anchor, name) is .Some(path) { let _ = queue.add(move path) }
+        else { report(mut errors, "", Position {}, 2688, "Cannot find type definition file for '$name'.") }
+    }
     let files: Vec<SourceFile> = []
-    while files.len() < paths.len() {
+    while files.len() < queue.paths.len() {
         start = std.perf.now_ns()
-        let loaded = load_wave(paths[files.len()..paths.len()], options.checkers)
+        let loaded = load_wave(queue.paths[files.len()..queue.paths.len()], options.checkers)
         stats.add_wave(loaded, std.perf.now_ns() - start)
         start = std.perf.now_ns()
         for item in move loaded {
             let LoadedFile { file, errors: found, .. } = move item
             stats.lines = stats.lines + file.lines
             errors.append_move(move found)
-            link_source(options, mut file, mut paths, mut indices)
+            link_source(options, mut resolver, mut file, mut queue, mut errors)
             files.push(move file)
         }
         stats.resolve = stats.resolve + std.perf.now_ns() - start
     }
     start = std.perf.now_ns()
+    // A clash between declarations is a semantic error, as in tsc: it does not
+    // stop checking, while a syntax or configuration error does.
+    let checkable = errors.is_empty()
     let bindings = bind_parallel(mut files, mut errors, options.checkers, options.skip_lib_check)
     stats.bind = std.perf.now_ns() - start
-    Program { options: move options, files: move files, bindings: move bindings }
+    Program { options: move options, files: move files, bindings: move bindings, checkable }
 }

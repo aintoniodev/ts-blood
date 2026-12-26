@@ -1,24 +1,28 @@
 namespace tsblood
 
 test "JSONC options keep globs, trailing commas, and literal slashes" {
-    let errors: Vec<Diagnostic> = []
-    let config = parse_config("pkg/tsconfig.json", r#"{
-        // an ordinary configuration
-        "compilerOptions": {"strict": false, "noEmit": true, "target":"es2022",
-            "rootDir":"src", "outDir": "dist", "paths": {"@lib/*": ["./src/lib/*",]},},
-        "include":["src/**/*.ts", "src/**/*.tsx"], /* c */ "exclude":["**/*.test.ts"],
-    }"#, mut errors)
-    assert errors.is_empty()
-    assert !config.strict
-    assert config.no_emit
-    assert config.target == "es2022"
-    assert config.root_dir == "pkg/src"
-    assert config.out_dir == "pkg/dist"
-    assert matches_path(config.include, "src/app.ts")
-    assert matches_path(config.include, "src/views/home.tsx")
-    assert !matches_path(config.include, "src/views/home.js")
-    assert matches_path(config.exclude, "src/foo.test.ts")
-    assert alias_capture(config.aliases[0].pattern, "@lib/foo") == .Some("foo")
+    provide { std.sys.MemFs } {
+        let errors: Vec<Diagnostic> = []
+        std.sys.Fs.make_dir_all("pkg")?
+        std.sys.write_text("pkg/tsconfig.json", r#"{
+            // an ordinary configuration
+            "compilerOptions": {"strict": false, "noEmit": true, "target":"es2022",
+                "rootDir":"src", "outDir": "dist", "paths": {"@lib/*": ["./src/lib/*",]},},
+            "include":["src/**/*.ts", "src/**/*.tsx"], /* c */ "exclude":["**/*.test.ts"],
+        }"#)?
+        let config = load_config("pkg", mut errors)
+        assert errors.is_empty()
+        assert !config.strict
+        assert config.no_emit
+        assert config.target == "es2022"
+        assert config.root_dir == "pkg/src"
+        assert config.out_dir == "pkg/dist"
+        assert matches_path(config.include, "src/app.ts")
+        assert matches_path(config.include, "src/views/home.tsx")
+        assert !matches_path(config.include, "src/views/home.js")
+        assert matches_path(config.exclude, "src/foo.test.ts")
+        assert alias_capture(config.aliases[0].pattern, "@lib/foo") == .Some("foo")
+    }
 }
 
 test "resolver loads aliased imports and reexports outside the include set once, even in cycles" {
