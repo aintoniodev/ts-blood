@@ -1,0 +1,96 @@
+namespace tsblood
+
+fn sharding_program(mut errors: Vec<Diagnostic>) -> Program {
+    let files: Vec<SourceFile> = []
+    for i in 0..24 {
+        let filler = "{ const a = $i; }\n".repeat(i % 5)
+        let source = "export {};\ntype Row = { [K in 'id' | 'size']: number };\n${filler}const bad: Row = { id: 'x', size: $i };\nconst gone: Missing$i = 1;"
+        // Neighbouring indices land in different directories, so merging in
+        // shard order cannot accidentally look like file order.
+        files.push(fixture("pkg${i % 3}/file$i.ts", if i % 4 == 0 { "export const ok = $i;" } else { source }, mut errors))
+    }
+    let bindings = bind(mut files, mut errors)
+    Program { files: move files, bindings: move bindings, options: Options {} }
+}
+
+test "parallel checking reports exactly what one thread reports, in the same order" {
+    provide { std.tasks.PoolTasks } {
+        let errors: Vec<Diagnostic> = []
+        let p = sharding_program(mut errors)
+        assert errors.is_empty()
+        let stats = Stats {}
+        check_with(p, 1, mut stats, mut errors)
+        assert errors.len() == 36
+        assert plan_shards(p.files, checked_files(p.files, false), 4).len() > 4
+        // Explicit worker counts, so a one-core host still runs several shards.
+        for workers in 2..9 {
+            let again: Vec<Diagnostic> = []
+            let parallel = Stats {}
+            check_with(p, workers, mut parallel, mut again)
+            let repeated: Vec<Diagnostic> = []
+            let rerun = Stats {}
+            check_with(p, workers, mut rerun, mut repeated)
+            assert again.len() == errors.len()
+            for i in 0..errors.len() { assert again[i].format() == errors[i].format() }
+            // Each shard warms its own caches, so the counters depend on the
+            // plan, but never on which thread ran a shard or when.
+            assert parallel.types >= stats.types
+            assert parallel.types == rerun.types
+            assert parallel.instantiations == rerun.instantiations
+            assert parallel.mapped_types == rerun.mapped_types
+            assert parallel.indexed_accesses == rerun.indexed_accesses
+            assert parallel.key_queries == rerun.key_queries
+            assert parallel.check_allocations > 0
+        }
+    }
+}
+
+test "shards cover every file once, largest first, grouped by directory" {
+    let errors: Vec<Diagnostic> = []
+    let p = sharding_program(mut errors)
+    for workers in 1..9 {
+        let shards = plan_shards(p.files, checked_files(p.files, false), workers)
+        let seen: Vec<u64> = []
+        for i in 0..shards.len() {
+            assert !shards[i].files.is_empty()
+            if i > 0 { assert shards[i - 1].bytes >= shards[i].bytes }
+            for file in shards[i].files { seen.push(file) }
+        }
+        seen.sort()
+        assert seen.len() == p.files.len()
+        for i in 0..seen.len() { assert seen[i] == i }
+    }
+    assert plan_shards(p.files, checked_files(p.files, false), 1).len() == 1
+    // One package per third of the files: a shard never returns to a directory it left.
+    for shard in plan_shards(p.files, checked_files(p.files, false), 2) {
+        let changes = 0u64
+        for i in 1..shard.files.len() {
+            if parent_dir(p.files[shard.files[i]].path) != parent_dir(p.files[shard.files[i - 1]].path) { changes = changes + 1 }
+        }
+        assert changes < 3
+    }
+}
+
+test "skipLibCheck keeps declaration files out of every shard" {
+    let errors: Vec<Diagnostic> = []
+    let files: Vec<SourceFile> = [
+        fixture("a.ts", "export {};", mut errors), fixture("lib.d.ts", "declare const n: Missing;", mut errors), fixture("b.ts", "export {};", mut errors),
+    ]
+    assert checked_files(files, true) == [0, 2]
+    assert checked_files(files, false) == [0, 1, 2]
+    for workers in 1..4 {
+        for shard in plan_shards(files, checked_files(files, true), workers) { assert !shard.files.contains(1) }
+    }
+}
+
+test "worker count follows the flags, the file count and the machine" {
+    assert checker_workers(Options {}, 267, 10) == 10
+    assert checker_workers(Options {}, 9, 10) == 2
+    assert checker_workers(Options {}, 3, 10) == 1
+    assert checker_workers(Options {}, 0, 10) == 1
+    assert checker_workers(Options { fast: true }, 9, 10) == 9
+    assert checker_workers(Options { fast: true }, 267, 10) == 10
+    assert checker_workers(Options { checkers: 1, fast: true }, 267, 10) == 1
+    assert checker_workers(Options { checkers: 3, fast: true }, 267, 10) == 3
+    assert checker_workers(Options { checkers: 64 }, 267, 10) == 10
+}

@@ -68,7 +68,7 @@ test "parallel loading matches --singleThreaded in file order, nodes and diagnos
 
         let serial_errors: Vec<Diagnostic> = []
         let serial_stats = Stats {}
-        let serial = load_program(Options { files: roots.clone(), workers: 1 }, mut serial_stats, mut serial_errors)
+        let serial = load_program(Options { files: roots.clone(), checkers: 1 }, mut serial_stats, mut serial_errors)
         assert serial.files.len() == 51
         assert serial.files[25].path == "leaf0.ts"
         assert serial.files[26].path == "shared.ts"
@@ -79,7 +79,7 @@ test "parallel loading matches --singleThreaded in file order, nodes and diagnos
         for workers in worker_counts {
             let errors: Vec<Diagnostic> = []
             let stats = Stats {}
-            let parallel = load_program(Options { files: roots.clone(), workers }, mut stats, mut errors)
+            let parallel = load_program(Options { files: roots.clone(), checkers: workers }, mut stats, mut errors)
             assert parallel.files.len() == serial.files.len()
             for i in 0..serial.files.len() {
                 let a: view SourceFile = serial.files[i]
