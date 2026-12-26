@@ -93,7 +93,7 @@ pub fn load_program(move options: Options, mut stats: Stats, mut errors: Vec<Dia
         i = i + 1
     }
     start = std.perf.now_ns()
-    let bindings = bind(mut files, mut errors)
+    let bindings = bind(mut files, mut errors, options.skip_lib_check)
     stats.bind = std.perf.now_ns() - start
     Program { options: move options, files: move files, bindings: move bindings }
 }

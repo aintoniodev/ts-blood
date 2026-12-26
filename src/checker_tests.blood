@@ -200,8 +200,73 @@ test "ambient declarations are checked unless explicitly suppressed" {
         p.options.skip_lib_check = true
         check_program(p, mut stats, mut errors)
         assert errors.is_empty()
-        assert stats.types > 0
+        assert stats.types == 0
     }
+}
+
+fn check_with_library(names: Vec<str>, library: str, source: str, skip: bool) -> Vec<str> {
+    provide { std.sys.MemFs } {
+        let errors: Vec<Diagnostic> = []
+        try {
+            std.sys.write_text("lib.d.ts", library)?
+            std.sys.write_text("main.ts", source)?
+        } catch { std.sys.IoError { .. } => { return ["write failed"] }, }
+        let stats = Stats {}
+        let options = Options { files: names.clone(), skip_lib_check: skip }
+        let p = load_program(move options, mut stats, mut errors)
+        check_program(p, mut stats, mut errors)
+        sort_diagnostics(mut errors)
+        let result: Vec<str> = []
+        for i in 0..errors.len() {
+            if i == 0 || !duplicate(errors[i - 1], errors[i]) { result.push("${errors[i].file} ${errors[i].code}") }
+        }
+        move result
+    }
+}
+
+test "skipLibCheck hides library errors but still types its generics, namespaces and values" {
+    let library = r#"
+        interface Base { id: string }
+        interface Wrong extends Base { id: number }
+        interface Box<T> { value: T; bad: Missing }
+        declare namespace Shop {
+            namespace Inner { type Unwrap<T> = T extends Promise<infer U> ? U : T; }
+            interface Item extends Base { price: number }
+            const boxed: Box<Item>;
+            function pick<T, K extends keyof T>(item: T, key: K): T[K];
+        }
+    "#
+    let source = r#"
+        const good: number = Shop.pick(Shop.boxed.value, "price");
+        const inherited: string = Shop.boxed.value.id;
+        const unwrapped: Shop.Inner.Unwrap<Promise<number>> = 1;
+        const wrongKey: string = Shop.pick(Shop.boxed.value, "price");
+        const wrongInfer: string = unwrapped;
+        const wrongShape: Box<number> = 5;
+    "#
+    let names: Vec<str> = ["lib.d.ts", "main.ts"]
+    let full = check_with_library(names, library, source, false)
+    assert full == ["lib.d.ts 2430", "lib.d.ts 2304", "main.ts 2322", "main.ts 2322", "main.ts 2322"]
+    let skipped = check_with_library(names, library, source, true)
+    assert skipped == ["main.ts 2322", "main.ts 2322", "main.ts 2322"]
+}
+
+test "skipLibCheck ignores broken imports and exports of a declaration module" {
+    let library = r#"import { gone } from "./missing"; export { ghost }; export declare const broken: gone; export declare const n: number;"#
+    let source = r#"import { broken, n } from "./lib"; const a: number = broken; const b: string = n;"#
+    let names: Vec<str> = ["main.ts"]
+    assert check_with_library(names, library, source, false) == ["lib.d.ts 2307", "lib.d.ts 2304", "main.ts 2322"]
+    assert check_with_library(names, library, source, true) == ["main.ts 2322"]
+}
+
+test "skipLibCheck reports a duplicate only in the source file, in either load order" {
+    let library = "declare const shared: number; type Twice = 1; type Twice = 2;"
+    let library_first: Vec<str> = ["lib.d.ts", "main.ts"]
+    let source_first: Vec<str> = ["main.ts", "lib.d.ts"]
+    assert check_with_library(library_first, library, "const other = 3;", false) == ["lib.d.ts 2300", "lib.d.ts 2300"]
+    assert check_with_library(library_first, library, "const other = 3;", true) == []
+    assert check_with_library(library_first, library, "const shared = 3;", true) == ["main.ts 2451"]
+    assert check_with_library(source_first, library, "const shared = 3;", true) == ["main.ts 2451"]
 }
 
 test "recursive shape comparison unfolds only the supplied branches" {

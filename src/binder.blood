@@ -147,6 +147,20 @@ priv struct Binder {
     root: u64 = 0,
     global_script: bool = false,
     declaration: bool = false,
+    // Paths by file index, "" for a .d.ts. Filled only under skipLibCheck.
+    sources: Vec<str> = [],
+}
+
+// skipLibCheck hides duplicates located in a .d.ts. If the other declaration
+// is in a source file, the clash is reported there instead of being lost.
+priv fn Binder.conflict(mut b: Binder, old: Site, pos: Position, code: u64, move message: str) {
+    if b.declaration && !b.sources.is_empty() {
+        let source = b.sources[old.file].clone()
+        if !source.is_empty() { report(mut b.errors, source, old.pos, code, move message) }
+        return
+    }
+    if old.file == b.file { report(mut b.errors, b.path, old.pos, code, message.clone()) }
+    report(mut b.errors, b.path, pos, code, move message)
 }
 
 priv fn Binder.declare(mut b: Binder, n: Node, id: u64, module_name: str) {
@@ -163,8 +177,7 @@ priv fn Binder.declare(mut b: Binder, n: Node, id: u64, module_name: str) {
         if !can_merge(old.kind, n.kind) {
             let code = if n.kind == .Variable { 2451u64 } else { 2300u64 }
             let message = if code == 2451 { "Cannot redeclare block-scoped variable '$name'." } else { "Duplicate identifier '$name'." }
-            if old.file == b.file { report(mut b.errors, b.path, old.pos, code, message.clone()) }
-            report(mut b.errors, b.path, n.pos, code, move message)
+            b.conflict(old, n.pos, code, move message)
         }
         let prior_value = b.bindings.scopes[table].symbols[key.index].value
         let prior_type = b.bindings.scopes[table].symbols[key.index].type_name
@@ -191,6 +204,8 @@ priv fn Binder.marker(mut b: Binder, n: Node, kind: FlowKind) {
 priv fn Binder.visit(mut b: Binder, mut n: Node, outer: u64, parent: Kind, context: str) {
     b.bindings.node_count = b.bindings.node_count + 1
     n.scope_id = outer
+    // Leaves of a declaration file only need the scope their name resolves in.
+    if b.declaration && n.children.is_empty() && n.kind is .Reference | .LiteralType { return }
     let id = outer
     if (n.kind == .ExpressionStatement && n.flags.is_default) || n.kind is .Function | .Class | .Interface | .Alias | .Enum | .EnumMember | .Namespace | .Variable |
         .Parameter | .TypeParameter | .ImportSpecifier | .BindingElement {
@@ -223,7 +238,9 @@ priv fn Binder.visit(mut b: Binder, mut n: Node, outer: u64, parent: Kind, conte
         b.bindings.scopes[id].namespace_exports = exports
         b.bindings.scopes[id].ambient = n.flags.ambient || b.declaration
     }
-    if n.kind is .If | .Conditional || (n.kind == .Binary && (n.text == "&&" || n.text == "||" || n.text == "??")) {
+    if b.declaration {
+        // Ambient code never runs, so it has no control flow to record.
+    } else if n.kind is .If | .Conditional || (n.kind == .Binary && (n.text == "&&" || n.text == "||" || n.text == "??")) {
         b.marker(n, .Branch)
     } else if n.kind is .While | .DoWhile | .For | .ForOf | .ForIn { b.marker(n, .Loop) }
     else if n.kind == .Switch { b.marker(n, .Switch) }
@@ -237,12 +254,15 @@ priv fn Binder.visit(mut b: Binder, mut n: Node, outer: u64, parent: Kind, conte
     }
 }
 
-pub fn bind(mut files: Vec<SourceFile>, mut errors: Vec<Diagnostic>) -> Bindings {
+pub fn bind(mut files: Vec<SourceFile>, mut errors: Vec<Diagnostic>, skip_lib_check: bool = false) -> Bindings {
     // About one scope and one flow marker per 80 to 100 bytes of source.
     let bytes = 0u64
     for file in files { bytes = bytes + file.source.len() }
     let b = Binder {
         bindings: Bindings { scopes: Vec.with_capacity(files.len() + 1 + bytes / 64), flow: Vec.with_capacity(bytes / 64) },
+    }
+    if skip_lib_check {
+        for file in files { b.sources.push(if file.declaration { "" } else { file.path.clone() }) }
     }
     b.root = b.bindings.enter(0, 0, .SourceFile)
     for i in 0..files.len() {
