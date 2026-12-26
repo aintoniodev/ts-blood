@@ -114,3 +114,204 @@ test "namespace exports resolve through star imports, barrels and merged blocks"
         assert p.follow(star) == star
     }
 }
+
+fn dump_node(n: Node, mut out: str) {
+    out.push("${n.scope_id} ")
+    for child in n.children { dump_node(child, mut out) }
+}
+
+fn exports_id(id: Option<u64>) -> str { if id is .Some(scope) { "$scope" } else { "-" } }
+
+fn flow_name(kind: FlowKind) -> str {
+    match kind { .Branch => "branch", .Loop => "loop", .Assignment => "assignment", .Switch => "switch", .Exit => "exit" }
+}
+
+fn kinds_of(b: Bindings) -> Vec<Kind> {
+    let kinds: Vec<Kind> = []
+    for s in b.scopes {
+        kinds.push(s.kind)
+        for m in s.symbols { for site in m.sites { kinds.push(site.kind) } }
+    }
+    move kinds
+}
+
+fn symbol_id(key: Option<SymbolRef>) -> str { if key is .Some(k) { "${k.scope_id}/${k.index}" } else { "-" } }
+
+// The rest of what binding produces: scopes, symbols, sites, flow, counters,
+// diagnostics in report order and the scope id of every node.
+fn dump_bindings(b: Bindings, files: Vec<SourceFile>, errors: Vec<Diagnostic>) -> str {
+    let out = "nodes ${b.node_count} symbols ${b.symbol_count}\n"
+    for id in 0..b.scopes.len() {
+        let s = b.scopes[id]
+        out.push("scope $id: ${s.parent} ${s.file} ${s.ambient} ${exports_id(s.namespace_exports)}\n")
+        let at = 0u64
+        for m in s.symbols {
+            // Only the first symbol of a name is reachable, through its index too.
+            out.push("  ${symbol_id(b.local(id, m.name))} ${m.name} ${m.exported} ${m.is_default} ${m.value} ${m.type_name} '${m.module_name}' ${exports_id(m.namespace_exports)}")
+            let key = SymbolRef { scope_id: id, index: at }
+            if b.origins.get_cloned(key) is .Some(origin) { out.push(" from ${symbol_id(.Some(origin))}") }
+            at = at + 1
+            for site in m.sites {
+                out.push(" [${site.file} ${site.pos.offset}")
+                for step in site.trail { out.push(" $step") }
+                out.push("]")
+            }
+            out.push("\n")
+        }
+    }
+    for table in b.exports {
+        out.push("exports ${table.scope_id} ${table.height} ${symbol_id(table.default_symbol)}:")
+        let names = table.forwarded.keys()
+        names.sort()
+        for name in names { out.push(" $name=${symbol_id(table.forwarded.get_cloned_str(name) ?? Option<SymbolRef>.None)}") }
+        out.push("\n")
+    }
+    for f in b.flow { out.push("flow ${flow_name(f.kind)} ${f.pos.offset} ${f.scope_id}\n") }
+    for e in errors { out.push("${e.format()}\n") }
+    for file in files {
+        out.push("${file.path}: ")
+        dump_node(file.tree, mut out)
+        out.push("\n")
+    }
+    move out
+}
+
+fn parse_all(sources: Vec<str>) -> Vec<SourceFile> {
+    let errors: Vec<Diagnostic> = []
+    let files: Vec<SourceFile> = []
+    for i in 0..sources.len() {
+        // A leading "//d" marks a declaration file.
+        let path = if sources[i].starts_with("//d") { "f$i.d.ts" } else { "f$i.ts" }
+        let file = fixture(path, sources[i], mut errors)
+        // "./fN" resolves to file N.
+        for stmt in file.tree.children {
+            if !stmt.text.starts_with("./f") { continue }
+            let target = std.num.parse_u64(stmt.text[3..]) ?? 0
+            if target < sources.len() { file.dependencies.insert(stmt.text.clone(), target) }
+        }
+        files.push(move file)
+    }
+    assert errors.is_empty()
+    move files
+}
+
+// Assert that every worker count matches serial binding, and return its dump.
+fn same_bindings(sources: Vec<str>) -> str needs { std.tasks.Tasks } {
+    same_with(sources, true)
+    same_with(sources, false)
+}
+
+fn same_with(sources: Vec<str>, skip: bool) -> str needs { std.tasks.Tasks } {
+    let serial_files = parse_all(sources)
+    let serial_errors: Vec<Diagnostic> = []
+    let serial = bind(mut serial_files, mut serial_errors, skip)
+    let expected = dump_bindings(serial, serial_files, serial_errors)
+    for workers in [0u64, 1, 2, 3, 64] {
+        let files = parse_all(sources)
+        let errors: Vec<Diagnostic> = []
+        let b = bind_parallel(mut files, mut errors, workers, skip)
+        let actual = dump_bindings(b, files, errors)
+        assert actual == expected
+        assert kinds_of(b) == kinds_of(serial)
+    }
+    move expected
+}
+
+test "parallel binding matches serial binding across modules and flow markers" {
+    provide { std.tasks.PoolTasks } {
+        let sources: Vec<str> = []
+        for i in 0..40 {
+            sources.push("import { v$i as other } from './f${i + 1}';\nexport const v$i = $i;\nexport default function run(x: string | null) { if (x) { for (const y of x) { var z = y; } } return x ? 1 : 2; }\nexport class Box$i<T> { value?: T; get(): T | undefined { return this.value; } }\nconst v$i = 2;\n")
+        }
+        let dump = same_bindings(sources)
+        assert dump.contains("flow branch") && dump.contains("flow loop") && dump.contains("flow exit")
+        assert dump.contains("Cannot redeclare block-scoped variable 'v39'.")
+        assert same_bindings([]).contains("nodes 0")
+        assert same_bindings(["const only = 1;"]).contains("only")
+    }
+}
+
+test "parallel binding merges globals of several scripts in declaration order" {
+    provide { std.tasks.PoolTasks } {
+        let dump = same_bindings([
+            "interface Shared { a: string }\nfunction later() {}\nconst first = 1;",
+            "const second = first;\ninterface Shared { b: number }\nconst Shared = 1;\ntype later = string;",
+            "export const local = 1;",
+            "function later(x: number) {}\ninterface Shared { c: number }\nconst third = 3;",
+        ])
+        assert dump.contains("symbols 7\n")
+        assert !dump.contains("error")
+    }
+}
+
+test "parallel binding reports global clashes as serial binding does" {
+    provide { std.tasks.PoolTasks } {
+        // Clash with an earlier file, inside one file, both, and only through
+        // the first declaration: B merges with C, but not with A.
+        let dump = same_bindings([
+            "const a = 1;\ntype T = string;\nclass K {}",
+            "const a = 2;\nconst a = 3;\nconst b = 1;\nfunction inner() { const a = 1; }",
+            "const own = 1;\nconst own = 2;",
+            "interface K {}\nconst T = 1;\nclass T {}",
+            "const last = 1;\nif (last) { const a = 1; }",
+        ])
+        assert dump.contains("f1.ts(1,7): error TS2451")
+        assert dump.contains("f1.ts(2,7): error TS2451")
+        assert dump.contains("f2.ts(1,7): error TS2451")
+        assert dump.contains("f3.ts(3,7): error TS2300")
+    }
+}
+
+test "parallel binding shares the exports of a namespace split over files" {
+    provide { std.tasks.PoolTasks } {
+        let dump = same_bindings([
+            "namespace N { export interface A { x: number } export namespace Deep { export const one = 1; } const hidden = 1; }",
+            "function only() {}\nnamespace Alone { export const z = 1; }\nnamespace Alone { export const w = 1; }",
+            "namespace N { export interface A { y: number } export namespace Deep { export const two = 2; export const one = 3; } }",
+            "namespace only { export const tag = 1; }",
+            "class Late {}\nnamespace only { export const more = 1; }",
+            "namespace Late { export const made = 1; }\nexport {};",
+        ])
+        assert dump.contains("f2.ts(1,107): error TS2451: Cannot redeclare block-scoped variable 'one'.")
+    }
+}
+
+test "parallel binding keeps ambient modules and declaration files apart" {
+    provide { std.tasks.PoolTasks } {
+        let dump = same_bindings([
+            "//d\ndeclare module 'pkg' { export interface P { a: string } const implicit: number; }\ndeclare const version: string;",
+            "import { P } from 'pkg';\nexport const p: P = { a: version };",
+            "//d\ndeclare module 'pkg' { interface P { b: string } }\ndeclare module 'other' { function f(): void; }",
+            "//d\ndeclare namespace Env { interface Vars { k: string } }\nexport declare const typed: Env.Vars;\ninterface Loose { q: 1 }",
+            "//d\ndeclare namespace Env { interface Vars { j: string } }\ndeclare function f(): void;",
+        ])
+        assert dump.contains("pkg")
+        assert dump.contains("implicit")
+    }
+}
+
+test "parallel binding keeps indexed scopes, re-exports and hidden .d.ts clashes" {
+    provide { std.tasks.PoolTasks } {
+        let globals = ""
+        let more = "//d\n"
+        let wide = "export * from './f3';\nexport { w1 as renamed } from './f3';\n"
+        for i in 0..30 {
+            globals.push("var g$i = $i;\ninterface Both$i { a: string }\n")
+            more.push("declare const h$i: number;\ninterface Both$i { b: string }\n")
+            wide.push("export const w$i = $i;\n")
+        }
+        let sources: Vec<str> = [
+            globals, more, wide,
+            "import { w3 as three, renamed } from './f2';\nexport const extra = three;\nexport default function named() {}\nexport { renamed as again };",
+            "//d\ndeclare const g3: string;\ndeclare const h4: string;\ndeclare const twice: number;\ndeclare const twice: number;",
+            "const h5 = 1;\nconst g6 = 2;",
+        ]
+        let shown = same_with(sources, false)
+        let hidden = same_with(sources, true)
+        assert shown.contains("f4.d.ts(")
+        assert shown.contains(" from ")
+        assert !hidden.contains("f4.d.ts(")
+        assert hidden.contains("f0.ts(7,5): error TS2451: Cannot redeclare block-scoped variable 'g3'.")
+        assert hidden.contains("f5.ts(1,7): error TS2451: Cannot redeclare block-scoped variable 'h5'.")
+    }
+}

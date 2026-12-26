@@ -55,6 +55,8 @@ pub struct Bindings {
     // all scopes hold a few names, where a map costs more than it saves.
     indexes: Vec<std.Map<str, u64>> = [],
     exports: Vec<ExportTable> = [],
+    // Every import alias, in the order declared.
+    imports: Vec<SymbolRef> = [],
     // Import alias -> the declaration it finally resolves to.
     origins: std.Map<SymbolRef, SymbolRef> = std.Map.new<SymbolRef, SymbolRef>(),
     flow: Vec<FlowMarker> = [],
@@ -147,14 +149,18 @@ priv struct Binder {
     root: u64 = 0,
     global_script: bool = false,
     declaration: bool = false,
-    // Paths by file index, "" for a .d.ts. Filled only under skipLibCheck.
+    skip_lib_check: bool = false,
+    has_namespaces: bool = false,
+    // Paths by file index, "" for a .d.ts. Filled only under skipLibCheck, and
+    // not when a file binds alone: there it can only clash with itself.
     sources: Vec<str> = [],
 }
 
 // skipLibCheck hides duplicates located in a .d.ts. If the other declaration
 // is in a source file, the clash is reported there instead of being lost.
 priv fn Binder.conflict(mut b: Binder, old: Site, pos: Position, code: u64, move message: str) {
-    if b.declaration && !b.sources.is_empty() {
+    if b.declaration && b.skip_lib_check {
+        if old.file == b.file { return }
         let source = b.sources[old.file].clone()
         if !source.is_empty() { report(mut b.errors, source, old.pos, code, move message) }
         return
@@ -193,6 +199,9 @@ priv fn Binder.declare(mut b: Binder, n: Node, id: u64, module_name: str) {
         is_default: n.flags.is_default, sites: Vec.with_capacity(1),
     }
     symbol.sites.push(move site)
+    if !module_name.is_empty() {
+        b.bindings.imports.push(SymbolRef { scope_id: table, index: b.bindings.scopes[table].symbols.len() })
+    }
     b.bindings.add_symbol(table, move symbol)
     b.bindings.symbol_count = b.bindings.symbol_count + 1
 }
@@ -232,6 +241,7 @@ priv fn Binder.visit(mut b: Binder, mut n: Node, outer: u64, parent: Kind, conte
         let exports = b.bindings.symbol(key).namespace_exports
         if exports.is_none() {
             let shared = b.bindings.enter(outer, b.file, .Namespace)
+            b.has_namespaces = true
             exports = .Some(shared)
             b.bindings.scopes[key.scope_id].symbols[key.index].namespace_exports = exports
         }
@@ -254,25 +264,170 @@ priv fn Binder.visit(mut b: Binder, mut n: Node, outer: u64, parent: Kind, conte
     }
 }
 
+priv fn Binder.bind_file(mut b: Binder, mut file: SourceFile, index: u64) {
+    b.file = index
+    b.path = file.path.clone()
+    b.declaration = file.declaration
+    b.global_script = !file.is_module
+    b.root = b.bindings.enter(0, index, .SourceFile)
+    b.visit(mut file.tree, b.root, .SourceFile, "")
+}
+
+// About one scope and one flow marker per 80 to 100 bytes of source.
+priv fn Binder.start(bytes: u64, skip_lib_check: bool) -> Binder {
+    let bindings = Bindings { scopes: Vec.with_capacity(2 + bytes / 64), flow: Vec.with_capacity(bytes / 64) }
+    let b = Binder { bindings: move bindings, skip_lib_check }
+    b.root = b.bindings.enter(0, 0, .SourceFile)
+    move b
+}
+
+priv fn source_paths(files: Vec<SourceFile>) -> Vec<str> {
+    let paths: Vec<str> = Vec.with_capacity(files.len())
+    for file in files { paths.push(if file.declaration { "" } else { file.path.clone() }) }
+    move paths
+}
+
 pub fn bind(mut files: Vec<SourceFile>, mut errors: Vec<Diagnostic>, skip_lib_check: bool = false) -> Bindings {
-    // About one scope and one flow marker per 80 to 100 bytes of source.
     let bytes = 0u64
     for file in files { bytes = bytes + file.source.len() }
-    let b = Binder {
-        bindings: Bindings { scopes: Vec.with_capacity(files.len() + 1 + bytes / 64), flow: Vec.with_capacity(bytes / 64) },
+    let b = Binder.start(bytes, skip_lib_check)
+    if skip_lib_check { b.sources = source_paths(files) }
+    for i in 0..files.len() { b.bind_file(mut files[i], i) }
+    errors.append_move(move b.errors)
+    link_exports(files, mut b.bindings)
+    link_imports(files, mut b.bindings)
+    move b.bindings
+}
+
+// A file bound on its own. Its scope 0 holds only the globals it declares, and
+// its other scope ids are `shift` below their final value.
+priv struct FileBind {
+    index: u64,
+    source: SourceFile,
+    bindings: Bindings = Bindings {},
+    errors: Vec<Diagnostic> = [],
+    has_namespaces: bool = false,
+    shift: u64 = 0,
+}
+
+priv fn FileBind.run(mut f: FileBind, skip_lib_check: bool) {
+    let b = Binder.start(f.source.source.len(), skip_lib_check)
+    b.bind_file(mut f.source, f.index)
+    f.has_namespaces = b.has_namespaces
+    f.errors = move b.errors
+    f.bindings = move b.bindings
+}
+
+priv fn shift_tree(mut n: Node, shift: u64) {
+    n.scope_id = n.scope_id + shift
+    for child in mut n.children { shift_tree(mut child, shift) }
+}
+
+// Scope 0 is shared by every file, so it keeps its id.
+priv fn shifted(id: u64, shift: u64) -> u64 { if id == 0 { 0 } else { id + shift } }
+
+priv fn shifted_exports(id: Option<u64>, shift: u64) -> Option<u64> {
+    if id is .Some(scope) { .Some(shifted(scope, shift)) } else { .None }
+}
+
+// Whether binding `part` alone gave what binding it after `b` would. It did not
+// if a global clashes with an earlier file, which changes the diagnostics, or
+// reopens an earlier namespace, whose exported members both files share.
+priv fn Bindings.accepts(b: Bindings, part: Bindings) -> bool {
+    for symbol in part.scopes[0].symbols {
+        let .Some(key) = b.local(0, symbol.name) else { continue }
+        let old = b.symbol(key)
+        if old.namespace_exports.is_some() && symbol.namespace_exports.is_some() { return false }
+        for i in 0..symbol.sites.len() {
+            if !can_merge(old.sites[0].kind, symbol.sites[i].kind) { return false }
+            if i > 0 && !can_merge(symbol.sites[0].kind, symbol.sites[i].kind) { return false }
+        }
     }
-    if skip_lib_check {
-        for file in files { b.sources.push(if file.declaration { "" } else { file.path.clone() }) }
+    true
+}
+
+priv fn Bindings.merge_global(mut b: Bindings, move symbol: Symbol) {
+    let .Some(key) = b.local(0, symbol.name) else {
+        b.add_symbol(0, move symbol)
+        b.symbol_count = b.symbol_count + 1
+        return
     }
-    b.root = b.bindings.enter(0, 0, .SourceFile)
-    for i in 0..files.len() {
-        b.file = i
-        b.path = files[i].path.clone()
-        b.declaration = files[i].declaration
-        b.global_script = !files[i].is_module
-        b.root = b.bindings.enter(0, i, .SourceFile)
-        b.visit(mut files[i].tree, b.root, .SourceFile, "")
+    let old = key.index
+    if symbol.value { b.scopes[0].symbols[old].value = true }
+    if symbol.type_name { b.scopes[0].symbols[old].type_name = true }
+    if symbol.exported { b.scopes[0].symbols[old].exported = true }
+    if symbol.namespace_exports.is_some() { b.scopes[0].symbols[old].namespace_exports = symbol.namespace_exports }
+    b.scopes[0].symbols[old].sites.append_move(move symbol.sites)
+}
+
+// Append an accepted part and return the shift applied to its scope ids. Only a
+// file with namespaces has symbols that hold a scope id.
+priv fn Bindings.append(mut b: Bindings, move part: Bindings, has_namespaces: bool) -> u64 {
+    let shift = b.scopes.len() - 1
+    let first_index = b.indexes.len()
+    b.symbol_count = b.symbol_count + part.symbol_count - part.scopes[0].symbols.len()
+    b.node_count = b.node_count + part.node_count
+    for scope in mut part.scopes {
+        scope.parent = shifted(scope.parent, shift)
+        scope.namespace_exports = shifted_exports(scope.namespace_exports, shift)
+        if scope.index is .Some(at) { scope.index = .Some(at + first_index) }
+        if has_namespaces {
+            for symbol in mut scope.symbols { symbol.namespace_exports = shifted_exports(symbol.namespace_exports, shift) }
+        }
     }
+    for marker in mut part.flow { marker.scope_id = shifted(marker.scope_id, shift) }
+    b.flow.append_move(move part.flow)
+    // A file with a top-level import is a module, so no import is in scope 0.
+    for key in part.imports { b.imports.push(SymbolRef { scope_id: shifted(key.scope_id, shift), index: key.index }) }
+    b.indexes.append_move(move part.indexes)
+    let global = true
+    for scope in move part.scopes {
+        if global {
+            for symbol in move scope.symbols { b.merge_global(move symbol) }
+            global = false
+        } else { b.scopes.push(move scope) }
+    }
+    shift
+}
+
+// Same result as `bind`, scope ids and diagnostic order included. Files bind
+// independently, are merged in file order, then take their final scope ids.
+// `workers` caps the threads; 0 uses every core.
+pub fn bind_parallel(mut files: Vec<SourceFile>, mut errors: Vec<Diagnostic>, workers: u64, skip_lib_check: bool = false) -> Bindings needs { std.tasks.Tasks } {
+    let width = std.tasks.Tasks.width()
+    let threads = if workers == 0 { width } else { std.num.min(workers, width) }
+    if threads <= 1 || files.len() <= 1 { return bind(mut files, mut errors, skip_lib_check) }
+    // File sizes vary a lot, so threads take one file at a time. A cap below the
+    // core count needs one chunk per thread, because a chunk runs on one thread.
+    let chunk = if threads < width { (files.len() - 1) / threads + 1 } else { 1 }
+    let paths: Vec<str> = if skip_lib_check { source_paths(files) } else { [] }
+    let parts: Vec<FileBind> = Vec.with_capacity(files.len())
+    let sources = std.mem.take(mut files)
+    for source in move sources { parts.push(FileBind { index: parts.len(), source: move source }) }
+    std.tasks.par_for_chunks_mut(mut parts, chunk) { _, mut group =>
+        for part in mut group { part.run(skip_lib_check) }
+    }
+    let b = Binder.start(0, skip_lib_check)
+    b.sources = move paths
+    let scopes = 1u64
+    let markers = 0u64
+    for part in parts {
+        scopes = scopes + part.bindings.scopes.len()
+        markers = markers + part.bindings.flow.len()
+    }
+    b.bindings.scopes.reserve(scopes)
+    b.bindings.flow.reserve(markers)
+    for i in 0..parts.len() {
+        let part = std.mem.replace(mut parts[i].bindings, Bindings {})
+        if b.bindings.accepts(part) {
+            parts[i].shift = b.bindings.append(move part, parts[i].has_namespaces)
+            b.errors.append_move(std.mem.take(mut parts[i].errors))
+        } else { b.bind_file(mut parts[i].source, i) }
+    }
+    std.tasks.par_for_chunks_mut(mut parts, chunk) { _, mut group =>
+        for part in mut group { if part.shift > 0 { shift_tree(mut part.source.tree, part.shift) } }
+    }
+    for part in move parts { files.push(move part.source) }
     errors.append_move(move b.errors)
     link_exports(files, mut b.bindings)
     link_imports(files, mut b.bindings)
@@ -408,13 +563,10 @@ priv fn export_walk(files: Vec<SourceFile>, b: Bindings, file: u64, name: str, m
 
 // Resolve every import alias once; checking only reads the result.
 priv fn link_imports(files: Vec<SourceFile>, mut b: Bindings) {
-    for scope_id in 0..b.scopes.len() {
-        for index in 0..b.scopes[scope_id].symbols.len() {
-            if b.scopes[scope_id].symbols[index].module_name.is_empty() { continue }
-            let key = SymbolRef { scope_id, index }
-            let origin = resolve_alias(files, b, key)
-            b.origins.insert(key, origin)
-        }
+    for i in 0..b.imports.len() {
+        let key = b.imports[i]
+        let origin = resolve_alias(files, b, key)
+        b.origins.insert(key, origin)
     }
 }
 
