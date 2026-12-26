@@ -51,9 +51,70 @@ priv fn link_source(opt: Options, mut file: SourceFile, mut paths: Vec<str>, mut
     }
 }
 
-// Read the transitive closure, not just roots matching include. Path indices
-// are assigned before loading children, so import cycles terminate naturally.
-pub fn load_program(move options: Options, mut stats: Stats, mut errors: Vec<Diagnostic>) -> Program needs { std.sys.Fs } {
+struct LoadedFile {
+    file: SourceFile,
+    errors: Vec<Diagnostic>,
+    io: u64,
+    scan: u64,
+    parse: u64,
+}
+
+priv fn load_file(path: str) -> LoadedFile needs { std.sys.Fs } {
+    let errors: Vec<Diagnostic> = []
+    let start = std.perf.now_ns()
+    let source = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            report(mut errors, "", Position {}, 6053, "File '$path' not found.")
+            ""
+        },
+    }
+    let read = std.perf.now_ns()
+    let tokens = scan(path, source)
+    let scanned = std.perf.now_ns()
+    let file = parse(path.clone(), move source, move tokens, mut errors)
+    LoadedFile {
+        file: move file, errors: move errors,
+        io: read - start, scan: scanned - read, parse: std.perf.now_ns() - scanned,
+    }
+}
+
+// Results keep the order of paths, whichever file finishes first. File sizes vary
+// a lot, so threads take one file at a time. A cap below the core count instead
+// makes at most that many chunks, because each chunk runs on one thread.
+priv fn load_wave(paths: [str], workers: u64) -> Vec<LoadedFile> needs { std.sys.Fs, std.tasks.Tasks } {
+    if workers == 1 || paths.len() <= 1 {
+        let loaded: Vec<LoadedFile> = Vec.with_capacity(paths.len())
+        for path in paths { loaded.push(load_file(path)) }
+        return move loaded
+    }
+    let capped = workers != 0 && workers < std.tasks.Tasks.width()
+    let chunk = if capped { (paths.len() - 1) / workers + 1 } else { 1 }
+    std.tasks.par_map_dynamic(paths, chunk, |path: str| -> LoadedFile { load_file(path) })
+}
+
+// Files overlap within a wave, so its wall time is shared out in proportion to
+// the time its files spent in each phase. The three phases add up to the wall.
+fn Stats.add_wave(mut s: Stats, loaded: [LoadedFile], wall: u64) {
+    let io = 0u64
+    let scan = 0u64
+    let parse = 0u64
+    for l in loaded {
+        io = io + l.io
+        scan = scan + l.scan
+        parse = parse + l.parse
+    }
+    let busy = std.num.max(io + scan + parse, 1)
+    let io_wall = wall * io / busy
+    let scan_wall = wall * scan / busy
+    s.io = s.io + io_wall
+    s.scan = s.scan + scan_wall
+    s.parse = s.parse + wall - io_wall - scan_wall
+}
+
+// Read the transitive closure, not just roots matching include. Each wave loads
+// the paths found by the previous one, then links them in order, so indices match
+// a serial load. They are assigned before loading children: import cycles end.
+pub fn load_program(move options: Options, mut stats: Stats, mut errors: Vec<Diagnostic>) -> Program needs { std.sys.Fs, std.tasks.Tasks } {
     let start = std.perf.now_ns()
     let paths = try { discover(options)? } catch {
         std.sys.IoError { path, .. } => {
@@ -68,29 +129,19 @@ pub fn load_program(move options: Options, mut stats: Stats, mut errors: Vec<Dia
     let indices = std.Map.new<str, u64>()
     for i in 0..paths.len() { if !indices.contains_str(paths[i]) { indices.insert(paths[i].clone(), i) } }
     let files: Vec<SourceFile> = []
-    let i = 0u64
-    while i < paths.len() {
+    while files.len() < paths.len() {
         start = std.perf.now_ns()
-        let path = paths[i].clone()
-        let source = try { std.sys.Fs.read_text(path)? } catch {
-            std.sys.IoError { .. } | std.Malformed { .. } => {
-                report(mut errors, "", Position {}, 6053, "File '$path' not found.")
-                ""
-            },
+        let loaded = load_wave(paths[files.len()..paths.len()], options.workers)
+        stats.add_wave(loaded, std.perf.now_ns() - start)
+        start = std.perf.now_ns()
+        for item in move loaded {
+            let LoadedFile { file, errors: found, .. } = move item
+            stats.lines = stats.lines + file.lines
+            errors.append_move(move found)
+            link_source(options, mut file, mut paths, mut indices)
+            files.push(move file)
         }
-        stats.io = stats.io + std.perf.now_ns() - start
-        start = std.perf.now_ns()
-        let tokens = scan(path, source)
-        stats.lines = stats.lines + tokens.lines
-        stats.scan = stats.scan + std.perf.now_ns() - start
-        start = std.perf.now_ns()
-        let file = parse(move path, move source, move tokens, mut errors)
-        stats.parse = stats.parse + std.perf.now_ns() - start
-        start = std.perf.now_ns()
-        link_source(options, mut file, mut paths, mut indices)
         stats.resolve = stats.resolve + std.perf.now_ns() - start
-        files.push(move file)
-        i = i + 1
     }
     start = std.perf.now_ns()
     let bindings = bind(mut files, mut errors, options.skip_lib_check)

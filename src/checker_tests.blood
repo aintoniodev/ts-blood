@@ -188,7 +188,7 @@ test "contextual arrows are typed, uncontextualized parameters require annotatio
 }
 
 test "ambient declarations are checked unless explicitly suppressed" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         std.sys.write_text("ambient.d.ts", "declare const data: Missing;")?
         let stats = Stats {}
         let errors: Vec<Diagnostic> = []
@@ -204,7 +204,7 @@ test "ambient declarations are checked unless explicitly suppressed" {
     }
 }
 
-fn check_with_library(names: Vec<str>, library: str, source: str, skip: bool) -> Vec<str> {
+fn check_with_library(names: Vec<str>, library: str, source: str, skip: bool) -> Vec<str> needs { std.tasks.Tasks } {
     provide { std.sys.MemFs } {
         let errors: Vec<Diagnostic> = []
         try {
@@ -225,48 +225,54 @@ fn check_with_library(names: Vec<str>, library: str, source: str, skip: bool) ->
 }
 
 test "skipLibCheck hides library errors but still types its generics, namespaces and values" {
-    let library = r#"
-        interface Base { id: string }
-        interface Wrong extends Base { id: number }
-        interface Box<T> { value: T; bad: Missing }
-        declare namespace Shop {
-            namespace Inner { type Unwrap<T> = T extends Promise<infer U> ? U : T; }
-            interface Item extends Base { price: number }
-            const boxed: Box<Item>;
-            function pick<T, K extends keyof T>(item: T, key: K): T[K];
-        }
-    "#
-    let source = r#"
-        const good: number = Shop.pick(Shop.boxed.value, "price");
-        const inherited: string = Shop.boxed.value.id;
-        const unwrapped: Shop.Inner.Unwrap<Promise<number>> = 1;
-        const wrongKey: string = Shop.pick(Shop.boxed.value, "price");
-        const wrongInfer: string = unwrapped;
-        const wrongShape: Box<number> = 5;
-    "#
-    let names: Vec<str> = ["lib.d.ts", "main.ts"]
-    let full = check_with_library(names, library, source, false)
-    assert full == ["lib.d.ts 2430", "lib.d.ts 2304", "main.ts 2322", "main.ts 2322", "main.ts 2322"]
-    let skipped = check_with_library(names, library, source, true)
-    assert skipped == ["main.ts 2322", "main.ts 2322", "main.ts 2322"]
+    provide { std.tasks.PoolTasks } {
+        let library = r#"
+            interface Base { id: string }
+            interface Wrong extends Base { id: number }
+            interface Box<T> { value: T; bad: Missing }
+            declare namespace Shop {
+                namespace Inner { type Unwrap<T> = T extends Promise<infer U> ? U : T; }
+                interface Item extends Base { price: number }
+                const boxed: Box<Item>;
+                function pick<T, K extends keyof T>(item: T, key: K): T[K];
+            }
+        "#
+        let source = r#"
+            const good: number = Shop.pick(Shop.boxed.value, "price");
+            const inherited: string = Shop.boxed.value.id;
+            const unwrapped: Shop.Inner.Unwrap<Promise<number>> = 1;
+            const wrongKey: string = Shop.pick(Shop.boxed.value, "price");
+            const wrongInfer: string = unwrapped;
+            const wrongShape: Box<number> = 5;
+        "#
+        let names: Vec<str> = ["lib.d.ts", "main.ts"]
+        let full = check_with_library(names, library, source, false)
+        assert full == ["lib.d.ts 2430", "lib.d.ts 2304", "main.ts 2322", "main.ts 2322", "main.ts 2322"]
+        let skipped = check_with_library(names, library, source, true)
+        assert skipped == ["main.ts 2322", "main.ts 2322", "main.ts 2322"]
+    }
 }
 
 test "skipLibCheck ignores broken imports and exports of a declaration module" {
-    let library = r#"import { gone } from "./missing"; export { ghost }; export declare const broken: gone; export declare const n: number;"#
-    let source = r#"import { broken, n } from "./lib"; const a: number = broken; const b: string = n;"#
-    let names: Vec<str> = ["main.ts"]
-    assert check_with_library(names, library, source, false) == ["lib.d.ts 2307", "lib.d.ts 2304", "main.ts 2322"]
-    assert check_with_library(names, library, source, true) == ["main.ts 2322"]
+    provide { std.tasks.PoolTasks } {
+        let library = r#"import { gone } from "./missing"; export { ghost }; export declare const broken: gone; export declare const n: number;"#
+        let source = r#"import { broken, n } from "./lib"; const a: number = broken; const b: string = n;"#
+        let names: Vec<str> = ["main.ts"]
+        assert check_with_library(names, library, source, false) == ["lib.d.ts 2307", "lib.d.ts 2304", "main.ts 2322"]
+        assert check_with_library(names, library, source, true) == ["main.ts 2322"]
+    }
 }
 
 test "skipLibCheck reports a duplicate only in the source file, in either load order" {
-    let library = "declare const shared: number; type Twice = 1; type Twice = 2;"
-    let library_first: Vec<str> = ["lib.d.ts", "main.ts"]
-    let source_first: Vec<str> = ["main.ts", "lib.d.ts"]
-    assert check_with_library(library_first, library, "const other = 3;", false) == ["lib.d.ts 2300", "lib.d.ts 2300"]
-    assert check_with_library(library_first, library, "const other = 3;", true) == []
-    assert check_with_library(library_first, library, "const shared = 3;", true) == ["main.ts 2451"]
-    assert check_with_library(source_first, library, "const shared = 3;", true) == ["main.ts 2451"]
+    provide { std.tasks.PoolTasks } {
+        let library = "declare const shared: number; type Twice = 1; type Twice = 2;"
+        let library_first: Vec<str> = ["lib.d.ts", "main.ts"]
+        let source_first: Vec<str> = ["main.ts", "lib.d.ts"]
+        assert check_with_library(library_first, library, "const other = 3;", false) == ["lib.d.ts 2300", "lib.d.ts 2300"]
+        assert check_with_library(library_first, library, "const other = 3;", true) == []
+        assert check_with_library(library_first, library, "const shared = 3;", true) == ["main.ts 2451"]
+        assert check_with_library(source_first, library, "const shared = 3;", true) == ["main.ts 2451"]
+    }
 }
 
 test "recursive shape comparison unfolds only the supplied branches" {
