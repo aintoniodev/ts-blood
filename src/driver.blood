@@ -131,7 +131,7 @@ pub fn load_program(move options: Options, mut stats: Stats, mut errors: Vec<Dia
     let files: Vec<SourceFile> = []
     while files.len() < paths.len() {
         start = std.perf.now_ns()
-        let loaded = load_wave(paths[files.len()..paths.len()], options.workers)
+        let loaded = load_wave(paths[files.len()..paths.len()], options.checkers)
         stats.add_wave(loaded, std.perf.now_ns() - start)
         start = std.perf.now_ns()
         for item in move loaded {

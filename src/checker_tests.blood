@@ -6,7 +6,10 @@ fn diagnose(source: str) -> Vec<Diagnostic> {
     let bindings = bind(mut files, mut errors)
     let p = Program { files: move files, bindings: move bindings, options: Options {} }
     let stats = Stats {}
-    if errors.is_empty() { check_program(p, mut stats, mut errors) }
+    if errors.is_empty() {
+        // One file needs no pool; calling the shard keeps this helper free of `needs`.
+        merge_shards([check_shard(p, plan_shards(p.files, [0], 1)[0])], mut stats, mut errors)
+    }
     sort_diagnostics(mut errors)
     move errors
 }
@@ -304,7 +307,7 @@ test "TSX intrinsic element signatures check attributes and required keys" {
     let bindings = bind(mut files, mut errors)
     let p = Program { files: move files, bindings: move bindings, options: Options {} }
     let stats = Stats {}
-    check_program(p, mut stats, mut errors)
+    provide { std.tasks.PoolTasks } { check_program(p, mut stats, mut errors) }
     assert errors.len() == 2
     assert errors[0].code == 2322
     assert errors[1].code == 2741

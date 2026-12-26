@@ -7,8 +7,10 @@ pub struct Options {
     no_emit: bool = false,
     skip_lib_check: bool = false,
     diagnostics: bool = false,
-    // Threads that read, scan and parse files; 0 uses every core.
-    workers: u64 = 0,
+    // Threads that load and check files. 0 loads on every core and lets the
+    // number of files decide how many checkers run; see checker_workers.
+    checkers: u64 = 0,
+    fast: bool = false,
     target: str = "esnext",
     module_kind: str = "preserve",
     base: str = ".",
