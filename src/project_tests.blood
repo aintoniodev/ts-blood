@@ -36,7 +36,7 @@ test "resolver loads aliased imports and reexports outside the include set once,
         let p = load_program(move opt, mut stats, mut errors)
         assert errors.is_empty()
         assert p.files.len() == 3
-        assert p.files[2].dependencies[0].target == 0
+        assert p.files[2].dependencies.get_cloned_str("../src/main") == .Some(0)
         let key = p.bindings.lookup(p.files[0].tree.scope_id, "Item") ?? SymbolRef { scope_id: 0, index: 0 }
         let origin = p.bindings.symbol(p.follow(key))
         assert origin.name == "Box"

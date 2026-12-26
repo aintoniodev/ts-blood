@@ -28,6 +28,8 @@ pub struct Scope {
     file: u64,
     kind: Kind,
     symbols: Vec<Symbol> = [],
+    // Position in Bindings.indexes once the scope outgrows a linear scan.
+    index: Option<u64> = .None,
     namespace_exports: Option<u64> = .None,
     ambient: bool = false,
 }
@@ -38,8 +40,23 @@ pub enum FlowKind { Branch, Loop, Assignment, Switch, Exit }
 @derive(Copy)
 pub struct FlowMarker { kind: FlowKind, pos: Position, scope_id: u64 }
 
+// What a file exports beyond its own exported declarations. An entry holding
+// .None is a local `export { missing }`, which hides any later `export *`.
+pub struct ExportTable {
+    scope_id: u64 = 0,
+    default_symbol: Option<SymbolRef> = .None,
+    forwarded: std.Map<str, Option<SymbolRef>> = std.Map.new<str, Option<SymbolRef>>(),
+    height: u64 = 0,
+}
+
 pub struct Bindings {
     scopes: Vec<Scope> = [],
+    // Symbol name -> position in Scope.symbols, for large scopes only. Nearly
+    // all scopes hold a few names, where a map costs more than it saves.
+    indexes: Vec<std.Map<str, u64>> = [],
+    exports: Vec<ExportTable> = [],
+    // Import alias -> the declaration it finally resolves to.
+    origins: std.Map<SymbolRef, SymbolRef> = std.Map.new<SymbolRef, SymbolRef>(),
     flow: Vec<FlowMarker> = [],
     symbol_count: u64 = 0,
     node_count: u64 = 0,
@@ -51,10 +68,16 @@ pub struct Program {
     options: Options,
 }
 
+priv const SCAN_LIMIT: u64 = 16
+
 pub fn Bindings.local(b: Bindings, scope_id: u64, name: str) -> Option<SymbolRef> {
-    let table = b.scopes[scope_id].symbols
-    for i in 0..table.len() {
-        if table[i].name == name { return .Some(SymbolRef { scope_id, index: i }) }
+    if b.scopes[scope_id].index is .Some(at) {
+        if b.indexes[at].get_cloned_str(name) is .Some(index) { return .Some(SymbolRef { scope_id, index }) }
+    } else {
+        let table = b.scopes[scope_id].symbols
+        for i in 0..table.len() {
+            if table[i].name == name { return .Some(SymbolRef { scope_id, index: i }) }
+        }
     }
     if b.scopes[scope_id].namespace_exports is .Some(exports) { return b.local(exports, name) }
     .None
@@ -90,6 +113,20 @@ fn Bindings.enter(mut b: Bindings, parent: u64, file: u64, kind: Kind) -> u64 {
     let id = b.scopes.len()
     b.scopes.push(Scope { parent, file, kind })
     id
+}
+
+priv fn Bindings.add_symbol(mut b: Bindings, scope_id: u64, move symbol: Symbol) {
+    let count = b.scopes[scope_id].symbols.len()
+    if b.scopes[scope_id].index is .Some(at) {
+        b.indexes[at].insert(symbol.name.clone(), count)
+    } else if count == SCAN_LIMIT {
+        let index = std.Map.new<str, u64>()
+        for i in 0..count { index.insert(b.scopes[scope_id].symbols[i].name.clone(), i) }
+        index.insert(symbol.name.clone(), count)
+        b.scopes[scope_id].index = .Some(b.indexes.len())
+        b.indexes.push(move index)
+    }
+    b.scopes[scope_id].symbols.push(move symbol)
 }
 
 priv fn can_merge(old: Kind, new_kind: Kind) -> bool {
@@ -143,7 +180,7 @@ priv fn Binder.declare(mut b: Binder, n: Node, id: u64, module_name: str) {
         is_default: n.flags.is_default, sites: Vec.with_capacity(1),
     }
     symbol.sites.push(move site)
-    b.bindings.scopes[table].symbols.push(move symbol)
+    b.bindings.add_symbol(table, move symbol)
     b.bindings.symbol_count = b.bindings.symbol_count + 1
 }
 
@@ -217,43 +254,130 @@ pub fn bind(mut files: Vec<SourceFile>, mut errors: Vec<Diagnostic>) -> Bindings
         b.visit(mut files[i].tree, b.root, .SourceFile, "")
     }
     errors.append_move(move b.errors)
+    link_exports(files, mut b.bindings)
+    link_imports(files, mut b.bindings)
     move b.bindings
 }
 
 fn Program.dependency(p: Program, file: u64, spec: str) -> Option<u64> {
-    for link in p.files[file].dependencies {
-        if link.specifier == spec { return .Some(link.target) }
-    }
-    .None
+    p.files[file].dependencies.get_cloned_str(spec)
 }
 
 fn Program.exported(p: Program, file: u64, name: str) -> Option<SymbolRef> {
-    let trail: Vec<u64> = []
-    p.export_walk(file, name, mut trail)
+    find_export(p.files, p.bindings, file, name)
 }
 
-fn Program.export_walk(p: Program, file: u64, name: str, mut trail: Vec<u64>) -> Option<SymbolRef> {
-    if trail.contains(file) || trail.len() >= 128 { return .None }
-    let root = p.files[file].tree
-    let id = root.scope_id
-    if name == "default" {
-        for i in 0..p.bindings.scopes[id].symbols.len() {
-            if p.bindings.scopes[id].symbols[i].is_default { return .Some(SymbolRef { scope_id: id, index: i }) }
+fn Program.follow(p: Program, key: SymbolRef) -> SymbolRef {
+    if p.bindings.symbol(key).module_name.is_empty() { return key }
+    p.bindings.origins.get_cloned(key) ?? key
+}
+
+// Longest chain of re-exporting files that is followed. Files on or above a
+// re-export cycle also exceed it: there the answer depends on the entry file,
+// so they have no table and each query walks the chain instead.
+priv const MAX_CHAIN: u64 = 128
+
+priv fn link_exports(files: Vec<SourceFile>, mut b: Bindings) {
+    for file in files {
+        let scope_id = file.tree.scope_id
+        let table = ExportTable { scope_id }
+        for i in 0..b.scopes[scope_id].symbols.len() {
+            if b.scopes[scope_id].symbols[i].is_default {
+                table.default_symbol = .Some(SymbolRef { scope_id, index: i })
+                break
+            }
+        }
+        b.exports.push(move table)
+    }
+    for i in 0..files.len() { build_exports(files, mut b, i) }
+}
+
+priv fn build_exports(files: Vec<SourceFile>, mut b: Bindings, file: u64) {
+    if b.exports[file].height > 0 { return }
+    // A re-export that leads back here sees this height and stays above the limit.
+    b.exports[file].height = MAX_CHAIN + 1
+    let root = files[file].tree
+    let height = 1u64
+    for stmt in root.children {
+        if stmt.kind != .Export { continue }
+        if files[file].dependencies.get_cloned_str(stmt.text) is .Some(target) {
+            build_exports(files, mut b, target)
+            height = std.num.max(height, b.exports[target].height + 1)
+        } else if stmt.text.is_empty() && !stmt.children.is_empty() && stmt.children[0].text == "*" {
+            // Malformed `export *` without a module has no finite set of names.
+            height = MAX_CHAIN + 1
         }
     }
-    if p.bindings.local(id, name) is .Some(sym) {
-        if p.bindings.symbol(sym).exported { return .Some(sym) }
+    b.exports[file].height = height
+    if height > MAX_CHAIN { return }
+    let names = std.Map.new<str, Option<SymbolRef>>()
+    for stmt in root.children {
+        if stmt.kind != .Export { continue }
+        let target = files[file].dependencies.get_cloned_str(stmt.text)
+        for item in stmt.children {
+            if item.kind != .ExportSpecifier { continue }
+            if item.text == "*" {
+                if target is .Some(from) { b.forward_all(from, mut names) }
+                continue
+            }
+            if names.contains_str(item.text) { continue }
+            let remote = item.children[0].text
+            if stmt.text.is_empty() {
+                names.insert(item.text.clone(), b.local(root.scope_id, remote))
+            } else if target is .Some(from) {
+                let found = find_export(files, b, from, remote)
+                if found.is_some() { names.insert(item.text.clone(), found) }
+            }
+        }
     }
+    b.exports[file].forwarded = move names
+}
+
+// `export *`: the first statement to supply a name wins, and never `default`.
+priv fn Bindings.forward_all(b: Bindings, file: u64, mut names: std.Map<str, Option<SymbolRef>>) {
+    let scope_id = b.exports[file].scope_id
+    let own = b.scopes[scope_id].symbols
+    for i in 0..own.len() {
+        if own[i].exported && own[i].name != "default" && !names.contains_str(own[i].name) {
+            names.insert(own[i].name.clone(), .Some(SymbolRef { scope_id, index: i }))
+        }
+    }
+    for name in b.exports[file].forwarded.keys_view() {
+        if name == "default" || names.contains_str(name) { continue }
+        let found = b.exports[file].forwarded.get_cloned_str(name) ?? Option<SymbolRef>.None
+        if found.is_some() { names.insert(name.clone(), found) }
+    }
+}
+
+priv fn Bindings.own_export(b: Bindings, file: u64, name: str) -> Option<SymbolRef> {
+    if name == "default" && b.exports[file].default_symbol is .Some(sym) { return .Some(sym) }
+    let sym = b.local(b.exports[file].scope_id, name)?
+    if b.symbol(sym).exported { .Some(sym) } else { .None }
+}
+
+priv fn find_export(files: Vec<SourceFile>, b: Bindings, file: u64, name: str) -> Option<SymbolRef> {
+    if b.exports[file].height > MAX_CHAIN {
+        let trail: Vec<u64> = []
+        return export_walk(files, b, file, name, mut trail)
+    }
+    if b.own_export(file, name) is .Some(sym) { return .Some(sym) }
+    b.exports[file].forwarded.get_cloned_str(name) ?? Option<SymbolRef>.None
+}
+
+priv fn export_walk(files: Vec<SourceFile>, b: Bindings, file: u64, name: str, mut trail: Vec<u64>) -> Option<SymbolRef> {
+    if trail.contains(file) || trail.len() >= MAX_CHAIN { return .None }
+    if b.own_export(file, name) is .Some(sym) { return .Some(sym) }
+    let root = files[file].tree
     for stmt in root.children {
         if stmt.kind != .Export { continue }
         for item in stmt.children {
             if item.kind != .ExportSpecifier || (item.text != name && item.text != "*") { continue }
             if item.text == "*" && name == "default" { continue }
             let remote: view str = if item.text == "*" { name } else { item.children[0].text }
-            if stmt.text.is_empty() { return p.bindings.local(id, remote) }
-            if p.dependency(file, stmt.text) is .Some(target) {
+            if stmt.text.is_empty() { return b.local(root.scope_id, remote) }
+            if files[file].dependencies.get_cloned_str(stmt.text) is .Some(target) {
                 trail.push(file)
-                let found = p.export_walk(target, remote, mut trail)
+                let found = export_walk(files, b, target, remote, mut trail)
                 trail.truncate(trail.len() - 1)
                 if found is .Some(sym) { return .Some(sym) }
             }
@@ -262,23 +386,35 @@ fn Program.export_walk(p: Program, file: u64, name: str, mut trail: Vec<u64>) ->
     .None
 }
 
-fn Program.follow(p: Program, key: SymbolRef) -> SymbolRef {
+// Resolve every import alias once; checking only reads the result.
+priv fn link_imports(files: Vec<SourceFile>, mut b: Bindings) {
+    for scope_id in 0..b.scopes.len() {
+        for index in 0..b.scopes[scope_id].symbols.len() {
+            if b.scopes[scope_id].symbols[index].module_name.is_empty() { continue }
+            let key = SymbolRef { scope_id, index }
+            let origin = resolve_alias(files, b, key)
+            b.origins.insert(key, origin)
+        }
+    }
+}
+
+priv fn resolve_alias(files: Vec<SourceFile>, b: Bindings, key: SymbolRef) -> SymbolRef {
     let current = key
     for _ in 0..64 {
-        let symbol = p.bindings.symbol(current)
+        let symbol = b.symbol(current)
         if symbol.module_name.is_empty() { break }
         let site = symbol.sites[0]
-        let spec = p.decl(site)
-        let remote = spec.children[0].text
+        let remote = follow_site(files[site.file].tree, site.trail, 0).children[0].text
         if remote == "*" { break }
-        if p.dependency(site.file, symbol.module_name) is .Some(target) {
-            let .Some(next) = p.exported(target, remote) else { break }
+        if files[site.file].dependencies.get_cloned_str(symbol.module_name) is .Some(target) {
+            let .Some(next) = find_export(files, b, target, remote) else { break }
             current = next
         } else {
-            let .Some(module_key) = p.bindings.local(0, symbol.module_name) else { break }
-            let module_decl = p.decl(p.bindings.symbol(module_key).sites[0])
+            let .Some(module_key) = b.local(0, symbol.module_name) else { break }
+            let module_site = b.symbol(module_key).sites[0]
+            let module_decl = follow_site(files[module_site.file].tree, module_site.trail, 0)
             let .Some(body) = module_decl.child(.Block) else { break }
-            let .Some(next) = p.bindings.local(body.scope_id, remote) else { break }
+            let .Some(next) = b.local(body.scope_id, remote) else { break }
             current = next
         }
     }

@@ -109,12 +109,8 @@ pub struct SourceFile {
     lines: u64,
     is_module: bool,
     declaration: bool,
-    dependencies: Vec<Dependency> = [],
-}
-
-pub struct Dependency {
-    specifier: str,
-    target: u64,
+    // Module specifier -> index of the file it resolved to.
+    dependencies: std.Map<str, u64> = std.Map.new<str, u64>(),
 }
 
 fn quote_mark(text: str) -> bool {
