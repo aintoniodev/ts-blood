@@ -28,6 +28,7 @@ priv struct Resume { depth: u64, mode: Mode }
 
 priv struct Lexer {
     source: view str,
+    bytes: [u8],
     file: str,
     pos: Position = Position {},
     result: Scan = Scan {},
@@ -37,16 +38,36 @@ priv struct Lexer {
     mode: Mode = .Normal,
     closing: bool = false,
     elements: Vec<Mode> = [],
+    escaped: bool = false,
 }
 
 priv fn Lexer.byte(l: Lexer, delta: u64) -> u8 {
     let i = l.pos.offset + delta
-    if i < l.source.len() { l.source.byte(i) } else { 0 }
+    if i < l.bytes.len() { l.bytes[i] } else { 0 }
 }
 
 priv fn Lexer.at(l: Lexer, word: str) -> bool {
     let rest: view str = l.source[l.pos.offset..l.source.len()]
     rest.starts_with(word)
+}
+
+// Move past ASCII bytes already known to contain no line break.
+@inline
+priv fn Lexer.skip(mut l: Lexer, count: u64) {
+    l.pos.offset = l.pos.offset + count
+    l.pos.column = l.pos.column + count.to_u32()
+}
+
+// Skip plain text up to a line break, a non-ASCII byte or one of the stops.
+priv fn Lexer.run(mut l: Lexer, a: u8, b: u8, c: u8) {
+    let src: [u8] = l.bytes
+    let i = l.pos.offset
+    while i < src.len() {
+        let x = src[i]
+        if x >= 128 || x == 10 || x == 13 || x == a || x == b || x == c { break }
+        i = i + 1
+    }
+    l.skip(i - l.pos.offset)
 }
 
 priv fn Lexer.step(mut l: Lexer) {
@@ -78,16 +99,22 @@ priv fn Lexer.line_break(l: Lexer) -> bool {
 priv fn Lexer.trivia(mut l: Lexer) {
     while l.pos.offset < l.source.len() {
         let b = l.byte(0)
-        if b == 32 || (b >= 9 && b <= 13) {
+        if b == 32 {
+            let i = l.pos.offset + 1
+            while i < l.bytes.len() && l.bytes[i] == 32 { i = i + 1 }
+            l.skip(i - l.pos.offset)
+        } else if b >= 9 && b <= 13 {
             l.step()
         } else if b >= 128 && (std.text.is_whitespace(std.text.decode_char(l.source, l.pos.offset).c) || l.at("\u{feff}")) {
             l.step()
         } else if (b == 47 && l.byte(1) == 47) || (l.pos.offset == 0 && l.at("#!")) {
-            while l.pos.offset < l.source.len() && !l.line_break() { l.step() }
+            l.run(10, 10, 10)
+            while l.pos.offset < l.source.len() && !l.line_break() { l.step(); l.run(10, 10, 10) }
         } else if b == 47 && l.byte(1) == 42 {
             l.step()
             l.step()
-            while l.pos.offset < l.source.len() && !(l.byte(0) == 42 && l.byte(1) == 47) { l.step() }
+            l.run(42, 42, 42)
+            while l.pos.offset < l.source.len() && !(l.byte(0) == 42 && l.byte(1) == 47) { l.step(); l.run(42, 42, 42) }
             if l.pos.offset == l.source.len() {
                 report(mut l.result.errors, l.file, l.pos, 1010, "'*/' expected.")
                 return
@@ -98,20 +125,32 @@ priv fn Lexer.trivia(mut l: Lexer) {
     }
 }
 
+// The first byte selects a handful of candidates, so most identifiers are
+// rejected without comparing any text.
 priv fn keyword(s: str) -> bool {
-    match s {
-        "break" | "case" | "catch" | "class" | "const" | "continue" | "debugger" |
-        "default" | "delete" | "do" | "else" | "enum" | "export" | "extends" |
-        "false" | "finally" | "for" | "function" | "if" | "import" | "in" |
-        "instanceof" | "new" | "null" | "return" | "super" | "switch" | "this" |
-        "throw" | "true" | "try" | "typeof" | "var" | "void" | "while" | "with" |
-        "implements" | "interface" | "let" | "package" | "private" | "protected" |
-        "public" | "static" | "yield" | "abstract" | "accessor" | "as" | "asserts" |
-        "assert" | "any" | "async" | "await" | "boolean" | "constructor" | "declare" |
-        "get" | "infer" | "intrinsic" | "is" | "keyof" | "module" | "namespace" |
-        "never" | "out" | "readonly" | "require" | "number" | "object" | "satisfies" |
-        "set" | "string" | "symbol" | "type" | "undefined" | "unique" | "unknown" |
-        "using" | "from" | "global" | "bigint" | "override" | "of" | "defer" => true,
+    if s.len() < 2 || s.len() > 11 { return false }
+    match s.byte(0) {
+        97 => s is "abstract" | "accessor" | "as" | "asserts" | "assert" | "any" | "async" | "await",
+        98 => s is "break" | "boolean" | "bigint",
+        99 => s is "case" | "catch" | "class" | "const" | "continue" | "constructor",
+        100 => s is "debugger" | "default" | "delete" | "do" | "declare" | "defer",
+        101 => s is "else" | "enum" | "export" | "extends",
+        102 => s is "false" | "finally" | "for" | "function" | "from",
+        103 => s is "get" | "global",
+        105 => s is "if" | "import" | "in" | "instanceof" | "implements" | "interface" | "infer" | "intrinsic" | "is",
+        107 => s is "keyof",
+        108 => s is "let",
+        109 => s is "module",
+        110 => s is "new" | "null" | "namespace" | "never" | "number",
+        111 => s is "out" | "object" | "override" | "of",
+        112 => s is "package" | "private" | "protected" | "public",
+        114 => s is "return" | "readonly" | "require",
+        115 => s is "super" | "switch" | "static" | "satisfies" | "set" | "string" | "symbol",
+        116 => s is "this" | "throw" | "true" | "try" | "typeof" | "type",
+        117 => s is "undefined" | "unique" | "unknown" | "using",
+        118 => s is "var" | "void",
+        119 => s is "while" | "with",
+        121 => s is "yield",
         _ => false,
     }
 }
@@ -127,10 +166,24 @@ priv fn Lexer.ident(l: Lexer, first: bool) -> bool {
         cp == 8204 || cp == 8205 || (cp >= 768 && cp <= 879)))
 }
 
+@inline
+priv fn ident_byte(b: u8) -> bool {
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95 || b == 36
+}
+
+priv fn Lexer.ident_run(mut l: Lexer) {
+    let src: [u8] = l.bytes
+    let i = l.pos.offset
+    while i < src.len() && ident_byte(src[i]) { i = i + 1 }
+    l.skip(i - l.pos.offset)
+}
+
 priv fn Lexer.word(mut l: Lexer) {
+    l.ident_run()
     while l.ident(false) || (l.mode == .JsxTag && l.byte(0) == 45) {
         if l.byte(0) == 92 {
             let start = l.pos
+            l.escaped = true
             l.step()
             l.step()
             let extended = l.byte(0) == 123
@@ -142,6 +195,7 @@ priv fn Lexer.word(mut l: Lexer) {
                 report(mut l.result.errors, l.file, start, 1125, "Hexadecimal digit expected.")
             }
         } else { l.step() }
+        l.ident_run()
     }
 }
 
@@ -222,6 +276,8 @@ priv fn Lexer.quoted(mut l: Lexer) -> TokenKind {
     let quote = l.byte(0)
     l.step()
     while l.pos.offset < l.source.len() {
+        l.run(quote, 92, 92)
+        if l.pos.offset == l.source.len() { break }
         let c = l.byte(0)
         if c == quote { l.step(); return .String }
         if l.mode != .JsxTag {
@@ -241,6 +297,8 @@ priv fn Lexer.quoted(mut l: Lexer) -> TokenKind {
 priv fn Lexer.template(mut l: Lexer, head: bool) -> TokenKind {
     l.step()
     while l.pos.offset < l.source.len() {
+        l.run(96, 36, 92)
+        if l.pos.offset == l.source.len() { break }
         let b = l.byte(0)
         if b == 96 {
             l.step()
@@ -311,6 +369,7 @@ priv fn Lexer.regex(mut l: Lexer) -> TokenKind {
 
 priv fn Lexer.operator_width(l: Lexer) -> u64 {
     let c = l.byte(0)
+    if c is 40 | 41 | 44 | 58 | 59 | 91 | 93 | 123 | 125 { return 1 }
     let n = l.byte(1)
     if c == 62 && l.at(">>>=") { return 4 }
     if c == n && (c == 62 || c == 60 || c == 38 || c == 124 || c == 63 || c == 42) {
@@ -349,7 +408,7 @@ priv fn Lexer.opens_element(l: Lexer) -> bool {
 priv fn Lexer.next_kind(mut l: Lexer) -> TokenKind {
     let b = l.byte(0)
     if l.mode == .JsxText && b != 60 && b != 123 {
-        while l.pos.offset < l.source.len() && l.byte(0) != 60 && l.byte(0) != 123 { l.step() }
+        while l.pos.offset < l.source.len() && l.byte(0) != 60 && l.byte(0) != 123 { l.step(); l.run(60, 123, 123) }
         return .JsxText
     }
     if b == 60 && l.opens_element() {
@@ -393,7 +452,7 @@ priv fn Lexer.next_kind(mut l: Lexer) -> TokenKind {
         report(mut l.result.errors, l.file, l.pos, 1127, "Invalid character.")
     }
     let width = l.operator_width()
-    for _ in 0..width { l.step() }
+    if b < 128 { l.skip(width) } else { l.step() }
     match b {
         40 | 41 | 91 | 93 | 123 | 125 | 44 | 59 | 58 | 64 | 46 => .Punctuation,
         _ => .Operator,
@@ -401,19 +460,21 @@ priv fn Lexer.next_kind(mut l: Lexer) -> TokenKind {
 }
 
 pub fn scan(file: str, source: str) -> Scan {
-    let l = Lexer { file: file.clone(), source, tsx: file.ends_with(".tsx") }
+    let l = Lexer { file: file.clone(), source, bytes: source, tsx: file.ends_with(".tsx") }
+    l.result.tokens.reserve(source.len() / 4 + 16)
     while l.pos.offset < source.len() {
         if l.mode != .JsxText { l.trivia() }
         if l.pos.offset == source.len() { break }
         let pos = l.pos
+        l.escaped = false
         let kind = l.next_kind()
         let end = l.pos.offset
         let raw: view str = source[pos.offset..end]
         let text = raw.to_owned()
-        if kind is .Identifier | .PrivateName && text.contains("\\") { text = decode_escapes(text) }
+        if kind is .Identifier | .PrivateName && l.escaped { text = decode_escapes(text) }
         l.result.tokens.push(Token { pos, end, kind, text: move text })
     }
-    l.result.lines = l.pos.line
+    l.result.lines = l.pos.line.to_u64()
     l.result.tokens.push(Token { kind: .End, text: "", pos: l.pos, end: l.pos.offset })
     move l.result
 }
