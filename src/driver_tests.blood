@@ -1,7 +1,7 @@
 namespace tsblood
 
 test "driver loads dependencies, writes erased JS under outDir and skips .d.ts" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         std.sys.Fs.make_dir_all("demo/src")?
         std.sys.write_text("demo/tsconfig.json", r#"{
             "compilerOptions": { "rootDir":"src", "outDir":"dist" },
@@ -24,7 +24,7 @@ test "driver loads dependencies, writes erased JS under outDir and skips .d.ts" 
 }
 
 test "cross-module aliases transport types, not just exported names" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         std.sys.write_text("definitions.ts", "export type Count = number;")?
         std.sys.write_text("index.ts", r#"export type { Count as Size } from "./definitions";"#)?
         std.sys.write_text("main.ts", r#"import type { Size } from "./index"; const n: Size = "bad";"#)?
@@ -39,7 +39,7 @@ test "cross-module aliases transport types, not just exported names" {
 }
 
 test "CLI honors explicit --noEmit and accepts baseline worker options" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
         std.sys.write_text("input.ts", "const n: number = 2;")?
         let argv: Vec<str> = ["--noEmit", "--diagnostics", "--strict", "--checkers", "4", "--fast", "--singleThreaded", "input.ts"]
         assert cli(argv)? == 0
@@ -47,4 +47,64 @@ test "CLI honors explicit --noEmit and accepts baseline worker options" {
         std.sys.write_text("input.ts", "const n: number = 'two';")?
         assert cli(argv)? == 1
     }
+}
+
+test "parallel loading matches --singleThreaded in file order, nodes and diagnostics" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        // Every root imports its own leaf and a shared one, so loading takes three waves.
+        // Odd roots have a syntax error; root 0 is large, so it finishes after later ones.
+        let roots: Vec<str> = []
+        for i in 0..24 {
+            let source = "import { leaf } from './leaf$i';\nimport { shared } from './shared';\n"
+            if i == 0 { for n in 0..2000 { source.push("const v$n: number = $n;\n") } }
+            if i % 2 == 1 { source.push("const = ;\n") }
+            std.sys.write_text("root$i.ts", source)?
+            std.sys.write_text("leaf$i.ts", "import { shared } from './shared';\nexport const leaf = $i;")?
+            roots.push("root$i.ts")
+        }
+        roots.push("absent.ts")
+        std.sys.write_text("shared.ts", "import { deep } from './deep'; export const shared = 1;")?
+        std.sys.write_text("deep.ts", "export const deep = ;")?
+
+        let serial_errors: Vec<Diagnostic> = []
+        let serial_stats = Stats {}
+        let serial = load_program(Options { files: roots.clone(), workers: 1 }, mut serial_stats, mut serial_errors)
+        assert serial.files.len() == 51
+        assert serial.files[25].path == "leaf0.ts"
+        assert serial.files[26].path == "shared.ts"
+        assert serial.files[50].path == "deep.ts"
+        assert serial_errors.len() > 13
+
+        let worker_counts: Vec<u64> = [0, 2, 8]
+        for workers in worker_counts {
+            let errors: Vec<Diagnostic> = []
+            let stats = Stats {}
+            let parallel = load_program(Options { files: roots.clone(), workers }, mut stats, mut errors)
+            assert parallel.files.len() == serial.files.len()
+            for i in 0..serial.files.len() {
+                let a: view SourceFile = serial.files[i]
+                let b: view SourceFile = parallel.files[i]
+                assert a.path == b.path
+                assert a.tree.end == b.tree.end && a.tree.children.len() == b.tree.children.len()
+                assert a.dependencies.len() == b.dependencies.len()
+                for specifier in a.dependencies.keys_view() { assert a.dependencies.lookup(specifier) == b.dependencies.lookup(specifier) }
+            }
+            assert parallel.bindings.node_count == serial.bindings.node_count
+            assert parallel.bindings.symbol_count == serial.bindings.symbol_count
+            assert stats.lines == serial_stats.lines
+            assert errors.len() == serial_errors.len()
+            for i in 0..errors.len() { assert errors[i].format() == serial_errors[i].format() }
+        }
+    }
+}
+
+test "wave wall time is split across phases without losing any" {
+    let errors: Vec<Diagnostic> = []
+    let file = parse("a.ts", "", scan("a.ts", ""), mut errors)
+    let loaded: Vec<LoadedFile> = [LoadedFile { file: move file, errors: [], io: 10, scan: 20, parse: 70 }]
+    let stats = Stats {}
+    stats.add_wave(loaded, 33)
+    assert stats.io == 3
+    assert stats.scan == 6
+    assert stats.parse == 24
 }
