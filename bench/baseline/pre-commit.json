@@ -1,0 +1,344 @@
+{
+  "schema": 1,
+  "start": "2026-12-26T10:04:52.086Z",
+  "rounds": 5,
+  "warmup": 1,
+  "corpus": {
+    "generator": "b087884413831b93af5d3b0bef6aa22e5a971e6039f1789920bddcf84dcbc1c0",
+    "settings": {
+      "domains": 10,
+      "modules": 24,
+      "entities": 7,
+      "ambient": 120
+    },
+    "files": 267,
+    "lines": 173352,
+    "declarationLines": 9738,
+    "bytes": 6379990,
+    "sha256": "71d24e9f8c839fe9e1c06294f420c2906a78fce56fe3262ddd9730a9f11ecda3"
+  },
+  "host": {
+    "platform": "darwin",
+    "arch": "arm64",
+    "release": "27.2.0",
+    "cpu": "Apple M5",
+    "cores": 10,
+    "memory_bytes": 17179869184,
+    "node": "v24.21.0",
+    "loadAtStart": [
+      36.173828125,
+      41.5244140625,
+      41.35205078125
+    ],
+    "loadAtEnd": [
+      32.2646484375,
+      40.39013671875,
+      40.94921875
+    ]
+  },
+  "revision": "5a0d0104bfbb5e22d63e3248b32efe1daaad0507",
+  "dirty": true,
+  "binary_sha256": "84c2da017c855d984593df7a9d7ed8f6f6e49f50664f892a80039d037edf35cb",
+  "results": [
+    {
+      "name": "ts-blood",
+      "version": "ts-blood 0.1.0",
+      "args": [
+        "--noEmit",
+        "--diagnostics",
+        "-p",
+        "bench/.corpus/tsconfig.json"
+      ],
+      "median_ms": 2042.476292,
+      "p95_ms": 2345.842125,
+      "peak_rss_bytes": 508772352,
+      "files_per_sec": 130.72367157738347,
+      "loc_per_sec": 84873.44537559019,
+      "phase_medians": {
+        "io_ms": 17.609,
+        "scan_ms": 49.653,
+        "parse_ms": 99.028,
+        "bind_ms": 150.728,
+        "resolve_ms": 4.788,
+        "check_ms": 1475.451,
+        "emit_ms": 0,
+        "total_ms": 1933.12
+      },
+      "counts": {
+        "files": 267,
+        "lines": 173619,
+        "nodes": 911733,
+        "symbols": 83400,
+        "types": 3659862,
+        "instantiations": 274724,
+        "mapped_types": 39364,
+        "indexed_accesses": 364301,
+        "key_queries": 46085,
+        "check_allocations": 7298498,
+        "check_allocated_bytes": 5265617744,
+        "check_copies": 4921225
+      },
+      "samples": [
+        {
+          "wall_ms": 1719.022125,
+          "peak_rss_bytes": 508772352,
+          "cpu_ms": 1150.0000000000002,
+          "metrics": {
+            "files": 267,
+            "lines": 173619,
+            "nodes": 911733,
+            "symbols": 83400,
+            "types": 3659862,
+            "instantiations": 274724,
+            "mapped_types": 39364,
+            "indexed_accesses": 364301,
+            "key_queries": 46085,
+            "check_allocations": 7298498,
+            "check_allocated_bytes": 5265617744,
+            "check_copies": 4921225,
+            "io_ms": 17.609,
+            "scan_ms": 49.653,
+            "parse_ms": 92.653,
+            "bind_ms": 150.728,
+            "resolve_ms": 4.133,
+            "check_ms": 1258.956,
+            "emit_ms": 0,
+            "total_ms": 1573.769
+          }
+        },
+        {
+          "wall_ms": 1735.532958,
+          "peak_rss_bytes": 508755968,
+          "cpu_ms": 1220,
+          "metrics": {
+            "files": 267,
+            "lines": 173619,
+            "nodes": 911733,
+            "symbols": 83400,
+            "types": 3659862,
+            "instantiations": 274724,
+            "mapped_types": 39364,
+            "indexed_accesses": 364301,
+            "key_queries": 46085,
+            "check_allocations": 7298498,
+            "check_allocated_bytes": 5265617744,
+            "check_copies": 4921225,
+            "io_ms": 13.871,
+            "scan_ms": 45.595,
+            "parse_ms": 90.178,
+            "bind_ms": 109.633,
+            "resolve_ms": 4.258,
+            "check_ms": 1371.983,
+            "emit_ms": 0,
+            "total_ms": 1635.565
+          }
+        },
+        {
+          "wall_ms": 2042.476292,
+          "peak_rss_bytes": 508739584,
+          "cpu_ms": 1259.9999999999998,
+          "metrics": {
+            "files": 267,
+            "lines": 173619,
+            "nodes": 911733,
+            "symbols": 83400,
+            "types": 3659862,
+            "instantiations": 274724,
+            "mapped_types": 39364,
+            "indexed_accesses": 364301,
+            "key_queries": 46085,
+            "check_allocations": 7298498,
+            "check_allocated_bytes": 5265617744,
+            "check_copies": 4921225,
+            "io_ms": 22.954,
+            "scan_ms": 72.206,
+            "parse_ms": 180.509,
+            "bind_ms": 193.897,
+            "resolve_ms": 8.336,
+            "check_ms": 1475.451,
+            "emit_ms": 0,
+            "total_ms": 1953.412
+          }
+        },
+        {
+          "wall_ms": 2054.443709,
+          "peak_rss_bytes": 508379136,
+          "cpu_ms": 1270,
+          "metrics": {
+            "files": 267,
+            "lines": 173619,
+            "nodes": 911733,
+            "symbols": 83400,
+            "types": 3659862,
+            "instantiations": 274724,
+            "mapped_types": 39364,
+            "indexed_accesses": 364301,
+            "key_queries": 46085,
+            "check_allocations": 7298498,
+            "check_allocated_bytes": 5265617744,
+            "check_copies": 4921225,
+            "io_ms": 14.292,
+            "scan_ms": 49.124,
+            "parse_ms": 99.028,
+            "bind_ms": 154.189,
+            "resolve_ms": 4.788,
+            "check_ms": 1611.652,
+            "emit_ms": 0,
+            "total_ms": 1933.12
+          }
+        },
+        {
+          "wall_ms": 2345.842125,
+          "peak_rss_bytes": 507904000,
+          "cpu_ms": 1270,
+          "metrics": {
+            "files": 267,
+            "lines": 173619,
+            "nodes": 911733,
+            "symbols": 83400,
+            "types": 3659862,
+            "instantiations": 274724,
+            "mapped_types": 39364,
+            "indexed_accesses": 364301,
+            "key_queries": 46085,
+            "check_allocations": 7298498,
+            "check_allocated_bytes": 5265617744,
+            "check_copies": 4921225,
+            "io_ms": 20.819,
+            "scan_ms": 62.981,
+            "parse_ms": 158.245,
+            "bind_ms": 148.328,
+            "resolve_ms": 11.068,
+            "check_ms": 1848.251,
+            "emit_ms": 0,
+            "total_ms": 2249.747
+          }
+        }
+      ]
+    },
+    {
+      "name": "tsc",
+      "version": "Version 7.1.2",
+      "args": [
+        "--noEmit",
+        "-p",
+        "bench/.corpus/tsconfig.json"
+      ],
+      "median_ms": 556.973667,
+      "p95_ms": 675.119125,
+      "peak_rss_bytes": 357023744,
+      "files_per_sec": 479.37634365755395,
+      "loc_per_sec": 311239.13080795616,
+      "samples": [
+        {
+          "wall_ms": 354.853875,
+          "peak_rss_bytes": 351551488,
+          "cpu_ms": 1180.0000000000002
+        },
+        {
+          "wall_ms": 675.119125,
+          "peak_rss_bytes": 351223808,
+          "cpu_ms": 1180.0000000000002
+        },
+        {
+          "wall_ms": 592.809875,
+          "peak_rss_bytes": 340492288,
+          "cpu_ms": 1330
+        },
+        {
+          "wall_ms": 556.973667,
+          "peak_rss_bytes": 357023744,
+          "cpu_ms": 1270
+        },
+        {
+          "wall_ms": 548.532625,
+          "peak_rss_bytes": 325451776,
+          "cpu_ms": 1360
+        }
+      ]
+    },
+    {
+      "name": "tsrs",
+      "version": "Version 7.1.2 (tsrs 7.1.0, microsoft/TypeScript@715a8bf8d11b)",
+      "args": [
+        "--noEmit",
+        "-p",
+        "bench/.corpus/tsconfig.json"
+      ],
+      "median_ms": 200.790583,
+      "p95_ms": 523.842292,
+      "peak_rss_bytes": 160743424,
+      "files_per_sec": 1329.743636433388,
+      "loc_per_sec": 863347.2616591785,
+      "samples": [
+        {
+          "wall_ms": 197.322125,
+          "peak_rss_bytes": 160743424,
+          "cpu_ms": 339.99999999999994
+        },
+        {
+          "wall_ms": 174.127416,
+          "peak_rss_bytes": 160645120,
+          "cpu_ms": 350
+        },
+        {
+          "wall_ms": 223.126291,
+          "peak_rss_bytes": 160563200,
+          "cpu_ms": 420
+        },
+        {
+          "wall_ms": 523.842292,
+          "peak_rss_bytes": 160628736,
+          "cpu_ms": 440
+        },
+        {
+          "wall_ms": 200.790583,
+          "peak_rss_bytes": 160366592,
+          "cpu_ms": 380
+        }
+      ]
+    },
+    {
+      "name": "tsrs --fast",
+      "version": "Version 7.1.2 (tsrs 7.1.0, microsoft/TypeScript@715a8bf8d11b)",
+      "args": [
+        "--noEmit",
+        "--fast",
+        "-p",
+        "bench/.corpus/tsconfig.json"
+      ],
+      "median_ms": 168.341708,
+      "p95_ms": 322.709125,
+      "peak_rss_bytes": 169017344,
+      "files_per_sec": 1586.0597066058044,
+      "loc_per_sec": 1029762.6301855033,
+      "samples": [
+        {
+          "wall_ms": 156.785375,
+          "peak_rss_bytes": 168574976,
+          "cpu_ms": 350
+        },
+        {
+          "wall_ms": 168.341708,
+          "peak_rss_bytes": 168919040,
+          "cpu_ms": 339.99999999999994
+        },
+        {
+          "wall_ms": 322.709125,
+          "peak_rss_bytes": 169017344,
+          "cpu_ms": 420
+        },
+        {
+          "wall_ms": 161.856084,
+          "peak_rss_bytes": 168624128,
+          "cpu_ms": 380
+        },
+        {
+          "wall_ms": 186.133083,
+          "peak_rss_bytes": 168378368,
+          "cpu_ms": 380
+        }
+      ]
+    }
+  ]
+}

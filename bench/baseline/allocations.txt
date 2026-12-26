@@ -1,0 +1,32 @@
+profile target/ts-blood  cpu=apple-arm64  mode=bin  def=0e55b614  std=none (ok)
+run (med of 1): wall 3964.45ms  instrumentation rss 478.6MiB  text 655.0KiB  stripped 794.6KiB  load 65.30/10
+pmu: insns n/a  cycles n/a  ipc n/a  br-miss n/a  l1d n/a  dtlb n/a  llc n/a
+stalls & mem: fe n/a  be n/a  stlf n/a  allocs 8.16M  buf-copies 5.00M  regime=UNKNOWN
+
+FINDINGS: 0 (0 objects clean)
+ALLOC: allocs 8.16M  bytes 5689.9MiB (730.7 B/alloc)  buf-copies 5.00M  runtime-sites=24  static-relocs=0
+RUNTIME ALLOC SITES (24):
+  3288.8MiB  2607123x  elem=200B  <std.rt>
+  674.8MiB  564405x  elem=200B  tsblood:tsblood.Ty.put (src/types.blood:63)
+  350.7MiB  2314102x  elem=104B  <std.rt>
+  322.3MiB  626246x  elem=112B  tsblood:tsblood.Node.add (src/ast.blood:77)
+  256.7MiB  354891x  elem=104B  tsblood:tsblood.Ty.include (src/types.blood:156)
+  252.5MiB  3067x  elem=64B  tsblood:tsblood.scan (src/scanner.blood:414)
+  123.1MiB  125096x  elem=200B  tsblood:tsblood.Checker.signature (src/functions.blood:17)
+  74.5MiB  150289x  elem=104B  tsblood:tsblood.Checker.arguments (src/type_resolution.blood:98)
+  69.5MiB  140121x  elem=104B  tsblood:tsblood.Checker.signature (src/functions.blood:20)
+  44.4MiB  89440x  elem=104B  tsblood:tsblood.unary_type (src/types.blood:37)
+  32.9MiB  33390x  elem=200B  tsblood:tsblood.substituted (src/functions.blood:166)
+  23.3MiB  235319x  elem=24B  tsblood:tsblood.list_types (src/types.blood:246)
+  21.0MiB  38191x  elem=96B  std.Vec.push#dcc94cce14e5d1af1a2521f8332d4217b76ba268729d477b07ba8fac09a37137 (std/vec.blood:3)
+  21.0MiB  83400x  elem=64B  1722475df825097fbb24fed05815c3bcff38caa575f073d56667f8858f6065b2_8 (expr:282)
+  18.1MiB  335626x  elem=1B  <std.rt>
+  16.0MiB  16x  elem=64B  tsblood:tsblood.Bindings.enter (src/binder.blood:91)
+  15.0MiB  30341x  elem=104B  tsblood:tsblood.Checker.call (src/functions.blood:265)
+  13.5MiB  27300x  elem=104B  tsblood:tsblood.substituted (src/functions.blood:164)
+  13.4MiB  2047x  elem=40B  tsblood:tsblood.Parser.erase (src/parser.blood:97)
+  10.0MiB  16x  elem=40B  tsblood:tsblood.Binder.marker (src/binder.blood:151)
+  8.2MiB  133550x  elem=8B  tsblood:tsblood.Program.export_walk (src/binder.blood:250)
+  6.4MiB  12810x  elem=104B  tsblood:tsblood.Checker.specialize (src/functions.blood:207)
+  6.4MiB  12810x  elem=128B  tsblood:tsblood.Checker.specialize (src/functions.blood:208)
+  6.1MiB  268x  elem=1B  std.bytes.Bytes.with_capacity (std/bytes.blood:4)

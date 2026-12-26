@@ -6,8 +6,12 @@ A TypeScript compiler and parallel structural type checker written in
 is a second architectural reference. The compiler does not start Node, call
 another TypeScript compiler or read precomputed diagnostics.
 
-This is a **baseline implementation**, not a drop-in replacement for TypeScript 7.
+This is a **partial implementation**, not a drop-in replacement for TypeScript 7.
 The tests measure a defined subset of the language, not the upstream test suite.
+
+The [original single-threaded baseline](bench/baseline/README.md) at `67f3e29`
+predates the optimizations on `main`. Its five-round measurements, phase
+timings, allocation profile and reproduction steps are archived separately.
 
 ## Build and run
 
