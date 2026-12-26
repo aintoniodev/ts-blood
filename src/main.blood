@@ -10,7 +10,9 @@ priv fn cli_error(code: u64, message: str) -> u8 needs { std.sys.Stdio } {
     1
 }
 
-fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+// The compiled program is handed over in `kept`, so the caller decides whether
+// to free it: main ends the process instead.
+fn cli(args: Vec<str>, mut kept: Option<Program>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let start = std.perf.now_ns()
     let inputs: Vec<str> = []
     let project = ""
@@ -93,13 +95,25 @@ fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks 
         let summary = stats.format(p)
         std.sys.Stdio.write_out(summary)?
     }
+    kept = .Some(move p)
     if errors.is_empty() { 0 } else { 1 }
 }
 
+// Blood frees a value after its last use. Borrowing the program here keeps it
+// alive until the process is gone: freeing the syntax tree node by node is slow,
+// and the system reclaims the memory anyway. Output is not buffered, so every
+// byte has been written by then.
+priv fn exit_keeping(_program: Option<Program>, code: u8) needs { std.os.Libc } {
+    std.os.exit(code)
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        try { cli(std.os.args())? } catch {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let kept: Option<Program> = .None
+        let code = try { cli(std.os.args(), mut kept)? } catch {
             std.sys.IoError { path, .. } => cli_error(5033, "I/O error accessing '$path'."),
         }
+        exit_keeping(kept, code)
+        code
     }
 }
