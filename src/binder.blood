@@ -33,6 +33,8 @@ pub struct Scope {
     parent: u64,
     file: u64,
     kind: Kind,
+    // Where the syntax that opens the scope is, as in Site.
+    trail: Vec<u64> = [],
     symbols: Vec<Symbol> = [],
     // Position in Bindings.indexes once the scope outgrows a linear scan.
     index: Option<u64> = .None,
@@ -45,6 +47,12 @@ pub enum FlowKind { Branch, Loop, Assignment, Switch, Exit }
 
 @derive(Copy)
 pub struct FlowMarker { kind: FlowKind, pos: Position, scope_id: u64 }
+
+// `name = ...` or `name++`, seen from this scope.
+pub struct Write { scope_id: u64, name: str }
+
+// `name.member = value`, which declares a member when `name` is a function.
+pub struct Expando { scope_id: u64, name: str, member: str, site: Site }
 
 // What a file exports beyond its own exported declarations. An entry holding
 // .None is a local `export { missing }`, which hides any later `export *`.
@@ -68,6 +76,12 @@ pub struct Bindings {
     // Alias -> the declaration it finally resolves to.
     origins: std.Map<SymbolRef, SymbolRef> = std.Map.new<SymbolRef, SymbolRef>(),
     flow: Vec<FlowMarker> = [],
+    writes: Vec<Write> = [],
+    // Variables written after their declaration. A closure sees any value of these.
+    assigned: std.Map<SymbolRef, bool> = std.Map.new<SymbolRef, bool>(),
+    expandos: Vec<Expando> = [],
+    // The positions in `expandos` of what each symbol gets.
+    expanded: std.Map<SymbolRef, Vec<u64>> = std.Map.new<SymbolRef, Vec<u64>>(),
     symbol_count: u64 = 0,
     node_count: u64 = 0,
 }
@@ -251,6 +265,14 @@ priv fn Binder.declare(mut b: Binder, n: Node, id: u64, module_name: str, name: 
         file: b.file, trail: b.trail.clone(), kind: if b.in_parameter && n.kind == .BindingElement { .Parameter } else { n.kind },
         pos: n.pos, value, function_scoped: b.function_scoped && n.kind is .Variable | .Parameter | .BindingElement,
     }
+    if b.bindings.own(table, name) is .Some(key) && b.bindings.symbol(key).sites.len() == 1 && b.bindings.symbol(key).sites[0].kind is .Function | .Class &&
+        !b.bindings.scopes[table].trail.is_empty() && b.bindings.symbol(key).sites[0].file == b.file && b.bindings.symbol(key).sites[0].trail == b.bindings.scopes[table].trail {
+        // A function expression's own name gives way to what its body declares.
+        b.bindings.scopes[table].symbols[key.index].value = value
+        b.bindings.scopes[table].symbols[key.index].type_name = type_name
+        b.bindings.scopes[table].symbols[key.index].sites = [move site]
+        return
+    }
     if b.bindings.own(table, name) is .Some(key) {
         let clash = 0u64
         for old in b.bindings.scopes[table].symbols[key.index].sites { if conflicts(old, site) { clash = clash_code(old, site); break } }
@@ -273,6 +295,19 @@ priv fn Binder.declare(mut b: Binder, n: Node, id: u64, module_name: str, name: 
     symbol.sites.push(move site)
     if alias { b.bindings.imports.push(SymbolRef { scope_id: table, index: b.bindings.scopes[table].symbols.len() }) }
     b.bindings.add_symbol(table, move symbol)
+    b.bindings.symbol_count = b.bindings.symbol_count + 1
+}
+
+// `infer U` belongs to the conditional type around it, `[K in ...]` to its own
+// mapped type. Both name a type parameter; repeating an `infer` is not a clash.
+priv fn Binder.declare_parameter(mut b: Binder, n: Node, from: u64) {
+    let id = from
+    if n.kind == .Infer {
+        while id != b.root && b.bindings.scopes[id].kind != .ConditionalType { id = b.bindings.scopes[id].parent }
+    }
+    if b.bindings.own(id, n.text).is_some() { return }
+    let site = Site { file: b.file, trail: b.trail.clone(), kind: .TypeParameter, pos: n.pos }
+    b.bindings.add_symbol(id, Symbol { name: n.text.clone(), type_name: true, sites: [move site] })
     b.bindings.symbol_count = b.bindings.symbol_count + 1
 }
 
@@ -312,10 +347,14 @@ priv fn Binder.visit(mut b: Binder, mut n: Node, outer: u64, parent: Kind, conte
     }
     if n.kind is .Function | .Arrow | .Method | .Constructor | .Class | .Interface | .Alias | .Enum |
         .FunctionType | .ConstructorType | .Namespace | .Catch | .For | .ForIn | .ForOf | .Switch | .ObjectType |
-        .MappedType || (n.kind == .Block && parent != .Namespace && !function_kind(parent)) {
+        .MappedType | .ConditionalType || (n.kind == .Block && parent != .Namespace && !function_kind(parent)) {
         id = b.bindings.enter(outer, b.file, n.kind)
+        if n.kind is .Function | .Arrow | .Method | .Constructor | .Class | .Interface | .FunctionType | .ConstructorType | .ObjectType |
+            .MappedType | .ConditionalType { b.bindings.scopes[id].trail = b.trail.clone() }
+        if n.kind == .MappedType { b.declare_parameter(n, id) }
         if nested_expression && !n.text.is_empty() { b.declare(n, id, "", n.text) }
     }
+    if n.kind == .Infer { b.declare_parameter(n, outer) }
     if augments_global {
         // `declare global` adds to the scope every file shares.
         b.bindings.scopes[id].namespace_exports = .Some(0)
@@ -340,7 +379,19 @@ priv fn Binder.visit(mut b: Binder, mut n: Node, outer: u64, parent: Kind, conte
     } else if n.kind is .While | .DoWhile | .For | .ForOf | .ForIn { b.marker(n, .Loop) }
     else if n.kind == .Switch { b.marker(n, .Switch) }
     else if n.kind is .Return | .Throw | .Break | .Continue { b.marker(n, .Exit) }
-    else if n.kind == .Binary && n.text == "=" { b.marker(n, .Assignment) }
+    else if n.kind == .Binary && n.text == "=" {
+        b.marker(n, .Assignment)
+        let target = n.children[0]
+        if target.kind is .Member | .Element && target.children[0].kind == .Identifier {
+            let member = if target.kind == .Member { target.text.clone() } else if target.children[1].kind == .String { unquote(target.children[1].text) } else { "" }
+            if !member.is_empty() {
+                let site = Site { file: b.file, trail: b.trail.clone(), kind: .Binary, pos: n.pos }
+                b.bindings.expandos.push(Expando { scope_id: id, name: target.children[0].text.clone(), member: move member, site: move site })
+            }
+        }
+    }
+    if n.kind == .Update || (n.kind == .Binary && precedence(n.text) == 2) { b.write(n.children[0], id) }
+    else if n.kind is .ForOf | .ForIn && n.children[0].kind != .VariableList { b.write(n.children[0], id) }
     let kind = n.kind
     let function_scoped = b.function_scoped
     let in_parameter = b.in_parameter
@@ -349,11 +400,27 @@ priv fn Binder.visit(mut b: Binder, mut n: Node, outer: u64, parent: Kind, conte
     else if kind == .Catch { b.function_scoped = false; b.in_parameter = false }
     for i in 0..n.children.len() {
         b.trail.push(i)
-        b.visit(mut n.children[i], id, kind, n.text)
+        // An `infer` name is visible in the `extends` clause and the true branch.
+        let inside = if kind == .ConditionalType && (i == 0 || i == 3) { outer } else { id }
+        b.visit(mut n.children[i], inside, kind, n.text)
         b.trail.truncate(b.trail.len() - 1)
     }
     b.function_scoped = function_scoped
     b.in_parameter = in_parameter
+}
+
+priv fn Binder.write(mut b: Binder, target: Node, from: u64) {
+    match target.kind {
+        .Identifier => b.bindings.writes.push(Write { scope_id: from, name: target.text.clone() }),
+        .Group | .Spread | .NonNull | .AssertType => b.write(target.children[0], from),
+        .Array => { for item in target.children { b.write(if item.kind == .Binary { item.children[0] } else { item }, from) } },
+        .Object => {
+            for item in target.children {
+                if !item.children.is_empty() { b.write(item.children[item.children.len() - 1], from) }
+            }
+        },
+        _ => {},
+    }
 }
 
 priv fn Binder.bind_file(mut b: Binder, mut file: SourceFile, index: u64) {
@@ -465,6 +532,10 @@ priv fn Bindings.append(mut b: Bindings, move part: Bindings, has_namespaces: bo
             for symbol in mut scope.symbols { symbol.namespace_exports = shifted_exports(symbol.namespace_exports, shift) }
         }
     }
+    for write in mut part.writes { write.scope_id = shifted(write.scope_id, shift) }
+    b.writes.append_move(move part.writes)
+    for item in mut part.expandos { item.scope_id = shifted(item.scope_id, shift) }
+    b.expandos.append_move(move part.expandos)
     for marker in mut part.flow { marker.scope_id = shifted(marker.scope_id, shift) }
     b.flow.append_move(move part.flow)
     let shared: Vec<str> = []
@@ -558,10 +629,67 @@ priv fn link(files: Vec<SourceFile>, mut b: Bindings) {
     }
     b.patterns = move patterns
     link_exports(files, mut b)
+    augment_modules(files, mut b)
     // Checking only reads the result.
     for i in 0..b.imports.len() {
         let key = b.imports[i]
         let origin = resolve_alias(files, b, key, ALIAS_BUDGET)
+        b.origins.insert(key, origin)
+    }
+    for i in 0..b.writes.len() {
+        if b.lookup(b.writes[i].scope_id, b.writes[i].name) is .Some(key) { b.assigned.insert(key, true) }
+    }
+    for i in 0..b.expandos.len() {
+        let .Some(key) = b.lookup(b.expandos[i].scope_id, b.expandos[i].name) else { continue }
+        if !(b.symbol(key).sites[0].kind is .Function | .Variable) { continue }
+        let all = b.expanded.get_cloned(key) ?? []
+        all.push(i)
+        b.expanded.insert(key, move all)
+    }
+}
+
+// `declare module "m" { ... }` inside a module adds to what "m" exports.
+priv fn augment_modules(files: Vec<SourceFile>, mut b: Bindings) {
+    for i in 0..files.len() {
+        if !files[i].is_module { continue }
+        let scope = files[i].tree.scope_id
+        for j in 0..b.scopes[scope].symbols.len() {
+            let name = b.scopes[scope].symbols[j].name.clone()
+            let .Some(added) = b.scopes[scope].symbols[j].namespace_exports else { continue }
+            if !name.starts_with("\"") { continue }
+            if files[i].dependencies.get_cloned_str(copy_range(name, 1, name.len() - 1)) is .Some(target) { b.augment(files, added, .Some(target), files[target].tree.scope_id) }
+            else if b.own(0, name) is .Some(key) && b.symbol(key).namespace_exports is .Some(into) { b.augment(files, added, .None, into) }
+        }
+    }
+}
+
+// Move what scope `from` declares into scope `into`, or into the declarations
+// that the module `file` exports under the same names.
+priv fn Bindings.augment(mut b: Bindings, files: Vec<SourceFile>, from: u64, file: Option<u64>, into: u64) {
+    if from == into { return }
+    for i in 0..b.scopes[from].symbols.len() {
+        let key = SymbolRef { scope_id: from, index: i }
+        if b.symbol(key).alias { continue }
+        let name = b.symbol(key).name.clone()
+        let found = if file is .Some(target) { find_export(files, b, target, name) } else { b.own(into, name) }
+        let origin = if found is .Some(known) { b.settle(files, known, ALIAS_BUDGET) } else {
+            let copy = b.symbol(key).to_owned()
+            copy.exported = true
+            let index = b.scopes[into].symbols.len()
+            b.add_symbol(into, move copy)
+            SymbolRef { scope_id: into, index }
+        }
+        if origin == key { continue }
+        if found.is_some() {
+            let more = b.symbol(key).to_owned()
+            let nested = b.symbol(origin).namespace_exports
+            if more.value { b.scopes[origin.scope_id].symbols[origin.index].value = true }
+            if more.type_name { b.scopes[origin.scope_id].symbols[origin.index].type_name = true }
+            if nested is .None { b.scopes[origin.scope_id].symbols[origin.index].namespace_exports = more.namespace_exports }
+            else if more.namespace_exports is .Some(inner) && nested is .Some(outer) { b.augment(files, inner, .None, outer) }
+            b.scopes[origin.scope_id].symbols[origin.index].sites.append_move(move more.sites)
+        }
+        b.scopes[from].symbols[i].alias = true
         b.origins.insert(key, origin)
     }
 }

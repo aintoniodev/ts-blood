@@ -1,56 +1,170 @@
 namespace tsblood
 
+// What a name, or a member path below it such as `a.b`, is known to hold here.
+// `hash` covers this entry and all below it, so a stack has one cheap identity.
 @derive(Copy)
-struct Substitution { name: Name, value: TyId }
-@derive(Copy)
-struct Fact { key: SymbolRef, value: TyId }
+struct Fact { key: SymbolRef, path: Name = NO_NAME, value: TyId, killed: bool = false, hash: u64 = 0 }
+
 // `inferred` is the union of the returned types while it is still being built.
-struct ReturnFrame { expected: TyId, inferred: TyData, annotated: bool, is_async: bool }
+struct ReturnFrame { expected: TyId, inferred: TyData, yielded: TyData, annotated: bool, is_async: bool, generator: bool }
+
+// An expression's type depends on what is expected of it and on the names in view.
+@derive(Copy, Eq, Hash)
+struct MemoKey { file: u64, start: u64, end: u64, expected: TyId, context: u64 }
+
+@derive(Copy, Eq, Hash)
+struct LocalKey { symbol: SymbolRef, context: u64 }
+
+@derive(Copy, Eq, Hash)
+struct MemberKey { symbol: SymbolRef, name: Name }
+
+// Library declarations the language itself refers to.
+struct Globals {
+    array: Option<SymbolRef> = .None,
+    readonly_array: Option<SymbolRef> = .None,
+    promise: Option<SymbolRef> = .None,
+    promise_like: Option<SymbolRef> = .None,
+    function: Option<SymbolRef> = .None,
+    // `call`, `bind` and `apply` with the types of what they are called on.
+    callable: Option<SymbolRef> = .None,
+    newable: Option<SymbolRef> = .None,
+    object: Option<SymbolRef> = .None,
+    string: Option<SymbolRef> = .None,
+    number: Option<SymbolRef> = .None,
+    boolean: Option<SymbolRef> = .None,
+    symbol: Option<SymbolRef> = .None,
+    bigint: Option<SymbolRef> = .None,
+}
+
+priv fn Program.global_type(p: Program, name: str) -> Option<SymbolRef> {
+    let key = p.bindings.own(0, name)?
+    if p.bindings.symbol(key).type_name { .Some(p.follow(key)) } else { .None }
+}
+
+fn Program.globals(p: Program) -> Globals {
+    Globals {
+        array: p.global_type("Array"), readonly_array: p.global_type("ReadonlyArray"),
+        promise: p.global_type("Promise"), promise_like: p.global_type("PromiseLike"),
+        function: p.global_type("Function"), callable: p.global_type("CallableFunction"), newable: p.global_type("NewableFunction"), object: p.global_type("Object"),
+        string: p.global_type("String"), number: p.global_type("Number"), boolean: p.global_type("Boolean"),
+        symbol: p.global_type("Symbol"), bigint: p.global_type("BigInt"),
+    }
+}
 
 struct Checker {
     strict: bool,
+    nulls: bool,
+    implicit: bool,
     pool: TyPool,
-    instances: Map<InstanceKey, Resolved> = Map.new<InstanceKey, Resolved>(),
-    values: Map<SymbolRef, Resolved> = Map.new<SymbolRef, Resolved>(),
-    trace: Trace = Trace {},
-    barrier: u64 = 0,
+    globals: Globals = Globals {},
     errors: Vec<Diagnostic> = [],
+    // Above zero, an expression is evaluated for its type and reports nothing.
+    quiet: u64 = 0,
     type_count: u64 = 0,
     instantiations: u64 = 0,
     mapped_types: u64 = 0,
     indexed_accesses: u64 = 0,
     key_queries: u64 = 0,
-    substitutions: Vec<Substitution> = [],
+    // Set when a limit stops an instantiation: the code to report.
+    overflow: u64 = 0,
+    depth: u64 = 0,
+    work_start: u64 = 0,
+    // What the type parameters in view stand for, from `barrier` up.
+    env: Vec<Substitution> = [],
+    barrier: u64 = 0,
+    this_used: bool = false,
+    free_keys: Vec<SymbolRef> = [],
+    free_spans: Map<u64, Span> = Map.new<u64, Span>(),
+    // Aliases being resolved, and the one found to contain itself.
+    resolving: Vec<InstanceKey> = [],
+    circular: Option<SymbolRef> = .None,
+    instances: Map<InstanceKey, TyId> = Map.new<InstanceKey, TyId>(),
+    replaced: Map<TypePair, TyId> = Map.new<TypePair, TyId>(),
+    forced: Map<TyId, TyId> = Map.new<TyId, TyId>(),
+    forcing: Vec<TyId> = [],
+    shapes: Map<TyId, TyId> = Map.new<TyId, TyId>(),
+    shaping: Vec<TyId> = [],
+    // Shapes that mention `this`, which a subtype has to rebuild for itself.
+    self_typed: Map<TyId, bool> = Map.new<TyId, bool>(),
+    signatures: Map<TyId, TyId> = Map.new<TyId, TyId>(),
+    constraints: Map<TyId, TyId> = Map.new<TyId, TyId>(),
+    constructors: Map<SymbolRef, TyId> = Map.new<SymbolRef, TyId>(),
+    relations: Map<TypePair, bool> = Map.new<TypePair, bool>(),
+    // Comparisons in progress count as true; `lowest` is the oldest one relied on.
+    pending: Vec<TypePair> = [],
+    lowest: u64 = NOTHING_ASSUMED,
+    assumed: Vec<TypePair> = [],
+    relation_work: u64 = 0,
+    expandos: Map<MemberKey, TyId> = Map.new<MemberKey, TyId>(),
+    // What the conditional types around a written type say holds there.
+    implied: Vec<TypePair> = [],
+    // Whether a type operator took part in the comparisons since it was cleared.
+    operator_seen: bool = false,
+    bases: std.Map<TyId, Vec<TyId>> = std.Map.new<TyId, Vec<TyId>>(),
+    // The next comparison is of a declaration with what it extends.
+    by_members: bool = false,
+    opened: Vec<TyId> = [],
+    // The property whose initializer is being checked, until a function in it.
+    initializing: Option<Initializing> = .None,
+    reversing: u64 = 0,
+    variances: Map<SymbolRef, u64> = Map.new<SymbolRef, u64>(),
+    values: Map<SymbolRef, TyId> = Map.new<SymbolRef, TyId>(),
+    local_values: Map<LocalKey, TyId> = Map.new<LocalKey, TyId>(),
+    evaluating: Vec<SymbolRef> = [],
+    memo: Map<MemoKey, TyId> = Map.new<MemoKey, TyId>(),
     facts: Vec<Fact> = [],
     locals: Vec<Fact> = [],
     receivers: Vec<TyId> = [],
     returns: Vec<ReturnFrame> = [],
-    resolving: Vec<SymbolRef> = [],
-    expansion_start: u64 = 0,
-    expansion_work: u64 = 0,
-    evaluating: Vec<SymbolRef> = [],
-    depth: u64 = 0,
     in_constructor: bool = false,
+    // Whether the code reached so far cannot run on.
+    dead: bool = false,
+    // Names taken from one union-typed value, which narrow each other.
+    groups: Vec<PatternGroup> = [],
+    group_of: Map<SymbolRef, u64> = Map.new<SymbolRef, u64>(),
+    aliasing: bool = false,
+    jumps: Vec<JumpTarget> = [],
+    // While a callback is typed for a call: its type parameters as known so far.
+    unsolved: TyId = TY_NEVER,
+    // The type parameters of the calls being worked out.
+    solving: Vec<SymbolRef> = [],
+}
+
+fn new_checker(p: Program) -> Checker {
+    let opt = p.options
+    Checker {
+        strict: opt.strict, nulls: opt.strict_nulls ?? opt.strict, implicit: opt.implicit_any ?? opt.strict,
+        pool: TyPool.new(), globals: p.globals(),
+    }
 }
 
 fn Checker.error(mut c: Checker, p: Program, n: Node, code: u64, move message: str) {
-    c.leak()
+    if c.quiet > 0 { return }
     let file = p.files[p.file_of(n)]
-    if file.declaration && p.options.skip_lib_check { return }
+    if file.library || (file.declaration && p.options.skip_lib_check) { return }
     report(mut c.errors, file.path, n.pos, code, move message)
 }
 
-fn Checker.bind_type(mut c: Checker, name: str, value: TyId) {
-    c.substitutions.push(Substitution { name: c.pool.intern(name), value })
+// Report a limit hit below `n`, and give the next piece of work a full budget.
+fn Checker.settle(mut c: Checker, p: Program, n: Node) {
+    let code = if c.pool.too_complex { 2590u64 } else { c.overflow }
+    c.overflow = 0
+    c.pool.too_complex = false
+    c.work_start = c.type_count
+    c.relation_work = 0
+    match code {
+        0 => {},
+        2590 => c.error(p, n, code, "Expression produces a union type that is too complex to represent."),
+        2799 => c.error(p, n, code, "Type produces a tuple type that is too large to represent."),
+        2859 => c.error(p, n, code, "Excessive complexity comparing types."),
+        _ => c.error(p, n, code, "Type instantiation is excessively deep and possibly infinite."),
+    }
 }
 
-fn Checker.substitution(c: Checker, name: Name) -> Option<TyId> {
-    let i = c.substitutions.len()
-    while i > c.barrier {
-        i = i - 1
-        if c.substitutions[i].name == name { return .Some(c.substitutions[i].value) }
-    }
-    .None
+fn push_fact(mut stack: Vec<Fact>, fact: Fact) {
+    let below = if stack.is_empty() { 0u64 } else { stack[stack.len() - 1].hash }
+    let mixed = mix(mix(mix(below, symbol_hash(fact.key)), fact.path.id.to_u64()), fact.value.id.to_u64() * 2 + bit(fact.killed, 0))
+    stack.push(Fact { key: fact.key, path: fact.path, value: fact.value, killed: fact.killed, hash: mixed })
 }
 
 fn find_value(values: Vec<Fact>, key: SymbolRef) -> Option<TyId> {
@@ -62,17 +176,27 @@ fn find_value(values: Vec<Fact>, key: SymbolRef) -> Option<TyId> {
     .None
 }
 
-fn Checker.remember(mut c: Checker, p: Program, n: Node, move value: TyId) {
-    if p.bindings.lookup(n.scope_id, n.text) is .Some(key) {
-        c.locals.push(Fact { key, value })
-    }
+fn Checker.remember(mut c: Checker, p: Program, n: Node, value: TyId) {
+    if p.bindings.lookup(n.scope_id, n.text) is .Some(key) { push_fact(mut c.locals, Fact { key, value }) }
+}
+
+// Everything besides the syntax and the expected type an expression's type can
+// depend on.
+fn Checker.context(c: Checker) -> u64 {
+    let facts = if c.facts.is_empty() { 0u64 } else { c.facts[c.facts.len() - 1].hash }
+    let locals = if c.locals.is_empty() { 0u64 } else { c.locals[c.locals.len() - 1].hash }
+    let receiver = if c.receivers.is_empty() { 0u64 } else { c.receivers[c.receivers.len() - 1].id.to_u64() + 1 }
+    let hash = mix(mix(mix(facts, locals), receiver), c.unsolved.id.to_u64())
+    for i in c.barrier..c.env.len() { hash = mix(hash, c.env[i].value.id.to_u64()) }
+    hash
 }
 
 fn Checker.show(c: Checker, t: TyId) -> str { c.pool.display(t) }
 
 fn Checker.mismatch(mut c: Checker, p: Program, n: Node, source: TyId, target: TyId, code: u64) {
+    if c.quiet > 0 { return }
     let choices = c.pool.kind(target) == .Union
-    let shown = if c.pool.is_literal(source) && !c.pool.is_literal(target) && !choices { c.pool.widen(source) } else { source }
+    let shown = if c.pool.is_literal(source) && !c.pool.is_literal(target) && !choices { c.pool.generalize(source) } else { source }
     let actual = c.show(shown)
     let expected = c.show(target)
     if code == 2322 && c.pool.kind(source) == .StringLiteral && choices {
@@ -93,59 +217,209 @@ fn Checker.mismatch(mut c: Checker, p: Program, n: Node, source: TyId, target: T
     c.error(p, n, code, move message)
 }
 
-fn Checker.compare(mut c: Checker, p: Program, n: Node, source: TyId, target: TyId, code: u64) {
+priv fn field_at(pos: Position, scope_id: u64) -> Node { Node { kind: .Field, pos, scope_id } }
+
+// Whether a literal may spell this property where `t` is expected.
+fn Checker.known_property(mut c: Checker, p: Program, t: TyId, name: Name) -> bool {
+    let kind = c.pool.kind(t)
+    if kind is .Union | .Intersection {
+        for i in 0..c.pool.arity(t) { if c.known_property(p, c.force(p, c.pool.part(t, i)), name) { return true } }
+        return false
+    }
+    if kind.primitive() || kind == .Never { return false }
+    if !(kind is .Object | .Array | .Tuple) || c.pool.get(t).open || t == TY_EMPTY { return true }
+    let whole = c.shape(p, t)
+    if c.pool.get(whole).fields.is_empty() || c.pool.get(t).target.is_some() && c.pool.get(t).target == c.globals.object { return true }
+    c.find_own(p, t, name).is_some() || c.index_for(p, t, name).is_some()
+}
+
+// The members of a union a literal can still mean, going by its unit properties.
+fn Checker.discriminated(mut c: Checker, p: Program, target: TyId, literal: TyId) -> TyId {
+    if c.pool.kind(target) != .Union || c.pool.kind(literal) != .Object || c.pool.get(literal).lazy { return target }
+    let result = ty(.Union)
+    for i in 0..c.pool.arity(target) {
+        let part = c.force(p, c.pool.part(target, i))
+        if c.pool.kind(part).primitive() { continue }
+        let fits = true
+        if c.pool.kind(part) is .Object | .Intersection {
+            for j in 0..c.pool.get(literal).fields.len() {
+                let field = c.pool.get(literal).fields[j]
+                if field.index || !c.unit_like(field.ty) { continue }
+                if c.find_own(p, part, field.name) is .Some(wanted) && c.unit_like(wanted.ty) && !c.overlaps(p, field.ty, wanted.ty) &&
+                    !(wanted.flags.optional && field.ty == TY_UNDEFINED) { fits = false; break }
+            }
+        }
+        if fits { result.parts.push(part) }
+    }
+    if result.parts.is_empty() { target } else { c.pool.collapse(move result) }
+}
+
+// Whether some value of `from` fits `to`.
+priv fn Checker.overlaps(mut c: Checker, p: Program, from: TyId, to: TyId) -> bool {
+    if c.assignable(p, from, to) { return true }
+    if c.pool.kind(from) != .Union { return false }
+    for i in 0..c.pool.arity(from) { if c.assignable(p, c.pool.part(from, i), to) { return true } }
+    false
+}
+
+// Report the first property of an object literal its target does not declare.
+priv fn Checker.excess(mut c: Checker, p: Program, n: Node, source: TyId, wanted: TyId) -> bool {
+    let from = c.pool.kind(source)
+    let target = c.force(p, wanted)
+    let to = c.pool.kind(target)
+    if from == .Union || from is .Array | .Tuple {
+        if from is .Array | .Tuple && !(to is .Array | .Tuple | .Union) { return false }
+        for i in 0..c.pool.arity(source) {
+            let part = c.pool.part(source, i)
+            if !(c.pool.kind(part) is .Object | .Union | .Array | .Tuple) { continue }
+            let inner = if from == .Union { target } else { c.element_of(p, target) ?? TY_ANY }
+            if c.excess(p, n, part, inner) { return true }
+        }
+        return false
+    }
+    if from != .Object || !c.pool.get(source).fresh || !(to is .Object | .Union | .Intersection) { return false }
+    let choices = c.discriminated(p, target, source)
+    for i in 0..c.pool.get(source).fields.len() {
+        let field = c.pool.get(source).fields[i]
+        if field.index { continue }
+        let at = field_at(field.pos, n.scope_id)
+        if !c.known_property(p, choices, field.name) {
+            c.error(p, at, 2353, "Object literal may only specify known properties, and '${c.pool.text(field.name)}' does not exist in type '${c.show(target)}'.")
+            return true
+        }
+        if !(c.pool.kind(field.ty) is .Object | .Array | .Union) || c.pool.get(field.ty).lazy { continue }
+        if c.property(p, choices, field.name) is .Some(inner) && c.excess(p, at, field.ty, inner) { return true }
+    }
+    false
+}
+
+// Point at the part of a literal that is wrong rather than at all of it.
+priv fn Checker.elaborate(mut c: Checker, p: Program, expr: Node, source: TyId, target: TyId) -> bool {
+    match expr.kind {
+        .Group => c.elaborate(p, expr.children[0], source, target),
+        .Object => {
+            if !(c.pool.kind(target) is .Object | .Intersection | .Union) { return false }
+            let choices = c.discriminated(p, target, source)
+            let found = false
+            for field in expr.children {
+                if !(field.kind is .Field | .Method) || field.flags.computed || field.children.is_empty() { continue }
+                let name = c.pool.intern(field.text)
+                let .Some(actual) = c.pool.get(source).field(name) else { continue }
+                let .Some(wanted) = c.property(p, choices, name) else { continue }
+                if c.assignable(p, actual.ty, wanted) { continue }
+                found = true
+                let value = field.children[field.children.len() - 1]
+                if field.kind == .Method || !c.elaborate(p, value, actual.ty, wanted) { c.mismatch(p, field, actual.ty, wanted, 2322) }
+            }
+            found
+        },
+        .Array => {
+            if !(c.pool.kind(target) is .Array | .Tuple) { return false }
+            let found = false
+            for i in 0..expr.children.len() {
+                let item = expr.children[i]
+                if item.kind is .Spread | .Empty { return found }
+                let wanted = if c.pool.kind(target) == .Tuple { c.tuple_element(p, target, i) ?? return found } else { c.pool.part(target, 0) }
+                c.quiet = c.quiet + 1
+                let actual = c.contextual(p, item, wanted)
+                c.quiet = c.quiet - 1
+                if c.assignable(p, actual, wanted) { continue }
+                found = true
+                if !c.elaborate(p, item, actual, wanted) { c.mismatch(p, item, actual, wanted, 2322) }
+            }
+            found
+        },
+        .Arrow => {
+            let .Some(body) = expr.child(.Initializer) else { return false }
+            if expr.has(.Annotation) || c.pool.kind(source) != .Function { return false }
+            let wanted = c.signatures_of(p, target, false)
+            if wanted.len() != 1 { return false }
+            let actual = c.force(p, c.pool.result(source))
+            let result = c.force(p, c.pool.result(wanted[0]))
+            if result == TY_VOID || c.pool.get(result).generic || c.assignable(p, actual, result) { return false }
+            if !c.elaborate(p, body.children[0], actual, result) { c.mismatch(p, body.children[0], actual, result, 2322) }
+            true
+        },
+        _ => false,
+    }
+}
+
+// Whether every property is optional, so that only sharing one shows intent.
+fn Checker.weak(mut c: Checker, p: Program, t: TyId) -> bool {
+    if c.pool.kind(t) == .Intersection {
+        for i in 0..c.pool.arity(t) { if !c.weak(p, c.force(p, c.pool.part(t, i))) { return false } }
+        return true
+    }
+    if c.pool.kind(t) != .Object || c.pool.get(t).open { return false }
+    let whole = c.shape(p, t)
+    if c.pool.get(whole).fields.is_empty() { return false }
+    for f in c.pool.get(whole).fields { if !f.flags.optional || f.index { return false } }
+    true
+}
+
+fn Checker.unlike_weak(mut c: Checker, p: Program, source: TyId, target: TyId) -> bool {
+    let kind = c.pool.kind(source)
+    if !(kind.primitive() || kind.object_like() || kind == .Intersection) || kind.is_nullish() || kind == .NonPrimitive || source == TY_EMPTY { return false }
+    if !c.weak(p, target) { return false }
+    let whole = if kind == .Object { c.shape(p, source) } else { source }
+    if kind == .Object && c.pool.get(whole).fields.is_empty() { return false }
+    let names: Vec<Name> = []
+    c.property_names(p, target, mut names)
+    for name in names { if c.property(p, source, name).is_some() { return false } }
+    true
+}
+
+// `expr` is the expression that gave `source`, when there is one.
+fn Checker.compare_at(mut c: Checker, p: Program, n: Node, expr: Option<view Node>, source: TyId, wanted: TyId, code: u64) {
+    if c.quiet > 0 { return }
+    let target = c.force(p, wanted)
+    if c.excess(p, n, source, target) { return }
+    if c.assignable(p, source, target) { return }
+    if c.overflowed() { return }
+    if expr is .Some(written) && c.elaborate(p, written, source, target) { return }
     let from = c.pool.kind(source)
     let to = c.pool.kind(target)
-    let fresh = c.pool.get(source).fresh
-    if fresh && from == .Object && to is .Object | .Union | .Intersection &&
-        (!c.pool.get(target).fields.is_empty() || to == .Union) {
-        for i in 0..c.pool.get(source).fields.len() {
-            let field = c.pool.get(source).fields[i]
-            if !c.pool.recognizes_literal(target, source, field.name) {
-                let at = Node { kind: .Field, pos: field.pos, scope_id: n.scope_id }
-                c.error(p, at, 2353, "Object literal may only specify known properties, and '${c.pool.text(field.name)}' does not exist in type '${c.show(target)}'.")
-                return
-            }
-        }
+    if to is .Object | .Intersection && code != 1360 && c.unlike_weak(p, source, target) {
+        c.error(p, n, 2559, "Type '${c.show(source)}' has no properties in common with type '${c.show(target)}'.")
+        return
     }
-    if c.pool.assignable(source, target, c.strict) { return }
-    if c.pool.get(target).recursive && c.recursive_relation(p, source, target, n, 0) { return }
-    if to is .Object | .Intersection && from is .Object | .Intersection {
+    if to is .Object | .Intersection && (from is .Object | .Intersection | .Array | .Tuple | .Class | .Module || (from == .Function && code == 2322)) {
         let missing: Vec<str> = []
-        for wanted in c.pool.get(target).fields {
-            if !wanted.flags.optional && !wanted.index && c.pool.get(source).field(wanted.name).is_none() {
-                missing.push(c.pool.text(wanted.name).to_owned())
+        let names: Vec<Name> = []
+        c.property_names(p, target, mut names)
+        for name in names {
+            if name == NAME_CALL || name == NAME_NEW { continue }
+            if c.find_field(p, target, name) is .Some(wanted_field) && !wanted_field.flags.optional && c.property(p, source, name).is_none() {
+                missing.push(c.pool.text(name).to_owned())
             }
         }
-        if code == 2322 && missing.len() == 1 {
+        if missing.len() == 1 {
             c.error(p, n, 2741, "Property '${missing[0]}' is missing in type '${c.show(source)}' but required in type '${c.show(target)}'.")
             return
         }
-        if code == 2322 && missing.len() > 1 {
+        if missing.len() > 5 {
+            let more = missing.len() - 4
+            missing.truncate(4)
+            c.error(p, n, 2740, "Type '${c.show(source)}' is missing the following properties from type '${c.show(target)}': ${std.text.join(missing, ", ")}, and $more more.")
+            return
+        }
+        if missing.len() > 1 {
             c.error(p, n, 2739, "Type '${c.show(source)}' is missing the following properties from type '${c.show(target)}': ${std.text.join(missing, ", ")}")
             return
         }
-        if fresh {
-            for i in 0..c.pool.get(source).fields.len() {
-                let field = c.pool.get(source).fields[i]
-                if c.pool.get(target).field(field.name) is .Some(wanted) {
-                    if !c.pool.assignable(field.ty, wanted.ty, c.strict) && !(wanted.flags.optional && field.ty == TY_UNDEFINED) {
-                        let at = Node { kind: .Field, pos: field.pos, scope_id: n.scope_id }
-                        c.mismatch(p, at, field.ty, wanted.ty, 2322)
-                        return
-                    }
-                }
-            }
-        }
     }
     c.mismatch(p, n, source, target, code)
+}
+
+fn Checker.compare(mut c: Checker, p: Program, n: Node, source: TyId, target: TyId, code: u64) {
+    c.compare_at(p, n, .None, source, target, code)
 }
 
 fn Checker.missing_module(mut c: Checker, p: Program, at: Node, spec: str) {
     if p.files[p.file_of(at)].untyped.get_cloned_str(spec) is .Some(path) {
         if path.ends_with(".json") {
             if !p.options.resolve_json { c.error(p, at, 2732, "Cannot find module '$spec'. Consider using '--resolveJsonModule' to import module with '.json' extension.") }
-        } else if c.strict { c.error(p, at, 7016, "Could not find a declaration file for module '$spec'. '$path' implicitly has an 'any' type.") }
+        } else if c.implicit { c.error(p, at, 7016, "Could not find a declaration file for module '$spec'. '$path' implicitly has an 'any' type.") }
         return
     }
     c.error(p, at, 2307, "Cannot find module '$spec' or its corresponding type declarations.")

@@ -4,6 +4,11 @@ pub struct PathAlias { pattern: str, targets: Vec<str> }
 
 pub struct Options {
     strict: bool = true,
+    // Members of the strict family set on their own.
+    strict_nulls: Option<bool> = .None,
+    implicit_any: Option<bool> = .None,
+    strict_init: Option<bool> = .None,
+    catch_unknown: Option<bool> = .None,
     no_emit: bool = false,
     skip_lib_check: bool = false,
     diagnostics: bool = false,
@@ -11,7 +16,7 @@ pub struct Options {
     // number of files decide how many checkers run; see checker_workers.
     checkers: u64 = 0,
     fast: bool = false,
-    target: str = "esnext",
+    target: str = "es2026",
     module_kind: str = "preserve",
     base: str = ".",
     base_url: str = "",
@@ -21,7 +26,12 @@ pub struct Options {
     paths_base: str = ".",
     module_resolution: str = "",
     jsx: str = "",
+    // Even an empty list replaces the libraries `target` implies.
     lib: Vec<str> = [],
+    lib_given: bool = false,
+    // Where the library files are, and where this compiler is installed.
+    lib_dir: str = "",
+    home: str = "",
     no_lib: bool = false,
     // Packages of global declarations to load; "*" stands for every @types one.
     types: Vec<str> = [],
@@ -123,6 +133,11 @@ priv fn config_bool(v: std.json.Value, key: str, fallback: bool) -> bool {
     item.as_bool() ?? fallback
 }
 
+priv fn config_choice(v: std.json.Value, key: str, fallback: Option<bool>) -> Option<bool> {
+    let item = v.get(key) ?? std.json.Value.Null
+    if item.as_bool() is .Some(set) { .Some(set) } else { fallback }
+}
+
 // `${configDir}` is the directory of the config being compiled, even when an
 // inherited file mentions it. Other paths are relative to the file they are in.
 priv fn config_path(opt: Options, dir: str, value: str) -> str {
@@ -159,6 +174,10 @@ priv fn apply_config(mut opt: Options, path: str, root: std.json.Value) {
     let dir = parent_dir(path)
     let co = root.get("compilerOptions") ?? std.json.Value.Null
     opt.strict = config_bool(co, "strict", opt.strict)
+    opt.strict_nulls = config_choice(co, "strictNullChecks", opt.strict_nulls)
+    opt.implicit_any = config_choice(co, "noImplicitAny", opt.implicit_any)
+    opt.strict_init = config_choice(co, "strictPropertyInitialization", opt.strict_init)
+    opt.catch_unknown = config_choice(co, "useUnknownInCatchVariables", opt.catch_unknown)
     opt.no_emit = config_bool(co, "noEmit", opt.no_emit)
     opt.skip_lib_check = config_bool(co, "skipLibCheck", opt.skip_lib_check)
     opt.no_lib = config_bool(co, "noLib", opt.no_lib)
@@ -175,7 +194,7 @@ priv fn apply_config(mut opt: Options, path: str, root: std.json.Value) {
     if !base_url.is_empty() { opt.base_url = config_path(opt, dir, base_url) }
     if !root_dir.is_empty() { opt.root_dir = config_path(opt, dir, root_dir) }
     if !out_dir.is_empty() { opt.out_dir = config_path(opt, dir, out_dir) }
-    if co.get_view("lib") is .Some(items) { opt.lib = config_strings(items) }
+    if co.get_view("lib") is .Some(items) { opt.lib = config_strings(items); opt.lib_given = true }
     if co.get_view("types") is .Some(items) { opt.types = config_strings(items) }
     if co.get_view("customConditions") is .Some(items) { opt.conditions = config_strings(items) }
     if co.get_view("typeRoots") is .Some(items) { opt.type_roots = config_paths(opt, dir, items) }
@@ -242,6 +261,56 @@ priv fn extend_config(mut r: Resolver, mut opt: Options, file: str, trail: Vec<s
         else { report(mut errors, "", Position {}, 6053, "File '$parent' not found.") }
     }
     apply_config(mut opt, file, root)
+}
+
+priv fn list_option(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in text.split(",") { if !part.trim().is_empty() { out.push(part.trim()) } }
+    move out
+}
+
+// A switch given on the command line. False when there is no such option.
+fn Options.switch(mut opt: Options, name: str, on: bool) -> bool {
+    match name {
+        "strict" => opt.strict = on,
+        "strictnullchecks" => opt.strict_nulls = .Some(on),
+        "noimplicitany" => opt.implicit_any = .Some(on),
+        "strictpropertyinitialization" => opt.strict_init = .Some(on),
+        "useunknownincatchvariables" => opt.catch_unknown = .Some(on),
+        "noemit" => opt.no_emit = on,
+        "skiplibcheck" => opt.skip_lib_check = on,
+        "nolib" => opt.no_lib = on,
+        "resolvejsonmodule" => opt.resolve_json = on,
+        "allowjs" => opt.allow_js = on,
+        "checkjs" => { opt.check_js = on; opt.allow_js = opt.allow_js || on },
+        "diagnostics" => opt.diagnostics = on,
+        "fast" => opt.fast = on,
+        "listfilesonly" => opt.list_files = on,
+        // Library files are never checked, and output is always plain.
+        "skipdefaultlibcheck" | "pretty" | "ignoreconfig" | "singlethreaded" => {},
+        _ => return false,
+    }
+    true
+}
+
+// The same for an option that takes a value.
+fn Options.assign(mut opt: Options, name: str, value: str) -> bool {
+    match name {
+        "target" => opt.target = case_name("Lowercase", value),
+        "module" => opt.module_kind = case_name("Lowercase", value),
+        "moduleresolution" => opt.module_resolution = case_name("Lowercase", value),
+        "jsx" => opt.jsx = case_name("Lowercase", value),
+        "lib" => { opt.lib = list_option(value); opt.lib_given = true },
+        "types" => opt.types = list_option(value),
+        "customconditions" => opt.conditions = list_option(value),
+        "typeroots" => { opt.type_roots.clear(); for item in list_option(value) { opt.type_roots.push(std.path.normalize(item)) } },
+        "baseurl" => { opt.base_url = std.path.normalize(value); opt.paths_base = opt.base_url.clone() },
+        "outdir" => opt.out_dir = value.clone(),
+        "rootdir" => opt.root_dir = value.clone(),
+        "project" | "checkers" => {},
+        _ => return false,
+    }
+    true
 }
 
 pub fn load_config(project: str, mut errors: Vec<Diagnostic>) -> Options needs { std.sys.Fs } {

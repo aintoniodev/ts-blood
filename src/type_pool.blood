@@ -24,13 +24,27 @@ const TY_NUMBER: TyId = TyId { id: 7 }
 const TY_BOOLEAN: TyId = TyId { id: 8 }
 const TY_BIGINT: TyId = TyId { id: 9 }
 const TY_SYMBOL: TyId = TyId { id: 10 }
+const TY_OBJECT: TyId = TyId { id: 11 }
+// `{}`: anything but null and undefined.
+const TY_EMPTY: TyId = TyId { id: 12 }
+const TY_TRUE: TyId = TyId { id: 13 }
+const TY_FALSE: TyId = TyId { id: 14 }
+
+// What a variable holds between its declaration and its first assignment.
+const TY_UNASSIGNED: TyId = TyId { id: 15 }
 
 const NO_NAME: Name = Name { id: 0 }
 const NAME_LENGTH: Name = Name { id: 1 }
 const NAME_STRING: Name = Name { id: 2 }
 const NAME_SYMBOL: Name = Name { id: 3 }
 const NAME_NUMBER: Name = Name { id: 4 }
-const NAME_OBJECT: Name = Name { id: 5 }
+// Call and construct signatures sit among the members under these names.
+const NAME_CALL: Name = Name { id: 5 }
+const NAME_NEW: Name = Name { id: 6 }
+const NAME_ITERATOR: Name = Name { id: 7 }
+const NAME_ASYNC_ITERATOR: Name = Name { id: 8 }
+const NAME_PROTOTYPE: Name = Name { id: 9 }
+const NAME_THIS: Name = Name { id: 10 }
 
 @derive(Copy, Eq, Hash)
 struct TypePair { left: TyId, right: TyId }
@@ -39,18 +53,24 @@ struct TyPool {
     types: Vec<TyData> = [],
     names: Map<str, Name> = Map.new<str, Name>(),
     interned: Map<u64, TyId> = Map.new<u64, TyId>(),
-    relations: Map<u64, bool> = Map.new<u64, bool>(),
     // Intersections already built.
     meets: std.Map<TypePair, TyId> = std.Map.new<TypePair, TyId>(),
+    // A union grew past UNION_LIMIT; the checker reports it and clears this.
+    too_complex: bool = false,
 }
 
 fn TyPool.new() -> TyPool {
     let pool = TyPool {}
     // The order fixes the TY_* and NAME_* handles above.
-    for kind in [TypeKind.Any, .Unknown, .Never, .Void, .Undefined, .Null, .String, .Number, .Boolean, .BigInt, .Symbol] {
+    for kind in [TypeKind.Any, .Unknown, .Never, .Void, .Undefined, .Null, .String, .Number, .Boolean, .BigInt, .Symbol, .NonPrimitive, .Object] {
         let _ = pool.alloc(ty(kind))
     }
-    for text in ["", "length", "string", "symbol", "number", "object"] { let _ = pool.intern(text) }
+    for text in ["", "length", "string", "symbol", "number", "()", "new()", "[Symbol.iterator]", "[Symbol.asyncIterator]", "prototype", "this"] { let _ = pool.intern(text) }
+    let _ = pool.literal("true")
+    let _ = pool.literal("false")
+    let unassigned = ty(.Undefined)
+    unassigned.name = pool.intern("undefined")
+    let _ = pool.alloc(move unassigned)
     move pool
 }
 
@@ -58,6 +78,11 @@ fn TyPool.get(pool: TyPool, t: TyId) -> view TyData from { pool } { pool.types[t
 fn TyPool.kind(pool: TyPool, t: TyId) -> TypeKind { pool.types[t.id].kind }
 fn TyPool.part(pool: TyPool, t: TyId, i: u64) -> TyId { pool.types[t.id].parts[i] }
 fn TyPool.arity(pool: TyPool, t: TyId) -> u64 { pool.types[t.id].parts.len() }
+fn TyPool.field_type(pool: TyPool, t: TyId, i: u64) -> TyId { pool.types[t.id].fields[i].ty }
+
+// The value a deferred type holds for its i-th outer parameter.
+fn TyPool.bound(pool: TyPool, t: TyId, i: u64) -> TyId { pool.types[t.id].env[i].value }
+
 fn TyPool.text(pool: TyPool, name: Name) -> view str from { pool } { pool.names.keys_view()[name.id] }
 
 fn TyPool.intern(mut pool: TyPool, text: str) -> Name {
@@ -73,35 +98,51 @@ fn mix(a: u64, b: u64) -> u64 {
     h ^ (h >> 32)
 }
 
+fn symbol_hash(key: SymbolRef) -> u64 { mix(key.scope_id + 1, key.index) }
+
 fn target_hash(target: Option<SymbolRef>) -> u64 {
-    if target is .Some(key) { mix(key.scope_id + 1, key.index) } else { 0 }
+    if target is .Some(key) { symbol_hash(key) } else { 0 }
 }
+
+fn bit(b: bool, at: u64) -> u64 { if b { 1u64 << at } else { 0 } }
 
 fn TyPool.alloc(mut pool: TyPool, move data: TyData) -> TyId {
     // `shape` covers exactly what `same` compares; `exact` adds the rest.
     let shape = mix(mix(data.kind.hash(), data.name.id.to_u64()), target_hash(data.target))
-    shape = mix(shape, data.parts.len() * 2 + (if data.readonly { 1u64 } else { 0u64 }))
-    let exact = if data.fresh { 1u64 } else { 0u64 }
-    let recursive = data.kind == .Deferred
+    shape = mix(shape, (if data.kind == .Enum { 0u64 } else { data.parts.len() * 4 }) + bit(data.readonly, 0) + bit(data.lazy, 1))
+    shape = mix(shape, data.node)
+    let exact = bit(data.fresh, 0) + bit(data.bivariant, 1) + bit(data.is_abstract, 2)
     let generic = data.kind == .Variable
+    // An object or function that mentions T still has a known shape.
+    let open = data.open || data.kind == .Variable
+    let transparent = data.kind is .Indexed | .KeyOf | .Conditional | .Template | .Casing | .Union | .Intersection
+    let units = data.kind == .Union
     for part in data.parts {
         let inner = pool.types[part.id]
-        shape = mix(shape, inner.shape)
+        // A fresh enum member points back at its enum, so only its name counts.
+        if data.kind != .Enum { shape = mix(shape, inner.shape) }
         exact = mix(exact, part.id.to_u64())
-        recursive = recursive || inner.recursive
+        generic = generic || inner.generic
+        open = open || (transparent && inner.open)
+        units = units && inner.kind.unit()
+    }
+    for item in data.env {
+        let inner = pool.types[item.value.id]
+        shape = mix(mix(shape, inner.shape), symbol_hash(item.key))
+        exact = mix(exact, item.value.id.to_u64())
         generic = generic || inner.generic
     }
     for field in data.fields {
         let inner = pool.types[field.ty.id]
-        let bits = (if field.flags.optional { 1u64 } else { 0u64 }) + (if field.flags.readonly { 2u64 } else { 0u64 })
-        shape = mix(mix(shape, inner.shape), field.name.id.to_u64() * 4 + bits)
+        shape = mix(mix(shape, inner.shape), field.name.id.to_u64() * 4 + bit(field.flags.optional, 0) + bit(field.flags.readonly, 1))
         exact = mix(mix(exact, field.ty.id.to_u64()), field.pos.offset)
-        recursive = recursive || inner.recursive
         generic = generic || inner.generic
+        open = open || (transparent && inner.open)
     }
     data.shape = shape
-    data.recursive = recursive
     data.generic = generic
+    data.open = open || (data.kind is .Conditional | .Indexed && generic)
+    data.units = units
     let hash = mix(shape, exact)
     // Different types with one hash are merely not shared.
     if pool.interned.lookup(hash) is .Some(known) && pool.types[known.id].identical(data) { return known }
@@ -111,30 +152,36 @@ fn TyPool.alloc(mut pool: TyPool, move data: TyData) -> TyId {
     id
 }
 
+// Structures reached only through a cache keyed by the type they describe need
+// neither a hash nor a search for an equal one.
+fn TyPool.keep(mut pool: TyPool, move data: TyData) -> TyId {
+    let id = TyId { id: pool.types.len().to_u32() }
+    pool.types.push(move data)
+    id
+}
+
 fn TyPool.unary(mut pool: TyPool, kind: TypeKind, element: TyId) -> TyId {
     pool.alloc(TyData { kind, parts: [element] })
 }
 
-fn TyPool.object(mut pool: TyPool, text: str) -> TyId {
+fn TyPool.variable(mut pool: TyPool, key: SymbolRef, text: str) -> TyId {
     let name = pool.intern(text)
-    pool.alloc(TyData { kind: .Object, name })
+    pool.alloc(TyData { kind: .Variable, name, target: .Some(key) })
 }
 
-fn TyPool.variable(mut pool: TyPool, text: str) -> TyId {
-    let name = pool.intern(text)
-    pool.alloc(TyData { kind: .Variable, name })
-}
+fn TyPool.contains_unassigned(pool: TyPool, t: TyId) -> bool { pool.kind(t) == .Union && pool.get(t).parts.contains(TY_UNASSIGNED) }
 
 // An argument list is keyed by the tuple of its members.
 fn TyPool.list(mut pool: TyPool, parts: Vec<TyId>) -> TyId {
     if parts.is_empty() { return TY_NEVER }
-    pool.alloc(TyData { kind: .Tuple, parts: parts.clone() })
+    pool.alloc(TyData { kind: .List, parts: parts.clone() })
 }
 
-// Object literals are fresh only where they are written.
+// Object literals and literal types are fresh only where they are written.
 fn TyPool.regular(mut pool: TyPool, t: TyId) -> TyId {
     if !pool.get(t).fresh { return t }
     let data = pool.get(t).to_owned()
     data.fresh = false
+    if data.kind == .Enum { data.parts.truncate(1) }
     pool.alloc(move data)
 }

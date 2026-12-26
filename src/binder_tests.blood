@@ -1,8 +1,8 @@
 namespace tsblood
 
-// Resolve `name` as exported by files[0], as "path:declared name", or "-".
+// Resolve `name` as exported by files[1], which follows the built-in library, as "path:declared name", or "-".
 fn export_origin(p: Program, name: str) -> str {
-    let .Some(key) = p.exported(0, name) else { return "-" }
+    let .Some(key) = p.exported(1, name) else { return "-" }
     let origin = p.bindings.symbol(p.follow(key))
     "${p.files[origin.sites[0].file].path}:${origin.name}"
 }
@@ -108,9 +108,9 @@ test "namespace exports resolve through star imports, barrels and merged blocks"
         check_program(p, mut stats, mut errors)
         assert errors.len() == 1
         assert errors[0].code == 2322
-        let key = p.bindings.lookup(p.files[0].tree.scope_id, "Shape") ?? SymbolRef { scope_id: 0, index: 0 }
+        let key = p.bindings.lookup(p.files[1].tree.scope_id, "Shape") ?? SymbolRef { scope_id: 0, index: 0 }
         assert p.bindings.symbol(p.follow(key)).sites.len() == 2
-        let star = p.bindings.lookup(p.files[0].tree.scope_id, "api") ?? SymbolRef { scope_id: 0, index: 0 }
+        let star = p.bindings.lookup(p.files[1].tree.scope_id, "api") ?? SymbolRef { scope_id: 0, index: 0 }
         assert p.follow(star) == star
     }
 }

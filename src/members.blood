@@ -1,0 +1,1161 @@
+namespace tsblood
+
+// How many lists inside one another are looked into for their elements.
+priv const MAX_OPENED: u64 = 24
+
+// The members of a type are listed only when something looks at them, and each
+// member's own type is read later still. That is what keeps a library with
+// thousands of mutually recursive interfaces cheap.
+
+// An object type as declared, before its name gets any special meaning.
+fn Checker.declared(mut c: Checker, p: Program, key: SymbolRef, move args: Vec<TyId>) -> TyId {
+    c.pool.alloc(TyData { kind: .Object, target: .Some(key), name: c.pool.intern(p.bindings.symbol(key).name), parts: move args, lazy: true })
+}
+
+// The library interface that gives a primitive or an array its members.
+fn Checker.wrapper(mut c: Checker, p: Program, t: TyId) -> Option<TyId> {
+    let kind = c.pool.kind(t)
+    let args: Vec<TyId> = []
+    let key = match c.pool.base(t) {
+        .String => c.globals.string, .Number => c.globals.number, .Boolean => c.globals.boolean,
+        .BigInt => c.globals.bigint, .Symbol => c.globals.symbol,
+        _ => match kind {
+            .Array | .Tuple => {
+                args.push(c.element_of(p, t) ?? TY_ANY)
+                if c.pool.get(t).readonly { c.globals.readonly_array } else { c.globals.array }
+            },
+            .Function | .Construct | .Overloads | .Class => c.globals.function,
+            _ => return .None,
+        },
+    }
+    .Some(c.declared(p, key?, move args))
+}
+
+// The declared bound of a type parameter, or the widest type an operator that
+// waits for one can give.
+fn Checker.constraint_of(mut c: Checker, p: Program, t: TyId) -> TyId {
+    if c.constraints.lookup(t) is .Some(known) { return known }
+    if c.too_deep() { return TY_UNKNOWN }
+    c.constraints.insert(t, TY_UNKNOWN)
+    c.depth = c.depth + 1
+    let result = match c.pool.kind(t) {
+        .Variable => c.declared_bound(p, t),
+        .Indexed => if c.pool.kind(c.pool.part(t, 0)) == .Tuple { TY_NUMBER } else {
+            let object = c.apparent(p, c.pool.part(t, 0))
+            let key = c.pool.part(t, 1)
+            if c.pool.kind(key) == .Intersection && c.pool.get(key).open {
+                // Any one of the keys it is made of will do.
+                let best = TY_UNKNOWN
+                for i in 0..c.pool.arity(key) {
+                    let one = c.bounded_key(p, object, c.pool.part(key, i))
+                    if best == TY_UNKNOWN && one != TY_NEVER { best = c.indexed(p, object, one) ?? TY_UNKNOWN }
+                }
+                best
+            } else {
+                key = c.bounded_key(p, object, key)
+                if key == TY_NEVER { TY_UNKNOWN } else { c.indexed(p, object, key) ?? TY_UNKNOWN }
+            }
+        },
+        .Conditional => c.conditional_bound(p, t),
+        .KeyOf => c.pool.alloc(TyData { kind: .Union, parts: [TY_STRING, TY_NUMBER, TY_SYMBOL] }),
+        .Template | .Casing => TY_STRING,
+        _ => TY_UNKNOWN,
+    }
+    c.depth = c.depth - 1
+    c.constraints.insert(t, result)
+    result
+}
+
+// The widest key `key` can be for `object`, never when that is not known.
+priv fn Checker.bounded_key(mut c: Checker, p: Program, object: TyId, wanted: TyId) -> TyId {
+    let key = wanted
+    for _ in 0..8 { if c.pool.kind(key) == .Variable { key = c.force(p, c.constraint_of(p, key)) } else { break } }
+    if object == TY_UNKNOWN { return TY_NEVER }
+    if c.pool.kind(key) == .KeyOf {
+        let holder = c.apparent(p, c.pool.part(key, 0))
+        key = c.keys_of(p, if holder == TY_UNKNOWN { object } else { holder })
+    } else if c.pool.get(key).open { key = c.apparent(p, key) }
+    if c.pool.get(key).open || key == TY_UNKNOWN { TY_NEVER } else { key }
+}
+
+priv fn Checker.declared_bound(mut c: Checker, p: Program, t: TyId) -> TyId {
+    let .Some(key) = c.pool.get(t).target else { return TY_UNKNOWN }
+    if key == THIS_KEY || key.scope_id >= p.bindings.scopes.len() { return TY_UNKNOWN }
+    let decl = p.decl(p.bindings.symbol(key).sites[0])
+    let frame = c.enter_env(t)
+    let result = if decl.kind == .MappedType { c.type_of(p, decl.children[0]) }
+        else if decl.child(.Constraint) is .Some(bound) { c.type_of(p, bound) }
+        else if decl.kind == .Infer { c.infer_bound(p, p.bindings.symbol(key).sites[0]) } else { TY_UNKNOWN }
+    c.close_env(frame)
+    if result == t { TY_UNKNOWN } else { result }
+}
+
+// `infer X` without a bound of its own takes one from where it stands.
+priv fn Checker.infer_bound(mut c: Checker, p: Program, site: Site) -> TyId {
+    let depth = site.trail.len()
+    if depth < 2 { return TY_UNKNOWN }
+    let tree = p.files[site.file].tree
+    let parent = follow_site(tree, site.trail[0..depth - 1].to_vec(), 0)
+    let outer = follow_site(tree, site.trail[0..depth - 2].to_vec(), 0)
+    if parent.kind is .Template | .TemplateType { return TY_STRING }
+    if outer.flags.rest || parent.flags.rest { return c.pool.alloc(TyData { kind: .Array, parts: [TY_UNKNOWN], readonly: true }) }
+    if parent.kind == .TypeArguments && outer.kind == .Reference && p.type_key(outer) is .Some(key) && p.generic_decl(key) is .Some(decl) && decl.child(.TypeParameters) is .Some(params) {
+        let at = site.trail[depth - 1]
+        if at < params.children.len() && params.children[at].child(.Constraint) is .Some(bound) {
+            let frame = c.open_env()
+            let limit = c.type_of(p, bound)
+            c.close_env(frame)
+            if !c.pool.get(limit).generic { return limit }
+        }
+    }
+    TY_UNKNOWN
+}
+
+// What can be assumed of a type that depends on a type parameter.
+fn Checker.apparent(mut c: Checker, p: Program, t: TyId) -> TyId {
+    let current = c.force(p, t)
+    for _ in 0..24 {
+        if c.pool.kind(current) == .Intersection && c.pool.get(current).open {
+            let met = TY_UNKNOWN
+            for i in 0..c.pool.arity(current) { met = c.pool.intersect(met, c.apparent(p, c.pool.part(current, i))) }
+            return c.force(p, met)
+        }
+        if c.pool.kind(current) == .Object && c.pool.get(current).open { return c.mapped_bound(p, current) ?? current }
+        if !(c.pool.kind(current) is .Variable | .Indexed | .Conditional | .KeyOf) { return current }
+        let next = c.force(p, c.constraint_of(p, current))
+        if next == current { return TY_UNKNOWN }
+        current = next
+    }
+    TY_UNKNOWN
+}
+
+// `{ [K in keyof T]: ... }` is a list when T has to be one.
+fn Checker.mapped_bound(mut c: Checker, p: Program, t: TyId) -> Option<TyId> {
+    let n = p.node_at(c.pool.get(t).node)
+    if n.kind != .MappedType || n.has(.Remap) || n.children[0].kind != .KeyOf { return .None }
+    let over = n.children[0].children[0]
+    if over.kind != .Reference || !over.children.is_empty() { return .None }
+    let key = p.type_key(over)?
+    if !p.bindings.type_parameter(key) { return .None }
+    for item in c.pool.get(t).env.clone() {
+        if item.key != key || c.pool.kind(item.value) != .Variable { continue }
+        // The bound may be this very type, so do not look any further into it.
+        let bound = item.value
+        for _ in 0..8 { if c.pool.kind(bound) == .Variable { bound = c.force(p, c.constraint_of(p, bound)) } else { break } }
+        if !(c.pool.kind(bound) is .Array | .Tuple) { return .None }
+        return .Some(c.force(p, c.substitute(p, t, c.mapping([Substitution { key: c.pool.get(item.value).target?, value: bound }]))))
+    }
+    .None
+}
+
+// Own type parameters of a signature. A bound that mentions an outer parameter
+// keeps what that one stands for.
+priv fn Checker.slots(mut c: Checker, p: Program, decl: Node, env: Vec<Substitution>) -> Vec<TyId> {
+    let out: Vec<TyId> = []
+    let .Some(params) = decl.child(.TypeParameters) else { return move out }
+    let bound = false
+    for item in env {
+        let own = c.pool.get(item.value)
+        if own.kind != .Variable || own.target != .Some(item.key) { bound = true }
+    }
+    for param in params.children {
+        let key = p.bindings.parameter_key(param.scope_id, param.text)
+        let slot = if bound && !param.children.is_empty() {
+            c.pool.alloc(TyData { kind: .Variable, name: c.pool.intern(param.text), target: .Some(key), env: env.clone() })
+        } else { c.pool.variable(key, param.text) }
+        c.bind_type(key, slot)
+        out.push(slot)
+    }
+    move out
+}
+
+fn Checker.current_env(c: Checker) -> Vec<Substitution> {
+    let out: Vec<Substitution> = []
+    for i in c.barrier..c.env.len() { out.push(c.env[i]) }
+    move out
+}
+
+// Parameters and result of a function type, read from its syntax once.
+fn Checker.signature(mut c: Checker, p: Program, t: TyId) -> TyId {
+    if !c.pool.get(t).lazy { return t }
+    if c.signatures.lookup(t) is .Some(known) { return known }
+    let sig = TyData { kind: c.pool.kind(t), bivariant: c.pool.get(t).bivariant, is_abstract: c.pool.get(t).is_abstract, parts: [TY_ANY] }
+    if c.too_deep() { return c.pool.keep(move sig) }
+    let decl = p.node_at(c.pool.get(t).node)
+    let frame = c.enter_env(t)
+    let env = c.current_env()
+    for slot in c.slots(p, decl, env) { sig.parts.push(slot) }
+    // A parameter's type may lead back here; it then sees no parameters.
+    c.parameters(p, decl, mut sig)
+    sig.parts[0] = if decl.has(.Annotation) { c.annotation(p, decl) }
+        else if decl.has(.Block) { c.pool.alloc(TyData { kind: .Initializer, node: c.pool.get(t).node, env: c.current_env(), lazy: true }) }
+        else { TY_ANY }
+    c.close_env(frame)
+    let result = c.pool.keep(move sig)
+    if !c.overflowed() { c.signatures.insert(t, result) }
+    result
+}
+
+priv fn Checker.parameters(mut c: Checker, p: Program, decl: Node, mut sig: TyData) {
+    let .Some(params) = decl.child(.Parameters) else { return }
+    sig.fields.reserve(params.children.len())
+    for param in params.children {
+        if param.text == "this" {
+            if param.has(.Annotation) { sig.env.push(Substitution { key: THIS_KEY, value: c.annotation(p, param) }) }
+            continue
+        }
+        let flags = param.flags
+        let value = if flags.rest { c.pool.unary(.Array, TY_ANY) } else { TY_ANY }
+        if param.has(.Annotation) { value = c.annotation(p, param) }
+        else if param.child(.Initializer) is .Some(init) {
+            let written = c.outside(p, init.children[0])
+            value = c.pool.widen(written)
+        }
+        if param.has(.Initializer) { flags.optional = true }
+        sig.fields.push(FieldData { name: if param.text.is_empty() { c.pool.intern("arg${sig.fields.len()}") } else { c.pool.intern(param.text) }, ty: value, flags, pos: param.pos })
+    }
+}
+
+// Names in view, set aside while something declared elsewhere is evaluated.
+struct Surroundings { facts: Vec<Fact>, locals: Vec<Fact>, returns: Vec<ReturnFrame>, receivers: Vec<TyId>, in_constructor: bool }
+
+fn Checker.leave(mut c: Checker) -> Surroundings {
+    c.quiet = c.quiet + 1
+    Surroundings {
+        facts: std.mem.take(mut c.facts), locals: std.mem.take(mut c.locals), returns: std.mem.take(mut c.returns),
+        receivers: std.mem.take(mut c.receivers), in_constructor: std.mem.replace(mut c.in_constructor, false),
+    }
+}
+
+fn Checker.come_back(mut c: Checker, move s: Surroundings) {
+    c.quiet = c.quiet - 1
+    let Surroundings { facts, locals, returns, receivers, in_constructor } = move s
+    c.facts = move facts
+    c.locals = move locals
+    c.returns = move returns
+    c.receivers = move receivers
+    c.in_constructor = in_constructor
+}
+
+// The type of an expression seen from its declaration, not from here.
+fn Checker.outside(mut c: Checker, p: Program, n: Node) -> TyId {
+    let saved = c.leave()
+    if c.bound(THIS_KEY) is .Some(receiver) { c.receivers.push(receiver) }
+    let result = c.expression(p, n)
+    c.come_back(move saved)
+    result
+}
+
+// The type of a member without an annotation, or a function's inferred result.
+fn Checker.inferred_member(mut c: Checker, p: Program, t: TyId) -> TyId {
+    let scope = c.pool.get(t).node
+    let frame = c.enter_env(t)
+    let result = if c.pool.get(t).lazy {
+        // Checking the body sees the function's own type parameters open.
+        let env = c.current_env()
+        let raw = c.body_result(p, p.node_at(scope))
+        c.substitute(p, raw, c.mapping(env))
+    } else {
+        let name = c.pool.text(c.pool.get(t).name).to_owned()
+        c.member_type(p, p.node_at(scope), name, c.pool.get(t).readonly)
+    }
+    c.close_env(frame)
+    result
+}
+
+priv fn Checker.body_result(mut c: Checker, p: Program, decl: Node) -> TyId {
+    let saved = c.leave()
+    if c.bound(THIS_KEY) is .Some(receiver) { c.receivers.push(receiver) }
+    let sig = c.check_function(p, decl, TY_ANY)
+    c.come_back(move saved)
+    c.pool.result(sig)
+}
+
+priv fn Checker.member_type(mut c: Checker, p: Program, decl: Node, name: str, is_static: bool) -> TyId {
+    let setter = TY_ANY
+    for member in decl.children {
+        if member.kind == .Constructor && !is_static && member.child(.Parameters) is .Some(params) {
+            for param in params.children {
+                if !param.flags.parameter_property || param.text != name { continue }
+                if param.has(.Annotation) { return c.annotation(p, param) }
+                if param.child(.Initializer) is .Some(init) {
+                    let value = c.outside(p, init.children[0])
+                    return c.pool.widen(value)
+                }
+            }
+        }
+        if member.text != name || member.flags.is_static != is_static { continue }
+        if member.flags.getter {
+            return if member.has(.Annotation) { c.annotation(p, member) } else if member.has(.Block) { c.body_result(p, member) } else { TY_ANY }
+        }
+        if member.flags.setter {
+            if member.child(.Parameters) is .Some(params) && !params.children.is_empty() { setter = c.annotation(p, params.children[0]) }
+            continue
+        }
+        if member.kind != .Property { continue }
+        if member.has(.Annotation) { return c.annotation(p, member) }
+        if member.child(.Initializer) is .Some(init) {
+            let value = c.outside(p, init.children[0])
+            return c.pool.settled(if member.flags.readonly { value } else { c.pool.widen(value) })
+        }
+    }
+    setter
+}
+
+// Whether reading an annotation cannot lead back to the members being listed.
+priv fn Program.direct(p: Program, n: Node) -> bool {
+    match n.kind {
+        .Reference => {
+            if primitive(n.text).is_some() || n.text == "this" { return true }
+            let .Some(key) = p.type_key(n) else { return true }
+            if !(p.bindings.symbol(key).sites[0].kind is .Interface | .Class | .TypeParameter | .Enum | .Variable) { return false }
+            if n.child(.TypeArguments) is .Some(args) { for arg in args.children { if !p.direct(arg) { return false } } }
+            true
+        },
+        .LiteralType | .ObjectType | .FunctionType | .ConstructorType => true,
+        .ArrayType | .Union => {
+            for part in n.children { if !p.direct(part) { return false } }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn Checker.member_value(mut c: Checker, p: Program, member: Node, scope: u64) -> TyId {
+    if member.kind == .Property && member.child(.Annotation) is .Some(ann) && p.direct(ann.children[0]) { return c.annotation(p, member) }
+    if member.kind == .Property && !member.has(.Annotation) && !member.has(.Initializer) { return TY_ANY }
+    c.pool.alloc(TyData { kind: .Initializer, node: scope, env: c.current_env(), name: c.pool.intern(member.text), readonly: member.flags.is_static })
+}
+
+// Add a signature to a member that may already have some.
+priv fn Checker.overload(mut c: Checker, mut result: TyData, field: FieldData) {
+    for i in 0..result.fields.len() {
+        let old = result.fields[i]
+        if old.name != field.name || old.index { continue }
+        if !(c.pool.kind(old.ty) is .Function | .Construct | .Overloads) { return }
+        let all = TyData { kind: .Overloads }
+        for id in [old.ty, field.ty] {
+            if c.pool.kind(id) == .Overloads { for part in c.pool.get(id).parts { all.parts.push(part) } } else { all.parts.push(id) }
+        }
+        result.fields[i].ty = c.pool.alloc(move all)
+        return
+    }
+    result.fields.push(field)
+}
+
+// `[key]` is the name the constant `key` holds.
+fn Checker.member_name(mut c: Checker, p: Program, member: Node) -> Name {
+    if member.flags.computed && !member.text.starts_with("[Symbol.") && !member.children.is_empty() && entity_name(member.children[0]).is_some() {
+        let key = c.outside(p, member.children[0])
+        if c.key_name(c.pool.settled(key)) is .Some(name) { return name }
+    }
+    c.pool.intern(member.text)
+}
+
+priv fn Checker.own_members(mut c: Checker, p: Program, decl: Node, mut result: TyData, is_static: bool) {
+    let owner = owner_id(result.target)
+    let scope = inner_scope(decl)
+    for at in 0..decl.children.len() {
+        let member = decl.children[at]
+        if member.kind == .Constructor && !is_static {
+            if member.child(.Parameters) is .Some(params) {
+                for param in params.children {
+                    if !param.flags.parameter_property || param.text.is_empty() { continue }
+                    let ty = c.pool.alloc(TyData { kind: .Initializer, node: scope, env: c.current_env(), name: c.pool.intern(param.text) })
+                    let flags = param.flags
+                    flags.rest = false
+                    result.put(FieldData { name: c.pool.intern(param.text), ty, flags, pos: param.pos, owner })
+                }
+            }
+            continue
+        }
+        if !(member.kind is .Property | .Method | .IndexSignature) || member.flags.is_static != is_static { continue }
+        let flags = member.flags
+        if member.kind == .IndexSignature {
+            let key = c.annotation(p, member.children[0])
+            let value = c.annotation(p, member)
+            let keys: Vec<TyId> = [key]
+            if c.pool.kind(key) == .Union { keys = c.pool.get(key).parts.clone() }
+            for one in keys {
+                let name = match c.pool.kind(one) { .Number => NAME_NUMBER, .Symbol => NAME_SYMBOL, .String | .Any => NAME_STRING, _ => c.pool.intern(c.show(one)) }
+                result.put(FieldData { name, ty: value, flags, index: true, pos: member.pos })
+            }
+            continue
+        }
+        let name = c.member_name(p, member)
+        if member.kind == .Method && !flags.getter && !flags.setter {
+            let construct = decl.kind != .Class && member.text == "new"
+            if decl.kind != .Class && member.text.is_empty() { name = NAME_CALL } else if construct { name = NAME_NEW }
+            if member.has(.Block) && result.field(name) is .Some(old) && c.pool.get(old.ty).kind is .Function | .Overloads {
+                // The implementation behind overloads is not one of them.
+                if at > 0 && decl.children[at - 1].text == member.text && !decl.children[at - 1].has(.Block) { continue }
+            }
+            let ty = c.lazy(p, if construct { .Construct } else { .Function }, member)
+            c.overload(mut result, FieldData { name, ty, flags, pos: member.pos, owner })
+            continue
+        }
+        if flags.getter || flags.setter {
+            let pair = for other in decl.children {
+                if other.text == member.text && other.flags.is_static == is_static && other.flags.getter == flags.setter && other.flags.setter == flags.getter { break true }
+            } else { false }
+            if flags.setter && pair { continue }
+            flags.readonly = flags.getter && !pair
+        }
+        result.put(FieldData { name, ty: c.member_value(p, member, scope), flags, pos: member.pos, owner })
+    }
+}
+
+// Members of a base that the type being built does not declare itself.
+priv fn Checker.inherit(mut c: Checker, mut result: TyData, base: TyId) {
+    let own = result.fields.len()
+    for i in 0..c.pool.get(base).fields.len() {
+        let field = c.pool.get(base).fields[i]
+        let known = for j in 0..own { if result.fields[j].name == field.name && result.fields[j].index == field.index { break true } } else { false }
+        if !known { result.fields.push(field) }
+        else if (field.name == NAME_CALL || field.name == NAME_NEW) && !field.index { c.overload(mut result, field) }
+    }
+}
+
+// What a class or interface extends, as an instance type.
+fn Checker.base_type(mut c: Checker, p: Program, decl: Node, base: Node) -> TyId {
+    if decl.kind == .Interface { return c.type_of(p, base) }
+    if !base.text.is_empty() && p.type_key(base) is .Some(key) && p.bindings.symbol(key).sites[0].kind == .Class { return c.type_of(p, base) }
+    let value = if base.text.is_empty() { c.outside(p, base.children[0]) } else {
+        let saved = c.leave()
+        let found = c.query(p, base)
+        c.come_back(move saved)
+        found
+    }
+    let args = c.arguments(p, base)
+    let made = c.signatures_of(p, value, true)
+    if made.is_empty() { return TY_ANY }
+    let sig = made[0]
+    for one in made { if c.pool.arity(one) == args.len() + 1 { sig = one; break } }
+    c.force(p, c.pool.result(c.explicit(p, sig, args)))
+}
+
+// The members of `t` when `this` is `receiver`, which may be a subtype.
+priv fn Checker.named_shape(mut c: Checker, p: Program, t: TyId, receiver: TyId) -> TyId {
+    let .Some(key) = c.pool.get(t).target else { return TY_EMPTY }
+    let args = c.pool.get(t).parts.clone()
+    let result = TyData { kind: .Object, target: .Some(key), name: c.pool.get(t).name, parts: args.clone() }
+    let sites = p.bindings.symbol(key).sites
+    let i = sites.len()
+    // Overloads of a later declaration come first.
+    while i > 0 {
+        i = i - 1
+        if !(sites[i].kind is .Interface | .Class) { continue }
+        let decl = p.decl(sites[i])
+        let frame = c.open_env()
+        c.bind_parameters(p, decl, args)
+        c.bind_type(THIS_KEY, receiver)
+        c.own_members(p, decl, mut result, false)
+        c.close_env(frame)
+    }
+    for site in sites {
+        if !(site.kind is .Interface | .Class) { continue }
+        let decl = p.decl(site)
+        for item in decl.children {
+            if item.kind != .Heritage { continue }
+            let frame = c.open_env()
+            c.bind_parameters(p, decl, args)
+            let base = c.base_type(p, decl, item)
+            c.close_env(frame)
+            if base == TY_ANY {
+                // Nothing is known about the base, so any member may come from it.
+                result.put(FieldData { name: NAME_STRING, ty: TY_ANY, index: true })
+                continue
+            }
+            if c.pool.kind(base) == .Intersection {
+                for j in 0..c.pool.arity(base) { c.inherit(mut result, c.shape_for(p, c.force(p, c.pool.part(base, j)), receiver)) }
+            } else { c.inherit(mut result, c.shape_for(p, base, receiver)) }
+        }
+    }
+    c.pool.keep(move result)
+}
+
+priv fn Checker.shape_for(mut c: Checker, p: Program, base: TyId, receiver: TyId) -> TyId {
+    let whole = c.shape(p, base)
+    if c.self_typed.lookup(base).is_none() || c.pool.kind(base) != .Object || c.pool.get(base).node > 0 || c.shaping.contains(base) { return whole }
+    c.shaping.push(base)
+    let own = c.named_shape(p, base, receiver)
+    c.shaping.truncate(c.shaping.len() - 1)
+    own
+}
+
+// `t` with its members listed. Object types, classes and modules have them;
+// others borrow them from the library.
+fn Checker.shape(mut c: Checker, p: Program, t: TyId) -> TyId {
+    let kind = c.pool.kind(t)
+    if kind == .Object && !c.pool.get(t).lazy { return t }
+    if c.shapes.lookup(t) is .Some(known) { return known }
+    if c.shaping.contains(t) || c.too_deep() { return TY_EMPTY }
+    c.shaping.push(t)
+    c.depth = c.depth + 1
+    let outer = c.this_used
+    c.this_used = false
+    let result = match kind {
+        .Object => {
+            let node = c.pool.get(t).node
+            if node == 0 { c.named_shape(p, t, t) }
+            else if p.bindings.scopes[node].kind == .MappedType { c.mapped_shape(p, t) }
+            else {
+                let listed = ty(.Object)
+                let frame = c.enter_env(t)
+                c.own_members(p, p.node_at(node), mut listed, false)
+                c.close_env(frame)
+                c.pool.keep(move listed)
+            }
+        },
+        .Class => c.class_shape(p, t),
+        .Module => c.module_shape(p, t),
+        _ => if c.wrapper(p, t) is .Some(inner) { c.shape(p, inner) } else { TY_EMPTY },
+    }
+    if c.this_used { c.self_typed.insert(t, true) }
+    c.this_used = outer
+    c.depth = c.depth - 1
+    c.shaping.truncate(c.shaping.len() - 1)
+    if !c.overflowed() { c.shapes.insert(t, result) }
+    result
+}
+
+priv fn Checker.class_shape(mut c: Checker, p: Program, t: TyId) -> TyId {
+    let .Some(key) = c.pool.get(t).target else { return TY_EMPTY }
+    let result = TyData { kind: .Object, target: .Some(key), name: c.pool.get(t).name }
+    for site in p.bindings.symbol(key).sites {
+        if site.kind != .Class { continue }
+        let decl = p.decl(site)
+        let frame = c.open_env()
+        c.bind_type(THIS_KEY, t)
+        c.own_members(p, decl, mut result, true)
+        c.close_env(frame)
+        let blank: Vec<TyId> = []
+        if decl.child(.TypeParameters) is .Some(params) { for _ in params.children { blank.push(TY_ANY) } }
+        result.put(FieldData { name: NAME_PROTOTYPE, ty: c.declared(p, key, move blank) })
+        if decl.child(.Heritage) is .Some(base) {
+            let parent = c.base_value(p, base)
+            if c.pool.kind(parent) is .Class | .Object { c.inherit(mut result, c.shape(p, parent)) }
+            else if c.pool.kind(parent) == .Intersection {
+                for i in 0..c.pool.arity(parent) { c.inherit(mut result, c.shape(p, c.force(p, c.pool.part(parent, i)))) }
+            } else if parent == TY_ANY { result.put(FieldData { name: NAME_STRING, ty: TY_ANY, index: true }) }
+        }
+    }
+    if p.bindings.symbol(key).namespace_exports.is_some() { c.export_fields(p, key, mut result) }
+    c.pool.keep(move result)
+}
+
+fn Checker.base_value(mut c: Checker, p: Program, base: Node) -> TyId {
+    if base.text.is_empty() { return c.outside(p, base.children[0]) }
+    let saved = c.leave()
+    let found = c.query(p, base)
+    c.come_back(move saved)
+    found
+}
+
+const WHOLE_FILE: u64 = 4294967295
+const GLOBAL_OBJECT: SymbolRef = SymbolRef { scope_id: 0, index: WHOLE_FILE }
+
+priv fn Checker.export_field(mut c: Checker, p: Program, name: str, key: SymbolRef, mut result: TyData) {
+    let found = p.follow(key)
+    let symbol = p.bindings.symbol(found)
+    if (!symbol.value && !symbol.alias) || name == EXPORT_EQUALS || name.starts_with("*") { return }
+    let ty = c.pool.alloc(TyData { kind: .ValueOf, target: .Some(found) })
+    let constant = symbol.sites[0].kind is .Function | .Class | .Enum | .Namespace || p.decl(symbol.sites[0]).flags.constant
+    result.put(FieldData { name: c.pool.intern(name), ty, flags: Modifiers { readonly: constant }, pos: symbol.sites[0].pos })
+}
+
+priv fn Checker.export_fields(mut c: Checker, p: Program, key: SymbolRef, mut result: TyData) {
+    let .Some(scope) = p.bindings.symbol(key).namespace_exports else { return }
+    for i in 0..p.bindings.scopes[scope].symbols.len() {
+        c.export_field(p, p.bindings.scopes[scope].symbols[i].name, SymbolRef { scope_id: scope, index: i }, mut result)
+    }
+}
+
+priv fn Checker.module_shape(mut c: Checker, p: Program, t: TyId) -> TyId {
+    let result = ty(.Object)
+    let .Some(key) = c.pool.get(t).target else { return TY_EMPTY }
+    if key == GLOBAL_OBJECT { return TY_EMPTY }
+    if key.index == WHOLE_FILE {
+        let file = p.bindings.scopes[key.scope_id].file
+        let own = p.bindings.scopes[key.scope_id].symbols
+        for i in 0..own.len() {
+            if own[i].exported { c.export_field(p, if own[i].is_default { "default" } else { own[i].name }, SymbolRef { scope_id: key.scope_id, index: i }, mut result) }
+        }
+        for name in p.bindings.exports[file].forwarded.keys_view() {
+            if p.exported(file, name) is .Some(found) { c.export_field(p, name, found, mut result) }
+        }
+        return c.pool.keep(move result)
+    }
+    for site in p.bindings.symbol(key).sites {
+        if site.kind != .Enum { continue }
+        for member in p.decl(site).children {
+            let value = c.enum_value(p, key, member.text) ?? TY_ANY
+            result.put(FieldData { name: c.pool.intern(member.text), ty: value, flags: Modifiers { readonly: true }, pos: member.pos })
+        }
+    }
+    c.export_fields(p, key, mut result)
+    c.pool.keep(move result)
+}
+
+// Whatever a class can be called with after `new`.
+priv fn Checker.constructors_of(mut c: Checker, p: Program, t: TyId) -> TyId {
+    let .Some(key) = c.pool.get(t).target else { return TY_ANY }
+    if c.constructors.lookup(key) is .Some(known) { return known }
+    // A class that extends itself through its base has none.
+    c.constructors.insert(key, TY_ANY)
+    let result = ty(.Overloads)
+    for site in p.bindings.symbol(key).sites {
+        if site.kind != .Class { continue }
+        let decl = p.decl(site)
+        let own = c.own_parameters(p, decl)
+        let instance = c.declared(p, key, own.clone())
+        let abstract = decl.flags.is_abstract
+        let overloaded = false
+        for member in decl.children {
+            if member.kind != .Constructor || (member.has(.Block) && overloaded) { continue }
+            if !member.has(.Block) { overloaded = true }
+            let lazy = c.lazy(p, .Construct, member)
+            let sig = c.pool.get(c.signature(p, lazy)).to_owned()
+            sig.parts = [instance]
+            for slot in own { sig.parts.push(slot) }
+            sig.is_abstract = abstract
+            result.parts.push(c.pool.alloc(move sig))
+        }
+        if result.parts.is_empty() && decl.child(.Heritage) is .Some(base) {
+            let parent = c.base_value(p, base)
+            let args = c.arguments(p, base)
+            for inherited in c.signatures_of(p, parent, true) {
+                if !args.is_empty() && c.pool.arity(inherited) != args.len() + 1 { continue }
+                let sig = c.pool.get(c.explicit(p, inherited, args)).to_owned()
+                sig.parts = [instance]
+                for slot in own { sig.parts.push(slot) }
+                sig.is_abstract = abstract
+                result.parts.push(c.pool.alloc(move sig))
+            }
+            if parent == TY_ANY {
+                let rest = FieldData { name: c.pool.intern("args"), ty: c.pool.unary(.Array, TY_ANY), flags: Modifiers { rest: true } }
+                result.parts.push(c.pool.alloc(TyData { kind: .Construct, parts: [instance], fields: [rest] }))
+            }
+        }
+        if result.parts.is_empty() {
+            let sig = TyData { kind: .Construct, parts: [instance], is_abstract: abstract }
+            for slot in own { sig.parts.push(slot) }
+            result.parts.push(c.pool.alloc(move sig))
+        }
+        break
+    }
+    let id = c.pool.alloc(move result)
+    c.constructors.insert(key, id)
+    id
+}
+
+// Call signatures of `t`, or construct signatures.
+fn Checker.signatures_of(mut c: Checker, p: Program, t: TyId, construct: bool) -> Vec<TyId> {
+    let out: Vec<TyId> = []
+    let base = c.apparent(p, t)
+    let wanted: TypeKind = if construct { .Construct } else { .Function }
+    match c.pool.kind(base) {
+        .Function | .Construct => { if c.pool.kind(base) == wanted { out.push(c.signature(p, base)) } },
+        .Overloads => {
+            for i in 0..c.pool.arity(base) {
+                let part = c.pool.part(base, i)
+                if c.pool.kind(part) == wanted { out.push(c.signature(p, part)) }
+            }
+        },
+        .Class => { if construct { return c.signatures_of(p, c.constructors_of(p, base), true) } },
+        .Object => {
+            let whole = c.shape(p, base)
+            if c.pool.get(whole).field(if construct { NAME_NEW } else { NAME_CALL }) is .Some(field) { return c.signatures_of(p, field.ty, construct) }
+        },
+        .Intersection => {
+            for i in 0..c.pool.arity(base) { out.append_move(c.signatures_of(p, c.pool.part(base, i), construct)) }
+        },
+        .Union => return c.union_signatures(p, base, construct),
+        _ => {},
+    }
+    move out
+}
+
+// A union can be called when its members agree: with what all of them accept.
+priv fn Checker.union_signatures(mut c: Checker, p: Program, t: TyId, construct: bool) -> Vec<TyId> {
+    let result: Vec<TyId> = []
+    for i in 0..c.pool.arity(t) {
+        let own = c.signatures_of(p, c.pool.part(t, i), construct)
+        if own.is_empty() { return [] }
+        if i == 0 { result = move own; continue }
+        let shared: Vec<TyId> = []
+        for one in result {
+            for other in own { if one == other || c.alike(p, one, other) { shared.push(c.joined_signature(p, one, other)); break } }
+        }
+        // One list of overloads can meet single signatures.
+        if shared.is_empty() && (result.len() == 1 || own.len() == 1) {
+            for one in result {
+                for other in own {
+                    if c.pool.arity(one) > 1 || c.pool.arity(other) > 1 { return [] }
+                    shared.push(c.joined_signature(p, one, other))
+                }
+            }
+        }
+        if shared.is_empty() { return [] }
+        result = move shared
+    }
+    move result
+}
+
+// Whether two signatures take the same parameters.
+priv fn Checker.alike(mut c: Checker, p: Program, a: TyId, b: TyId) -> bool {
+    if c.pool.arity(a) != c.pool.arity(b) || c.pool.get(a).fields.len() != c.pool.get(b).fields.len() { return false }
+    let other = b
+    if c.pool.arity(a) > 1 {
+        let args: Vec<TyId> = []
+        for i in 1..c.pool.arity(a) { args.push(c.pool.part(a, i)) }
+        other = c.explicit(p, b, args)
+    }
+    for i in 0..c.pool.get(a).fields.len() {
+        if c.pool.get(a).fields[i].flags.rest != c.pool.get(other).fields[i].flags.rest { return false }
+        if !c.identical(p, c.pool.field_type(a, i), c.pool.field_type(other, i)) { return false }
+    }
+    true
+}
+
+priv fn Checker.joined_signature(mut c: Checker, p: Program, a: TyId, b: TyId) -> TyId {
+    if a == b { return a }
+    let both = c.pool.get(a).to_owned()
+    let other = b
+    if c.pool.arity(a) > 1 {
+        let args: Vec<TyId> = []
+        for i in 1..c.pool.arity(a) { args.push(c.pool.part(a, i)) }
+        other = c.explicit(p, b, args)
+    } else {
+        for j in 0..c.pool.get(b).fields.len() {
+            let field = c.pool.get(b).fields[j]
+            if j < both.fields.len() {
+                if both.fields[j].flags.rest != field.flags.rest { both.fields[j].flags.rest = false; both.fields[j].ty = TY_ANY; continue }
+                both.fields[j].ty = c.pool.intersect(both.fields[j].ty, field.ty)
+                if !field.flags.optional { both.fields[j].flags.optional = false }
+            } else { both.fields.push(field) }
+        }
+    }
+    both.parts[0] = c.pool.either(c.force(p, c.pool.result(a)), c.force(p, c.pool.result(other)))
+    c.pool.alloc(move both)
+}
+
+// A signature with its type parameters given, or left out as `any`.
+fn Checker.explicit(mut c: Checker, p: Program, sig: TyId, args: Vec<TyId>) -> TyId {
+    if c.pool.arity(sig) < 2 { return sig }
+    let env: Vec<Substitution> = []
+    for i in 1..c.pool.arity(sig) {
+        if c.pool.get(c.pool.part(sig, i)).target is .Some(key) { env.push(Substitution { key, value: if i <= args.len() { args[i - 1] } else { c.slot_default(p, c.pool.part(sig, i), env) } }) }
+    }
+    c.applied_with(p, sig, env)
+}
+
+// What a type parameter is when nothing decides it.
+fn Checker.slot_default(mut c: Checker, p: Program, slot: TyId, env: Vec<Substitution>) -> TyId {
+    let .Some(key) = c.pool.get(slot).target else { return TY_ANY }
+    if key.scope_id >= p.bindings.scopes.len() { return TY_ANY }
+    if p.decl(p.bindings.symbol(key).sites[0]).child(.DefaultType) is .Some(written) {
+        let frame = c.enter_env(slot)
+        for item in env { c.env.push(item) }
+        let value = c.type_of(p, written)
+        c.close_env(frame)
+        return value
+    }
+    TY_ANY
+}
+
+fn Checker.applied_with(mut c: Checker, p: Program, sig: TyId, env: Vec<Substitution>) -> TyId {
+    let plain = c.pool.get(sig).to_owned()
+    plain.parts.truncate(1)
+    let open = c.pool.alloc(move plain)
+    let mapping = c.mapping(env)
+    c.substitute(p, open, mapping)
+}
+
+// `value<Args>` without a call.
+fn Checker.applied(mut c: Checker, p: Program, value: TyId, args: Vec<TyId>) -> TyId {
+    if args.is_empty() || value == TY_ANY { return value }
+    let result = ty(.Overloads)
+    for construct in [false, true] {
+        for sig in c.signatures_of(p, value, construct) {
+            if c.pool.arity(sig) > args.len() { result.parts.push(c.explicit(p, sig, args)) }
+        }
+    }
+    if result.parts.is_empty() { return TY_ANY }
+    if result.parts.len() == 1 { result.parts[0] } else { c.pool.alloc(move result) }
+}
+
+// Merge what the members of a union or intersection say about one name.
+priv fn Checker.joint_field(mut c: Checker, p: Program, t: TyId, name: Name, own: bool) -> Option<FieldData> {
+    let any_of = c.pool.kind(t) == .Intersection
+    let merged = ty(.Union)
+    let both = TY_UNKNOWN
+    let result: Option<FieldData> = .None
+    for i in 0..c.pool.arity(t) {
+        let part = c.force(p, c.pool.part(t, i))
+        let found = if own { c.find_own(p, part, name) } else { c.find_field(p, part, name) }
+        if found is .None && !any_of && c.index_for(p, part, name) is .Some(index) { found = .Some(FieldData { name, ty: index.ty, flags: index.flags }) }
+        let .Some(field) = found else {
+            if any_of { continue }
+            return .None
+        }
+        if any_of { both = c.pool.intersect(both, field.ty) } else { c.pool.include(mut merged, field.ty) }
+        if result is .Some(prior) {
+            field.flags.optional = if any_of { prior.flags.optional && field.flags.optional } else { prior.flags.optional || field.flags.optional }
+            field.flags.readonly = if any_of { prior.flags.readonly && field.flags.readonly } else { prior.flags.readonly || field.flags.readonly }
+            if prior.flags.visibility != .Public && field.flags.visibility == .Public { field.flags.visibility = prior.flags.visibility; field.owner = prior.owner }
+        }
+        result = .Some(field)
+    }
+    let field = result?
+    field.ty = if any_of { both } else { c.pool.collapse(move merged) }
+    .Some(field)
+}
+
+// The declared member `name`, leaving out what every object or function has.
+fn Checker.find_own(mut c: Checker, p: Program, t: TyId, name: Name) -> Option<FieldData> {
+    let base = c.apparent(p, t)
+    let kind = c.pool.kind(base)
+    let field = match kind {
+        .Any => Option<FieldData>.Some(FieldData { name, ty: TY_ANY }),
+        .Union => c.joint_field(p, base, name, true),
+        .Intersection => c.joint_field(p, base, name, true),
+        .Object | .Module | .Class => {
+            let whole = c.shape(p, base)
+            c.pool.get(whole).field(name)
+        },
+        .Tuple => {
+            if name == NAME_LENGTH { return .Some(FieldData { name, ty: c.tuple_length(base) }) }
+            if numeric_key(c.pool.text(name)) {
+                let i = std.num.parse_u64(c.pool.text(name)) ?? 0
+                let found = c.tuple_element(p, base, i)?
+                return .Some(FieldData { name, ty: found, flags: Modifiers { readonly: c.pool.get(base).readonly } })
+            }
+            c.wrapped_field(p, base, name)
+        },
+        .Function | .Overloads => if c.pool.get(base).target is .Some(key) { c.function_member(p, key, name) } else { Option<FieldData>.None },
+        .Array => c.wrapped_field(p, base, name),
+        _ => if kind.primitive() { c.wrapped_field(p, base, name) } else { Option<FieldData>.None },
+    }
+    let found = field?
+    found.ty = c.force(p, found.ty)
+    .Some(found)
+}
+
+priv fn Checker.wrapped_field(mut c: Checker, p: Program, t: TyId, name: Name) -> Option<FieldData> {
+    let inner = c.wrapper(p, t)?
+    let whole = c.shape(p, inner)
+    c.pool.get(whole).field(name)
+}
+
+// `f.x = 1` and `namespace f { export ... }` add members to a function.
+priv fn Checker.function_member(mut c: Checker, p: Program, key: SymbolRef, name: Name) -> Option<FieldData> {
+    if p.bindings.symbol(key).namespace_exports is .Some(scope) && p.bindings.own(scope, c.pool.text(name)) is .Some(own) {
+        let found = p.follow(own)
+        if p.bindings.symbol(found).value { return .Some(FieldData { name, ty: c.value(p, found) }) }
+    }
+    let ty = c.expando(p, key, name)?
+    .Some(FieldData { name, ty })
+}
+
+// A function kept in a variable remembers which, for the members it is given.
+fn Checker.expandable(mut c: Checker, p: Program, key: SymbolRef, value: TyId) -> TyId {
+    if c.pool.kind(value) != .Function || c.pool.get(value).target.is_some() || p.bindings.expanded.get_cloned(key).is_none() { return value }
+    let named = c.pool.get(value).to_owned()
+    named.target = .Some(key)
+    c.pool.alloc(move named)
+}
+
+// Everything assigned to a member that only assignments declare.
+fn Checker.expando(mut c: Checker, p: Program, key: SymbolRef, name: Name) -> Option<TyId> {
+    let all = p.bindings.expanded.get_cloned(key)?
+    let slot = MemberKey { symbol: key, name }
+    if c.expandos.lookup(slot) is .Some(known) { return .Some(known) }
+    let result = ty(.Union)
+    let found = false
+    c.expandos.insert(slot, TY_ANY)
+    for i in all {
+        if p.bindings.expandos[i].member != c.pool.text(name) { continue }
+        found = true
+        let value = c.outside(p, p.decl(p.bindings.expandos[i].site).children[1])
+        c.pool.include(mut result, c.pool.widen(value))
+    }
+    if !found { let _ = c.expandos.remove(slot); return .None }
+    let whole = c.pool.collapse(move result)
+    c.expandos.insert(slot, whole)
+    .Some(whole)
+}
+
+fn Checker.find_field(mut c: Checker, p: Program, t: TyId, name: Name) -> Option<FieldData> {
+    let base = c.apparent(p, t)
+    if c.pool.kind(base) == .Union { return c.joint_field(p, base, name, false) }
+    if c.find_own(p, base, name) is .Some(found) { return .Some(found) }
+    let kind = c.pool.kind(base)
+    let fallback = if kind.callable() || (kind is .Object | .Intersection && c.is_callable(p, base)) { c.globals.function }
+        else if kind.object_like() || kind is .Intersection || kind.primitive() && !kind.is_nullish() { c.globals.object } else { Option<SymbolRef>.None }
+    let from = fallback?
+    if c.strict && c.globals.function == fallback && (if c.signatures_of(p, base, false).is_empty() { c.globals.newable } else { c.globals.callable }) is .Some(special) { from = special }
+    let whole = c.shape(p, c.declared(p, from, []))
+    let found = c.pool.get(whole).field(name)
+    if found.is_none() && c.globals.function == fallback && c.globals.object is .Some(object) {
+        whole = c.shape(p, c.declared(p, object, []))
+        found = c.pool.get(whole).field(name)
+    }
+    let field = found?
+    field.ty = c.force(p, field.ty)
+    .Some(field)
+}
+
+fn Checker.is_callable(mut c: Checker, p: Program, t: TyId) -> bool {
+    !c.signatures_of(p, t, false).is_empty() || !c.signatures_of(p, t, true).is_empty()
+}
+
+// The index signature that covers a name.
+fn Checker.index_for(mut c: Checker, p: Program, t: TyId, name: Name) -> Option<FieldData> {
+    if c.pool.text(name).starts_with("[") { return c.index_of(p, t, NAME_SYMBOL) }
+    c.index_of(p, t, if numeric_key(c.pool.text(name)) { NAME_NUMBER } else { NAME_STRING })
+}
+
+fn Checker.index_of(mut c: Checker, p: Program, t: TyId, key: Name) -> Option<FieldData> {
+    let base = c.apparent(p, t)
+    let kind = c.pool.kind(base)
+    if kind == .Any { return .Some(FieldData { name: key, ty: TY_ANY, index: true }) }
+    if kind == .Union {
+        let merged = ty(.Union)
+        let readonly = false
+        for i in 0..c.pool.arity(base) {
+            let field = c.index_of(p, c.pool.part(base, i), key)?
+            readonly = readonly || field.flags.readonly
+            c.pool.include(mut merged, field.ty)
+        }
+        return .Some(FieldData { name: key, ty: c.pool.collapse(move merged), index: true, flags: Modifiers { readonly } })
+    }
+    if kind == .Intersection {
+        let result: Option<FieldData> = .None
+        for i in 0..c.pool.arity(base) {
+            let .Some(field) = c.index_of(p, c.pool.part(base, i), key) else { continue }
+            if result is .Some(prior) { field.ty = c.pool.intersect(prior.ty, field.ty) }
+            result = .Some(field)
+        }
+        return result
+    }
+    if key == NAME_NUMBER && kind is .Array | .Tuple { return .Some(FieldData { name: key, ty: c.element_of(p, base) ?? TY_ANY, index: true, flags: Modifiers { readonly: c.pool.get(base).readonly } }) }
+    if key == NAME_NUMBER && c.pool.base(base) == .String { return .Some(FieldData { name: key, ty: TY_STRING, index: true, flags: Modifiers { readonly: true } }) }
+    if !(kind is .Object | .Class) { return .None }
+    let whole = c.shape(p, base)
+    if key == NAME_SYMBOL {
+        for f in c.pool.get(whole).fields { if f.index && f.name == NAME_SYMBOL { return .Some(f) } }
+        return .None
+    }
+    let field = c.pool.get(whole).index_type(key == NAME_NUMBER)?
+    field.ty = c.force(p, field.ty)
+    .Some(field)
+}
+
+// The type of reading `t.name`.
+fn Checker.property(mut c: Checker, p: Program, t: TyId, name: Name) -> Option<TyId> {
+    if c.find_field(p, t, name) is .Some(field) {
+        return .Some(if field.flags.optional && c.nulls { c.pool.either(field.ty, TY_UNDEFINED) } else { field.ty })
+    }
+    let field = c.index_for(p, t, name)?
+    .Some(field.ty)
+}
+
+fn Checker.property_names(mut c: Checker, p: Program, t: TyId, mut names: Vec<Name>) {
+    let base = c.apparent(p, t)
+    if c.pool.kind(base) is .Intersection | .Union {
+        for i in 0..c.pool.arity(base) { c.property_names(p, c.pool.part(base, i), mut names) }
+        return
+    }
+    let whole = c.shape(p, base)
+    for f in c.pool.get(whole).fields { if !f.index && !names.contains(f.name) { names.push(f.name) } }
+}
+
+fn numeric_key(key: str) -> bool {
+    if key.is_empty() { return false }
+    for i in 0..key.len() { if !std.text.is_ascii_digit(key.byte(i)) { return false } }
+    true
+}
+
+// A tuple keeps the array type of a rest element as that element's part, so
+// `[string, ...T]` can wait for T. Known tuples are spread in place.
+const MAX_TUPLE: u64 = 10000
+
+fn Checker.tuple(mut c: Checker, p: Program, parts: Vec<TyId>, flags: Vec<Modifiers>, readonly: bool) -> TyId {
+    let result = TyData { kind: .Tuple, readonly }
+    if parts.len() > MAX_TUPLE { c.overflow = 2799; return TY_ANY }
+    let product = 1u64
+    for i in 0..parts.len() {
+        if !flags[i].rest { continue }
+        let spread = c.force(p, parts[i])
+        if c.pool.kind(spread) == .Union { product = product * c.pool.arity(spread) }
+        if product >= UNION_LIMIT { c.pool.too_complex = true; return TY_ANY }
+    }
+    for i in 0..parts.len() {
+        let part = if flags[i].rest { c.force(p, parts[i]) } else { parts[i] }
+        if !flags[i].rest { result.parts.push(part); result.fields.push(FieldData { name: NO_NAME, ty: part, flags: Modifiers { optional: flags[i].optional } }); continue }
+        let kind = c.pool.kind(part)
+        if kind == .Tuple {
+            if result.parts.len() + c.pool.arity(part) >= MAX_TUPLE { c.overflow = 2799; return TY_ANY }
+            for j in 0..c.pool.arity(part) {
+                let field = c.pool.get(part).fields[j]
+                result.parts.push(c.pool.part(part, j))
+                result.fields.push(FieldData { name: NO_NAME, ty: field.ty, flags: field.flags })
+            }
+            continue
+        }
+        if kind == .Union {
+            // Each member gives its own tuple.
+            let all = ty(.Union)
+            for j in 0..c.pool.arity(part) {
+                let one = parts.clone()
+                one[i] = c.pool.part(part, j)
+                let made = c.tuple(p, one, flags, readonly)
+                if product > 256 { c.pool.append_distinct(mut all, made) } else { c.pool.include(mut all, made) }
+            }
+            return c.pool.collapse(move all)
+        }
+        if kind == .Never { return TY_NEVER }
+        let whole = if kind == .Array { c.pool.unary(.Array, c.pool.part(part, 0)) }
+            else if c.pool.get(part).open { part } else { c.pool.unary(.Array, c.element_of(p, part) ?? TY_ANY) }
+        result.parts.push(whole)
+        result.fields.push(FieldData { name: NO_NAME, ty: whole, flags: Modifiers { rest: true } })
+    }
+    if result.parts.len() == 1 && result.fields[0].flags.rest && c.pool.kind(result.parts[0]) == .Array {
+        return c.pool.alloc(TyData { kind: .Array, parts: [c.pool.part(result.parts[0], 0)], readonly })
+    }
+    c.pool.alloc(move result)
+}
+
+fn TyData.rest_at(t: TyData) -> Option<u64> {
+    for i in 0..t.fields.len() { if t.fields[i].flags.rest { return .Some(i) } }
+    .None
+}
+
+fn Checker.tuple_length(mut c: Checker, t: TyId) -> TyId {
+    let data = c.pool.get(t)
+    if data.rest_at().is_some() { return TY_NUMBER }
+    let least = data.min_args()
+    let most = data.parts.len()
+    let result = ty(.Union)
+    for count in least..most + 1 { result.parts.push(c.pool.literal("$count")) }
+    c.pool.collapse(move result)
+}
+
+fn Checker.tuple_element(mut c: Checker, p: Program, t: TyId, i: u64) -> Option<TyId> {
+    let rest = c.pool.get(t).rest_at()
+    if rest is .Some(at) && i >= at {
+        let merged = ty(.Union)
+        for j in at..c.pool.arity(t) {
+            let part = if j == at { c.element_of(p, c.pool.part(t, j)) ?? TY_ANY } else { c.pool.part(t, j) }
+            c.pool.include(mut merged, part)
+        }
+        return .Some(c.pool.collapse(move merged))
+    }
+    if i >= c.pool.arity(t) { return .None }
+    let part = c.pool.part(t, i)
+    if c.pool.get(t).fields[i].flags.optional && c.nulls { return .Some(c.pool.either(part, TY_UNDEFINED)) }
+    .Some(part)
+}
+
+// What an array or tuple holds.
+fn Checker.element_of(mut c: Checker, p: Program, t: TyId) -> Option<TyId> {
+    if !c.open_list(t) { return .None }
+    let result = c.element_in(p, t)
+    c.opened.truncate(c.opened.len() - 1)
+    result
+}
+
+// A bound that leads back to itself, or to ever longer lists, says nothing more.
+priv fn Checker.open_list(mut c: Checker, t: TyId) -> bool {
+    if c.opened.contains(t) || c.opened.len() >= MAX_OPENED { return false }
+    c.opened.push(t)
+    true
+}
+
+priv fn Checker.element_in(mut c: Checker, p: Program, t: TyId) -> Option<TyId> {
+    let base = c.apparent(p, t)
+    match c.pool.kind(base) {
+        .Any => .Some(TY_ANY),
+        .Array => .Some(c.pool.part(base, 0)),
+        .Tuple => {
+            let merged = ty(.Union)
+            for i in 0..c.pool.arity(base) {
+                let field = c.pool.get(base).fields[i]
+                let part = if field.flags.rest { c.element_of(p, c.pool.part(base, i)) ?? TY_ANY } else { c.pool.part(base, i) }
+                c.pool.include(mut merged, part)
+                if field.flags.optional && c.nulls { c.pool.include(mut merged, TY_UNDEFINED) }
+            }
+            .Some(c.pool.collapse(move merged))
+        },
+        .Union | .Intersection => {
+            let merged = ty(.Union)
+            for i in 0..c.pool.arity(base) {
+                if c.element_of(p, c.pool.part(base, i)) is .Some(part) { c.pool.include(mut merged, part) }
+            }
+            if merged.kind == .Union && merged.parts.is_empty() { .None } else { .Some(c.pool.collapse(move merged)) }
+        },
+        _ => .None,
+    }
+}
+
+fn Checker.as_readonly(mut c: Checker, p: Program, t: TyId) -> TyId {
+    let base = c.force(p, t)
+    if !(c.pool.kind(base) is .Array | .Tuple) || c.pool.get(base).readonly { return t }
+    let data = c.pool.get(base).to_owned()
+    data.readonly = true
+    c.pool.alloc(move data)
+}
+
+// The first call signature's result when `t.name` is a method without arguments.
+fn Checker.method_result(mut c: Checker, p: Program, t: TyId, name: Name) -> Option<TyId> {
+    let method = c.property(p, t, name)?
+    if method == TY_ANY { return .Some(TY_ANY) }
+    let sigs = c.signatures_of(p, c.pool.non_nullable(method), false)
+    if sigs.is_empty() { return .None }
+    .Some(c.force(p, c.pool.result(c.explicit(p, sigs[0], []))))
+}
+
+priv fn Checker.yielded(mut c: Checker, p: Program, result: TyId) -> TyId {
+    let merged = ty(.Union)
+    let parts: Vec<TyId> = [result]
+    if c.pool.kind(result) == .Union { parts = c.pool.get(result).parts.clone() }
+    for part in parts {
+        if c.property(p, part, c.pool.intern("done")) is .Some(done) && done == TY_TRUE { continue }
+        c.pool.include(mut merged, c.property(p, part, c.pool.intern("value")) ?? TY_ANY)
+    }
+    c.pool.collapse(move merged)
+}
+
+// What `for (x of t)` or a spread gives, or nothing when `t` is not iterable.
+fn Checker.iterated(mut c: Checker, p: Program, t: TyId, is_async: bool) -> Option<TyId> {
+    if !c.open_list(t) { return .Some(TY_UNKNOWN) }
+    let result = c.iterated_in(p, t, is_async)
+    c.opened.truncate(c.opened.len() - 1)
+    result
+}
+
+priv fn Checker.iterated_in(mut c: Checker, p: Program, t: TyId, is_async: bool) -> Option<TyId> {
+    let base = c.apparent(p, t)
+    let kind = c.pool.kind(base)
+    if kind is .Array | .Tuple | .Any { return c.element_in(p, base) }
+
+    if kind == .Never { return .Some(TY_NEVER) }
+    if c.pool.base(base) == .String { return .Some(TY_STRING) }
+    if kind == .Union {
+        let merged = ty(.Union)
+        for i in 0..c.pool.arity(base) {
+            let part = c.iterated(p, c.pool.part(base, i), is_async)?
+            c.pool.include(mut merged, part)
+        }
+        return .Some(c.pool.collapse(move merged))
+    }
+    let next = c.pool.intern("next")
+    if is_async && c.method_result(p, base, NAME_ASYNC_ITERATOR) is .Some(iterator) {
+        let step = c.method_result(p, iterator, next) ?? TY_ANY
+        return .Some(c.yielded(p, c.awaited(p, step)))
+    }
+    let iterator = c.method_result(p, base, NAME_ITERATOR)?
+    let step = c.method_result(p, iterator, next) ?? TY_ANY
+    .Some(c.yielded(p, step))
+}

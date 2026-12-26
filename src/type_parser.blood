@@ -8,12 +8,16 @@ fn Parser.type_parameters(mut p: Parser, mut owner: Node) {
     while !p.eof() && !p.angle_end() {
         let before = p.index
         let is_const = false
+        let consumed = false
+        let produced = false
         while p.at("const") || p.at("in") || (p.at("out") && (p.look(1).kind is .Identifier | .Keyword) && !p.next_is("extends")) {
-            if p.at("const") { is_const = true }
+            if p.at("const") { is_const = true } else if p.at("in") { consumed = true } else { produced = true }
             p.bump()
         }
         let item = p.name(.TypeParameter)
         item.flags.constant = is_const
+        item.flags.consumed = consumed
+        item.flags.produced = produced
         if p.take("extends") { item.add(wrap(.Constraint, p.parse_type())) }
         if p.take("=") { item.add(wrap(.DefaultType, p.parse_type())) }
         params.add(p.finish(move item))

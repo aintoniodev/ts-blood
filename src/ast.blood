@@ -49,6 +49,9 @@ pub struct Modifiers {
     generator: bool = false,
     // The name is a computed key that is not a literal; its expression is the first child.
     computed: bool = false,
+    // `in T` and `out T`.
+    consumed: bool = false,
+    produced: bool = false,
     visibility: Visibility = .Public,
 }
 
@@ -114,6 +117,8 @@ pub struct SourceFile {
     lines: u64,
     is_module: bool,
     declaration: bool,
+    // One of TypeScript's own lib.*.d.ts.
+    library: bool = false,
     // Every module specifier the file mentions, and its triple-slash references.
     requests: Vec<str> = [],
     references: Vec<Reference> = [],
@@ -123,8 +128,11 @@ pub struct SourceFile {
     untyped: std.Map<str, str> = std.Map.new<str, str>(),
 }
 
-// `/// <reference path="..." />` or `types="..."`.
-pub struct Reference { path: bool, name: str }
+@derive(Copy, Eq)
+pub enum ReferenceKind { Path, Types, Lib }
+
+// `/// <reference path="..." />`, `types="..."` or `lib="..."`.
+pub struct Reference { kind: ReferenceKind, name: str }
 
 fn quote_mark(text: str) -> bool {
     if text.is_empty() { return false }

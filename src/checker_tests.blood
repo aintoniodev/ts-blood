@@ -1,21 +1,29 @@
 namespace tsblood
 
-fn diagnose(source: str) -> Vec<Diagnostic> {
+// One file next to the built-in library.
+fn diagnose_with(source: str, move options: Options, mut stats: Stats) -> Vec<Diagnostic> {
     let errors: Vec<Diagnostic> = []
-    let files: Vec<SourceFile> = [fixture("sample.ts", source, mut errors)]
+    let files: Vec<SourceFile> = [prelude(mut errors), fixture("sample.ts", source, mut errors)]
     let bindings = bind(mut files, mut errors)
-    let p = Program { files: move files, bindings: move bindings, options: Options {} }
-    let stats = Stats {}
+    let p = Program { files: move files, bindings: move bindings, options: move options }
     if errors.is_empty() {
         // One file needs no pool; calling the shard keeps this helper free of `needs`.
-        merge_shards([check_shard(p, plan_shards(p.files, [0], 1)[0])], mut stats, mut errors)
+        merge_shards([check_shard(p, plan_shards(p.files, [1], 1)[0])], mut stats, mut errors)
     }
     sort_diagnostics(mut errors)
     move errors
 }
 
-fn codes(source: str) -> Vec<u64> {
-    let diagnostics = diagnose(source)
+fn diagnose(source: str) -> Vec<Diagnostic> {
+    let stats = Stats {}
+    diagnose_with(source, Options {}, mut stats)
+}
+
+fn codes(source: str) -> Vec<u64> { codes_with(source, Options {}) }
+
+fn codes_with(source: str, move options: Options) -> Vec<u64> {
+    let stats = Stats {}
+    let diagnostics = diagnose_with(source, move options, mut stats)
     let result: Vec<u64> = []
     for i in 0..diagnostics.len() {
         if i == 0 || !duplicate(diagnostics[i - 1], diagnostics[i]) { result.push(diagnostics[i].code) }
@@ -41,13 +49,14 @@ test "normalization eliminates never and subtypes regardless of order" {
 }
 
 test "unknown is not any; null and undefined respect strictness" {
-    let pool = TyPool.new()
-    assert !pool.assignable(TY_UNKNOWN, TY_NUMBER, true)
-    assert pool.assignable(TY_NUMBER, TY_UNKNOWN, true)
-    assert pool.assignable(TY_ANY, TY_NUMBER, true)
-    assert !pool.assignable(TY_NULL, TY_STRING, true)
-    assert pool.assignable(TY_NULL, TY_STRING, false)
-    assert pool.assignable(TY_UNDEFINED, TY_VOID, true)
+    let source = r#"
+        declare const u: unknown; declare const a: any; declare const n: number;
+        const ok1: unknown = n; const ok2: number = a; const ok3: void = undefined;
+        const bad: number = u;
+        const strict: string = null;
+    "#
+    assert codes(source) == [2322, 2322]
+    assert codes_with(source, Options { strict: false }) == [2322]
 }
 
 test "object freshness differs from ordinary structural assignability" {
@@ -337,4 +346,21 @@ test "template literal key remapping and distributed conditional inference" {
     assert errors.len() == 2
     assert errors[0] == 2322
     assert errors[1] == 2322
+}
+
+test "each declaration of a generic interface may extend the same base" {
+    assert codes(r#"
+        interface Base<T> { on?: (e: T) => void; key?: string }
+        interface Both<T> extends Base<T> { a?: number }
+        interface Both<T> extends Base<T> { b?: number }
+        interface Wrong<T> extends Base<T> { key?: number }
+    "#) == [2430]
+}
+
+test "a function that only narrows its parameter is a type guard" {
+    assert codes(r#"
+        declare const mixed: (string | null)[];
+        const kept: string[] = mixed.filter((x) => x !== null);
+        const loose: string[] = mixed.filter((x) => 1 > 2);
+    "#) == [2322]
 }

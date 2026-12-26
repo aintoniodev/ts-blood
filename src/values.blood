@@ -1,123 +1,363 @@
 namespace tsblood
 
+// The declaration a name used as a value means. A type of the same name in a
+// nearer scope does not hide it.
+fn Program.value_key(p: Program, from: u64, name: str) -> Option<SymbolRef> {
+    let id = from
+    let first: Option<SymbolRef> = .None
+    while true {
+        if p.bindings.local(id, name) is .Some(key) {
+            if p.bindings.symbol(key).value { return .Some(key) }
+            if first.is_none() { first = .Some(key) }
+        }
+        if id == 0 { break }
+        id = p.bindings.scopes[id].parent
+    }
+    first
+}
+
+@derive(Copy)
+struct Initializing { owner: u64, at: u64, is_static: bool }
+
 fn Checker.identifier(mut c: Checker, p: Program, n: Node) -> TyId {
     if n.text == "undefined" { return TY_UNDEFINED }
-    if n.text.starts_with("#") { return TY_ANY }
-    if p.bindings.lookup(n.scope_id, n.text) is .Some(origin) {
-        let local = p.bindings.symbol(origin)
-        if !local.value && n.kind != .TypeQuery {
-            if local.sites[0].kind == .Namespace { c.error(p, n, 2708, "Cannot use namespace '${n.text}' as a value.") }
-            else if !local.alias { c.error(p, n, 2693, "'${n.text}' only refers to a type, but is being used as a value here.") }
-            else { c.error(p, n, 1361, "'${n.text}' cannot be used as a value because it was imported using 'import type'.") }
-            return TY_ANY
-        }
-        if find_value(c.facts, origin) is .Some(value) { c.leak(); return value }
-        let resolved = p.follow(origin)
-        if resolved != origin && !p.bindings.symbol(resolved).alias && !p.bindings.symbol(resolved).value && n.kind != .TypeQuery {
-            c.error(p, n, 2693, "'${n.text}' only refers to a type, but is being used as a value here.")
-            return TY_ANY
-        }
-        return c.value(p, resolved)
+    if n.text == "globalThis" { return c.pool.alloc(TyData { kind: .Module, target: .Some(GLOBAL_OBJECT), name: c.pool.intern("typeof globalThis") }) }
+    if n.text.starts_with("#") || n.text.is_empty() { return TY_ANY }
+    let .Some(origin) = p.value_key(n.scope_id, n.text) else {
+        if n.text == "arguments" || n.text == "import" { return TY_ANY }
+        c.unknown_name(p, n)
+        return TY_ANY
     }
-    if c.pool.global_value(n.text) is .Some(value) { return value }
-    c.error(p, n, 2304, "Cannot find name '${n.text}'.")
-    TY_ANY
+    let local = p.bindings.symbol(origin)
+    let resolved = p.follow(origin)
+    let meant = p.bindings.symbol(resolved)
+    if n.kind != .TypeQuery {
+        if !local.value {
+            if local.sites[0].kind == .Namespace { c.error(p, n, 2708, "Cannot use namespace '${n.text}' as a value.") }
+            else if !local.alias { c.type_as_value(p, n) }
+            else if local.sites[0].kind != .ExportSpecifier { c.error(p, n, 1361, "'${n.text}' cannot be used as a value because it was imported using 'import type'.") }
+            return TY_ANY
+        }
+        if resolved != origin && !meant.alias && !meant.value {
+            if meant.sites[0].kind != .Namespace { c.type_as_value(p, n) }
+            return TY_ANY
+        }
+    }
+    if n.kind == .Identifier && c.quiet == 0 && resolved == origin { c.check_order(p, n, origin) }
+    let known = c.fact(origin, NO_NAME)
+    if known is .Some(value) {
+        // Reading before any assignment sees the undefined it starts with.
+        if value == TY_UNASSIGNED || c.pool.contains_unassigned(value) {
+            let declared = c.value(p, resolved)
+            if n.kind != .TypeQuery { c.error(p, n, 2454, "Variable '${n.text}' is used before being assigned.") }
+            return declared
+        }
+        return value
+    }
+    c.value(p, resolved)
+}
+
+// `let`, `const`, classes and enums do not exist before their declaration
+// runs. Code inside a function runs later.
+priv fn Checker.check_order(mut c: Checker, p: Program, n: Node, key: SymbolRef) {
+    let site = p.bindings.symbol(key).sites[0].clone()
+    if !(site.kind is .Variable | .Class | .Enum) || site.function_scoped || site.file != p.file_of(n) || site.pos.offset <= n.pos.offset || key.scope_id == 0 && site.kind == .Variable && p.files[site.file].declaration { return }
+    if c.initializing is .Some(member) && !member.is_static { return }
+    let decl = p.decl(site)
+    if decl.flags.ambient || (site.kind == .Enum && decl.flags.constant) { return }
+    let scope = n.scope_id
+    while scope != key.scope_id && scope != 0 {
+        if p.bindings.scopes[scope].kind is .Function | .Arrow | .Method | .Constructor { return }
+        scope = p.bindings.scopes[scope].parent
+    }
+    if scope != key.scope_id { return }
+    match site.kind {
+        .Variable => c.error(p, n, 2448, "Block-scoped variable '${n.text}' used before its declaration."),
+        .Class => c.error(p, n, 2449, "Class '${n.text}' used before its declaration."),
+        _ => c.error(p, n, 2450, "Enum '${n.text}' used before its declaration."),
+    }
+}
+
+// A property initializer reading a property of its class that comes later.
+priv fn Checker.check_member_order(mut c: Checker, p: Program, n: Node, base: TyId, field: FieldData) {
+    let Option.Some(member) = c.initializing else { return }
+    if field.owner == 0 || field.owner != member.owner || field.pos.offset < member.at || (c.pool.kind(base) == .Class) != member.is_static { return }
+    if field.flags.getter || field.flags.setter || field.flags.optional || c.pool.kind(field.ty) is .Function && c.pool.get(field.ty).bivariant { return }
+    if !member.is_static && n.children[0].kind != .This { return }
+    c.error(p, n, 2729, "Property '${n.text}' is used before its initialization.")
+}
+
+priv fn Checker.type_as_value(mut c: Checker, p: Program, n: Node) {
+    if n.text is "Promise" | "Symbol" | "Map" | "Set" | "WeakMap" | "WeakSet" | "BigInt" {
+        c.error(p, n, 2585, "'${n.text}' only refers to a type, but is being used as a value here. Do you need to change your target library? Try changing the 'lib' compiler option to es2015 or later.")
+        return
+    }
+    c.error(p, n, 2693, "'${n.text}' only refers to a type, but is being used as a value here.")
+}
+
+// Names that come with a library or package have a hint of their own.
+// Members that a later edition of the library adds.
+priv fn later_library(kind: TypeKind, name: str) -> Option<str> {
+    let year = if kind is .Array | .Tuple {
+        match name {
+            "find" | "findIndex" | "fill" | "copyWithin" | "entries" | "keys" | "values" => "es2015", "includes" => "es2016", "flat" | "flatMap" => "es2019",
+            "at" => "es2022", "findLast" | "findLastIndex" | "toReversed" | "toSorted" | "toSpliced" | "with" => "es2023", _ => return .None,
+        }
+    } else if kind is .String | .StringLiteral {
+        match name {
+            "codePointAt" | "includes" | "endsWith" | "normalize" | "repeat" | "startsWith" => "es2015", "padStart" | "padEnd" => "es2017",
+            "trimStart" | "trimEnd" | "trimLeft" | "trimRight" => "es2019", "matchAll" => "es2020", "replaceAll" => "es2021", "at" => "es2022",
+            "isWellFormed" | "toWellFormed" => "es2024", _ => return .None,
+        }
+    } else { return .None }
+    .Some(year)
+}
+
+fn Checker.unknown_name(mut c: Checker, p: Program, n: Node) {
+    if c.quiet > 0 { return }
+    let name = n.text
+    if name is "require" | "module" | "exports" && javascript(p.files[p.file_of(n)].path) { return }
+    let listed = !p.options.types.is_empty()
+    let code: u64 = match name {
+        "document" | "console" => 2584,
+        "$" => if listed { 2592 } else { 2581 },
+        "describe" | "suite" | "it" | "test" => if listed { 2593 } else { 2582 },
+        "process" | "require" | "Buffer" | "module" | "NodeJS" => if listed { 2591 } else { 2580 },
+        "Map" | "Set" | "Promise" | "Symbol" | "WeakMap" | "WeakSet" | "Iterator" | "AsyncIterator" | "SharedArrayBuffer" |
+        "Atomics" | "AsyncIterable" | "AsyncIterableIterator" | "AsyncGenerator" | "AsyncGeneratorFunction" | "BigInt" |
+        "Reflect" | "BigInt64Array" | "BigUint64Array" => 2583,
+        _ => 2304,
+    }
+    if code != 2304 {
+        c.error(p, n, code, "Cannot find name '$name'. Do you need to change your target library or install type definitions for it?")
+        return
+    }
+    let best = Spelling { wanted: name.clone() }
+    let id = n.scope_id
+    while true {
+        for symbol in p.bindings.scopes[id].symbols { if symbol.value || (n.kind == .Reference && symbol.type_name) { best.consider(symbol.name) } }
+        if id == 0 { break }
+        id = p.bindings.scopes[id].parent
+    }
+    if best.found.is_empty() { c.error(p, n, 2304, "Cannot find name '$name'.") }
+    else { c.error(p, n, 2552, "Cannot find name '$name'. Did you mean '${best.found}'?") }
+}
+
+// tsc's suggestion for a misspelled name: the closest one within 40% edits.
+priv fn lower_byte(b: u8) -> u8 { if b >= 65 && b <= 90 { b + 32 } else { b } }
+
+struct Spelling { wanted: str, found: str = "", best: u64 = 0 }
+
+fn Spelling.consider(mut s: Spelling, name: str) {
+    let len = s.wanted.len()
+    if s.best == 0 { s.best = (len * 4 / 10 + 1) * 10 }
+    let slack = std.num.max(2, len * 34 / 100)
+    let gap = if name.len() > len { name.len() - len } else { len - name.len() }
+    if gap > slack || name == s.wanted || name.starts_with("\"") { return }
+    let lower = case_name("Lowercase", name)
+    if name.len() < 3 && lower != case_name("Lowercase", s.wanted) { return }
+    let previous: Vec<u64> = []
+    for j in 0..name.len() + 1 { previous.push(j * 10) }
+    for i in 0..len {
+        let current: Vec<u64> = [(i + 1) * 10]
+        let least = current[0]
+        for j in 0..name.len() {
+            let a = s.wanted.byte(i)
+            let b = name.byte(j)
+            let cost = if a == b { 0u64 } else if lower_byte(a) == lower_byte(b) { 1 } else { 20 }
+            let value = std.num.min(previous[j] + cost, std.num.min(previous[j + 1], current[j]) + 10)
+            least = std.num.min(least, value)
+            current.push(value)
+        }
+        if least >= s.best { return }
+        previous = move current
+    }
+    let distance = previous[name.len()]
+    if distance < s.best { s.best = distance; s.found = name.clone() }
 }
 
 fn Checker.query(mut c: Checker, p: Program, n: Node) -> TyId {
     if !n.text.contains(".") { return c.identifier(p, n) }
     let parts = n.text.split(".")
     let head = Node { kind: .TypeQuery, pos: n.pos, scope_id: n.scope_id, text: parts[0].clone() }
-    let t = c.identifier(p, head)
+    let t = if parts[0] == "this" { c.receiver() } else { c.identifier(p, head) }
     for i in 1..parts.len() {
         let name = c.pool.intern(parts[i])
-        if c.pool.property(t, name, c.strict) is .Some(found) { t = found }
+        if c.property(p, t, name) is .Some(found) { t = found }
         else { c.no_property(p, n, t, name); return TY_ANY }
     }
     t
 }
 
-fn Checker.value(mut c: Checker, p: Program, key: SymbolRef) -> TyId {
-    let shared = p.bindings.module_level(key)
-    if !shared { c.leak() }
-    if find_value(c.locals, key) is .Some(value) { return value }
-    if c.evaluating.contains(key) || c.evaluating.len() > 64 { c.leak(); return TY_ANY }
-    if !shared { return c.evaluate_symbol(p, key) }
-    if c.reuse(c.values.lookup(key)) is .Some(known) { return known }
-    let frame = c.open_trace()
-    let result = c.evaluate_symbol(p, key)
-    if c.close_trace(frame, result) is .Some(entry) { c.values.insert(key, entry) }
-    result
-}
+fn Checker.receiver(c: Checker) -> TyId { if c.receivers.is_empty() { TY_ANY } else { c.receivers[c.receivers.len() - 1] } }
 
-fn Checker.evaluate_symbol(mut c: Checker, p: Program, key: SymbolRef) -> TyId {
-    let sym = p.bindings.symbol(key)
+// The declared type of a value, wherever it is asked from.
+fn Checker.value(mut c: Checker, p: Program, key: SymbolRef) -> TyId {
+    if find_value(c.locals, key) is .Some(value) { return value }
+    let shared = p.bindings.module_level(key)
+    if shared && c.values.lookup(key) is .Some(known) { return known }
+    let slot = LocalKey { symbol: key, context: if shared { 0 } else { c.context() } }
+    if !shared && c.local_values.lookup(slot) is .Some(known) { return known }
+    if c.evaluating.contains(key) || c.evaluating.len() > 128 { return TY_ANY }
     c.evaluating.push(key)
-    let result = TY_ANY
-    for site in sym.sites {
-        let decl = p.decl(site)
-        if decl.kind == .Function {
-            if !decl.has(.Annotation) && decl.has(.Block) { result = c.check_function(p, decl, TY_ANY) }
-            else { result = c.signature(p, decl, false) }
-            let named = c.pool.get(result).to_owned()
-            named.target = .Some(key)
-            result = c.pool.alloc(move named)
-            break
-        } else if decl.kind == .Class {
-            result = c.class_value(p, decl, key)
-            break
-        } else if decl.kind is .ExpressionStatement | .ExportAssignment {
-            result = c.expression(p, decl.children[0])
-            break
-        } else if decl.kind == .EnumMember {
-            if decl.child(.Initializer) is .Some(init) { result = c.expression(p, init.children[0]) }
-            else { result = TY_NUMBER }
-            break
-        } else if decl.kind == .Enum {
-            result = c.pool.alloc(c.pool.enum_type(decl, key, true))
-            break
-        } else if decl.kind == .Namespace || alias_kind(decl.kind) {
-            if decl.kind == .Namespace || (whole_module(decl) && !p.bindings.opaque(p.files, key)) {
-                result = c.pool.alloc(TyData { kind: .Module, target: .Some(key), name: c.pool.intern("typeof ${decl.text}") })
-            }
-            break
-        } else if decl.kind is .Variable | .Parameter | .BindingElement {
-            if decl.has(.Annotation) {
-                result = c.annotation(p, decl)
-                if c.strict && decl.flags.optional { result = c.pool.either(result, TY_UNDEFINED) }
-            } else if decl.child(.Initializer) is .Some(init) {
-                result = c.expression(p, init.children[0])
-                if !decl.flags.constant { result = c.pool.widen(result) }
-                result = c.pool.regular(result)
-            }
-            break
-        }
+    let result = if shared {
+        let saved = c.leave()
+        let frame = c.open_env()
+        let found = c.evaluate_symbol(p, key)
+        c.close_env(frame)
+        c.come_back(move saved)
+        found
+    } else {
+        c.quiet = c.quiet + 1
+        let found = c.evaluate_symbol(p, key)
+        c.quiet = c.quiet - 1
+        found
     }
     c.evaluating.truncate(c.evaluating.len() - 1)
+    if !c.overflowed() { if shared { c.values.insert(key, result) } else { c.local_values.insert(slot, result) } }
     result
 }
 
-fn Checker.module_property(mut c: Checker, p: Program, key: SymbolRef, name: str) -> Option<TyId> {
+// The type a variable gets from its initializer.
+fn Checker.initial(mut c: Checker, value: TyId, constant: bool) -> TyId {
+    let wide = if constant { value } else { c.pool.widen(value) }
+    if !c.nulls && c.pool.is_nullish(wide) { return TY_ANY }
+    c.pool.plain(wide)
+}
+
+// Object literals stop being fresh once they have a name.
+fn TyPool.plain(mut pool: TyPool, t: TyId) -> TyId {
+    if pool.kind(t) == .Object { return pool.regular(t) }
+    if pool.kind(t) != .Union { return t }
+    let any_fresh = for part in pool.get(t).parts { if pool.kind(part) == .Object && pool.get(part).fresh { break true } } else { false }
+    if !any_fresh { return t }
+    let result = ty(.Union)
+    for i in 0..pool.arity(t) {
+        let part = pool.plain(pool.part(t, i))
+        pool.include(mut result, part)
+    }
+    pool.collapse(move result)
+}
+
+priv fn Checker.evaluate_symbol(mut c: Checker, p: Program, key: SymbolRef) -> TyId {
     let sym = p.bindings.symbol(key)
-    if sym.namespace_exports.is_none() && !sym.alias { return .None }
-    let found = p.follow(member_symbol(p.files, p.bindings, key, name, ALIAS_BUDGET)?)
-    if !p.bindings.symbol(found).value { return .None }
-    .Some(c.value(p, found))
+    let functions = ty(.Overloads)
+    let overloaded = false
+    for site in sym.sites {
+        if site.kind != .Function { continue }
+        let decl = p.decl(site)
+        if !decl.has(.Block) { overloaded = true } else if overloaded { continue }
+        functions.parts.push(c.lazy(p, .Function, decl))
+    }
+    if !functions.parts.is_empty() {
+        if functions.parts.len() == 1 {
+            let one = c.pool.get(functions.parts[0]).to_owned()
+            one.target = .Some(key)
+            return c.pool.alloc(move one)
+        }
+        functions.target = .Some(key)
+        return c.pool.alloc(move functions)
+    }
+    for site in sym.sites {
+        match site.kind {
+            .Class => return c.pool.alloc(TyData { kind: .Class, target: .Some(key), name: c.pool.intern("typeof ${sym.name}") }),
+            .ExpressionStatement | .ExportAssignment => {
+                let value = c.expression(p, p.decl(site).children[0])
+                return c.initial(value, false)
+            },
+            .EnumMember => return c.enum_member(p, key),
+            .Variable | .Parameter | .BindingElement => return c.declared_value(p, key, site),
+            _ => {},
+        }
+    }
+    let first = p.decl(sym.sites[0])
+    if first.kind is .ImportSpecifier | .ExportSpecifier | .ImportEquals {
+        if !whole_module(first) { return TY_ANY }
+        if p.dependency(sym.sites[0].file, sym.module_name) is .Some(target) { return c.module_value(p, target) }
+        if p.bindings.ambient_module(sym.module_name) is .Some(ambient) { return c.pool.alloc(TyData { kind: .Module, target: .Some(ambient), name: c.pool.intern("typeof import(${p.bindings.symbol(ambient).name})") }) }
+        return TY_ANY
+    }
+    if sym.sites[0].kind is .Namespace | .Enum { return c.pool.alloc(TyData { kind: .Module, target: .Some(key), name: c.pool.intern("typeof ${sym.name}") }) }
+    TY_ANY
+}
+
+// A variable or parameter, or one name out of the pattern it declares.
+priv fn Checker.declared_value(mut c: Checker, p: Program, key: SymbolRef, site: Site) -> TyId {
+    let node: view Node = p.files[site.file].tree
+    let at = 0u64
+    let loop_depth: Option<u64> = .None
+    for i in 0..site.trail.len() {
+        node = node.children[site.trail[i]]
+        if node.kind is .ForOf | .ForIn && site.trail.len() > i + 1 && site.trail[i + 1] == 0 { loop_depth = .Some(i + 1) }
+        else if node.kind is .Block { loop_depth = .None }
+        if node.kind is .Variable | .Parameter { at = i + 1 }
+    }
+    if at == 0 { return TY_ANY }
+    let root = follow_site(p.files[site.file].tree, site.trail[0..at].to_vec(), 0)
+    let value = if root.has(.Annotation) { c.annotation(p, root) }
+        else if root.child(.Initializer) is .Some(init) {
+            if c.implicit && !root.flags.constant && nothing_yet(init.children[0]) { return TY_ANY }
+            let written = c.expression(p, init.children[0])
+            c.expandable(p, key, c.initial(written, root.flags.constant))
+        } else if loop_depth is .Some(depth) {
+            let around = follow_site(p.files[site.file].tree, site.trail[0..depth].to_vec(), 0)
+            if around.kind == .ForIn { TY_STRING } else {
+                let source = c.expression(p, around.children[1])
+                c.iterated(p, source, around.flags.is_async) ?? TY_ANY
+            }
+        } else { TY_ANY }
+    if root.flags.optional && c.nulls { value = c.pool.either(value, TY_UNDEFINED) }
+    if at == site.trail.len() { return value }
+    let mark = c.locals.len()
+    c.bind_pattern(p, root, value)
+    let found = find_value(c.locals, key) ?? TY_ANY
+    c.locals.truncate(mark)
+    found
+}
+
+// JavaScript declares members by assigning them, in more ways than are followed
+// here.
+priv fn Checker.loosely_typed(c: Checker, p: Program, n: Node, t: TyId) -> bool {
+    if !javascript(p.files[p.file_of(n)].path) { return false }
+    let kind = c.pool.kind(t)
+    if kind is .Function | .Overloads | .Class | .Module { return true }
+    if kind != .Object { return false }
+    let .Some(key) = c.pool.get(t).target else { return true }
+    if key.scope_id >= p.bindings.scopes.len() { return true }
+    javascript(p.files[p.bindings.symbol(key).sites[0].file].path)
 }
 
 fn Checker.no_property(mut c: Checker, p: Program, n: Node, t: TyId, name: Name) {
-    c.error(p, n, 2339, "Property '${c.pool.text(name)}' does not exist on type '${c.show(t)}'.")
+    if c.quiet > 0 || c.loosely_typed(p, n, t) { return }
+    let kind = c.pool.kind(t)
+    if later_library(kind, c.pool.text(name)) is .Some(version) {
+        c.error(p, n, 2550, "Property '${c.pool.text(name)}' does not exist on type '${c.show(t)}'. Do you need to change your target library? Try changing the 'lib' compiler option to '$version' or later.")
+        return
+    }
+    if kind == .Object && c.pool.get(t).target is .Some(key) && key.scope_id < p.bindings.scopes.len() && p.bindings.symbol(key).sites[0].kind == .Class && c.find_own(p, c.value(p, key), name).is_some() {
+        c.error(p, n, 2576, "Property '${c.pool.text(name)}' does not exist on type '${c.show(t)}'. Did you mean to access the static member '${p.bindings.symbol(key).name}.${c.pool.text(name)}' instead?")
+        return
+    }
+    let names: Vec<Name> = []
+    c.property_names(p, t, mut names)
+    let wanted = c.pool.text(name).to_owned()
+    let best = Spelling { wanted: move wanted }
+    for other in names { let text = c.pool.text(other).to_owned(); best.consider(text) }
+    if best.found.is_empty() { c.error(p, n, 2339, "Property '${c.pool.text(name)}' does not exist on type '${c.show(t)}'.") }
+    else { c.error(p, n, 2551, "Property '${c.pool.text(name)}' does not exist on type '${c.show(t)}'. Did you mean '${best.found}'?") }
 }
 
 fn Checker.null_check(mut c: Checker, p: Program, n: Node, value: TyId) {
-    if !c.strict { return }
+    if !c.nulls || c.quiet > 0 { return }
     let nullable = c.pool.has_kind(value, .Null)
     let undef = c.pool.has_kind(value, .Undefined)
     if !nullable && !undef { return }
-    let what = if nullable && undef { "null or undefined" } else if nullable { "null" } else { "undefined" }
-    if n.kind is .Identifier | .Member {
+    let what = if nullable && undef { "null' or 'undefined" } else if nullable { "null" } else { "undefined" }
+    if value == TY_NULL || value == TY_UNDEFINED { c.error(p, n, 18050, "The value '$what' cannot be used here."); return }
+    let name = entity_name(n) ?? (if n.kind == .Member && n.children[0].kind == .This { "this.${n.text}" } else { "" })
+    if !name.is_empty() {
         let code = if nullable && undef { 18049u64 } else if nullable { 18047u64 } else { 18048u64 }
-        c.error(p, n, code, "'${n.text}' is possibly '$what'.")
+        c.error(p, n, code, "'$name' is possibly '$what'.")
     } else {
         let code = if nullable && undef { 2533u64 } else if nullable { 2531u64 } else { 2532u64 }
         c.error(p, n, code, "Object is possibly '$what'.")
@@ -126,185 +366,113 @@ fn Checker.null_check(mut c: Checker, p: Program, n: Node, value: TyId) {
 
 fn Checker.member(mut c: Checker, p: Program, n: Node) -> TyId {
     let base = c.expression(p, n.children[0])
-    let nullish = c.pool.has_kind(base, .Null) || c.pool.has_kind(base, .Undefined)
-    let optional = n.flags.optional || chain_optional(n.children[0])
+    let nullish = c.nulls && (c.pool.has_kind(base, .Null) || c.pool.has_kind(base, .Undefined))
+    let optional = n.flags.optional
+    // `a?.b.c` stops as a whole, so `.c` never sees the undefined `?.` adds.
+    let chained = !optional && chain_optional(n.children[0])
+    let stops = false
     if nullish {
-        if !optional { c.null_check(p, n.children[0], base) }
+        if chained && !c.chain_value_nullish(p, n.children[0]) { stops = true }
+        else if !optional { c.null_check(p, n.children[0], base) }
         base = c.pool.non_nullable(base)
-        if base == TY_NEVER { return TY_ANY }
+        if base == TY_NEVER { if n.kind == .Element { c.evaluate(p, n.children[1]) }; return if optional { TY_UNDEFINED } else { TY_ANY } }
     }
-    base = c.demand(p, base, n)
-    if base == TY_UNKNOWN {
-        if n.children[0].kind == .Identifier { c.error(p, n.children[0], 18046, "'${n.children[0].text}' is of type 'unknown'.") }
-        else { c.error(p, n.children[0], 2571, "Object is of type 'unknown'.") }
-        return TY_ANY
-    }
-    let value = if n.kind == .Element {
-        let index = c.expression(p, n.children[1])
-        if c.pool.kind(index) == .Symbol {
-            // Members declared as `[key]` are named by the source text of the key.
-            let name = if entity_name(n.children[1]) is .Some(key) { c.pool.intern("[$key]") } else { NO_NAME }
-            c.pool.property(base, name, c.strict) ?? TY_ANY
-        } else if c.pool.indexed(base, index, c.strict) is .Some(found) { found }
-        else {
-            if c.pool.kind(base) == .Tuple && c.pool.kind(index) == .NumberLiteral {
-                c.error(p, n.children[1], 2493, "Tuple type '${c.show(base)}' of length '${c.pool.arity(base)}' has no element at index '${c.pool.text(c.pool.get(index).name)}'.")
-            } else if c.strict && base != TY_ANY {
-                c.error(p, n, 7053, "Element implicitly has an 'any' type because expression of type '${c.show(index)}' can't be used to index type '${c.show(base)}'.")
-            }
-            TY_ANY
-        }
-    } else { c.read_property(p, n, base) }
-    if optional && nullish { return c.pool.either(value, TY_UNDEFINED) }
+    if base == TY_UNKNOWN { c.unknown_operand(p, n.children[0]); if n.kind == .Element { c.evaluate(p, n.children[1]) }; return TY_ANY }
+    let value = if n.kind == .Element { c.element_access(p, n, base) } else { c.read_property(p, n, base) }
+    // A check on `a.b` is remembered under that path.
+    if !c.facts.is_empty() && c.path_of(p, n) is .Some(path) && c.fact(path.key, path.name) is .Some(known) { value = known }
+    if (optional || stops) && nullish { return c.pool.either(value, TY_UNDEFINED) }
     value
 }
 
+// Whether the value at the end of a chain is itself nullish, apart from the
+// undefined the chain gives when it stops early.
+priv fn Checker.chain_value_nullish(mut c: Checker, p: Program, n: Node) -> bool {
+    if n.kind != .Member { return false }
+    c.quiet = c.quiet + 1
+    let base = c.pool.non_nullable(c.expression(p, n.children[0]))
+    let value = c.property(p, base, c.pool.intern(n.text)) ?? TY_ANY
+    c.quiet = c.quiet - 1
+    c.pool.has_kind(value, .Null) || c.pool.has_kind(value, .Undefined)
+}
+
+priv fn Checker.element_access(mut c: Checker, p: Program, n: Node, base: TyId) -> TyId {
+    let index = c.expression(p, n.children[1])
+    let key = c.pool.settled(index)
+    if base == TY_ANY { return TY_ANY }
+    if c.pool.base(key) is .Symbol && c.pool.kind(key) != .UniqueSymbol {
+        // Members declared as `[key]` are named by the source text of the key.
+        if entity_name(n.children[1]) is .Some(name) && c.property(p, base, c.pool.intern("[$name]")) is .Some(found) { return found }
+    }
+    if c.pool.get(key).generic && c.pool.get(key).open { return c.indexed(p, base, key) ?? TY_ANY }
+    let object = if c.pool.kind(base) == .Variable && !c.pool.get(key).open { c.apparent(p, base) } else { base }
+    let outside = c.pool.kind(object) == .Tuple && c.pool.kind(key) == .NumberLiteral && numeric_key(c.pool.text(c.pool.get(key).name)) && c.tuple_element(p, object, std.num.parse_u64(c.pool.text(c.pool.get(key).name)) ?? 0).is_none()
+    if !outside && c.indexed(p, object, key) is .Some(found) { return found }
+    // Any string may be a member an object literal does not have.
+    if c.pool.kind(object) == .Object && c.pool.get(object).target.is_none() && c.pool.get(object).node == 0 && !c.pool.get(object).lazy && c.pool.kind(key) is .String | .Number {
+        let all = ty(.Union)
+        for i in 0..c.pool.get(object).fields.len() { c.pool.include(mut all, c.force(p, c.pool.field_type(object, i))) }
+        c.pool.include(mut all, TY_UNDEFINED)
+        return c.pool.collapse(move all)
+    }
+    if c.quiet > 0 { return TY_ANY }
+    if c.pool.kind(object) == .Tuple && c.pool.kind(key) == .NumberLiteral {
+        c.error(p, n.children[1], 2493, "Tuple type '${c.show(object)}' of length '${c.pool.arity(object)}' has no element at index '${c.pool.text(c.pool.get(key).name)}'.")
+    } else if c.pool.is_nullish(key) || c.pool.kind(key).object_like() {
+        c.error(p, n.children[1], 2538, "Type '${c.show(key)}' cannot be used as an index type.")
+    } else if c.implicit && c.pool.kind(object) != .Never {
+        c.error(p, n, 7053, "Element implicitly has an 'any' type because expression of type '${c.show(key)}' can't be used to index type '${c.show(object)}'.")
+    }
+    TY_ANY
+}
+
+priv fn Checker.within(mut c: Checker, p: Program, field: FieldData, through_this: bool) -> bool {
+    for i in 0..c.receivers.len() {
+        let target = c.pool.get(c.receivers[i]).target
+        if owner_id(target) == field.owner { return true }
+        if field.flags.visibility == .Protected {
+            if through_this { return true }
+            if target is .Some(key) && c.extends_owner(p, key, field.owner) { return true }
+        }
+    }
+    false
+}
+
+fn Checker.extends_owner(mut c: Checker, p: Program, key: SymbolRef, owner: u64) -> bool {
+    let current = key
+    for _ in 0..32 {
+        if owner_id(.Some(current)) == owner { return true }
+        let next: Option<SymbolRef> = .None
+        for site in p.bindings.symbol(current).sites {
+            if site.kind == .Class && p.decl(site).child(.Heritage) is .Some(base) && !base.text.is_empty() { next = p.type_key(base) }
+        }
+        let .Some(parent) = next else { return false }
+        current = parent
+    }
+    false
+}
+
 fn Checker.read_property(mut c: Checker, p: Program, n: Node, base: TyId) -> TyId {
+    if base == TY_ANY { return TY_ANY }
     let name = c.pool.intern(n.text)
     let kind = c.pool.kind(base)
-    if kind == .Module && c.pool.get(base).target is .Some(key) {
-        if c.module_property(p, key, n.text) is .Some(found) { return found }
+    if kind == .Module && c.pool.get(base).target == .Some(GLOBAL_OBJECT) {
+        return if p.bindings.own(0, n.text) is .Some(key) && p.bindings.symbol(key).value { c.value(p, p.follow(key)) } else { TY_ANY }
     }
-    if kind == .Class && c.pool.get(base).target is .Some(key) {
-        let static_members = ty(.Object)
-        for site in p.bindings.symbol(key).sites {
-            let decl = p.decl(site)
-            if decl.kind == .Class { c.fill_object(p, decl, mut static_members, true) }
-        }
-        let statics = c.pool.alloc(move static_members)
-        if c.pool.property(statics, name, c.strict) is .Some(found) { return found }
-    }
-    if c.pool.get(base).field(name) is .Some(field) && field.flags.visibility != .Public {
-        let inside = !c.receivers.is_empty() && (owner_id(c.pool.get(c.receivers[c.receivers.len() - 1]).target) == field.owner ||
-            (field.flags.visibility == .Protected && n.children[0].kind is .This | .Super))
-        if !inside {
+    if c.find_field(p, base, name) is .Some(field) {
+        if field.flags.visibility != .Public && !c.within(p, field, n.children[0].kind is .This | .Super) {
             if field.flags.visibility == .Private {
                 c.error(p, n, 2341, "Property '${n.text}' is private and only accessible within class '${c.show(base)}'.")
             } else {
                 c.error(p, n, 2445, "Property '${n.text}' is protected and only accessible within class '${c.show(base)}' and its subclasses.")
             }
         }
+        if c.initializing.is_some() && c.quiet == 0 { c.check_member_order(p, n, base, field) }
+        return if field.flags.optional && c.nulls { c.pool.either(field.ty, TY_UNDEFINED) } else { field.ty }
     }
-    if c.pool.property(base, name, c.strict) is .Some(field) { return field }
-    // A namespace merged with the class, function or enum exports the rest.
-    if kind is .Class | .Function | .Enum && c.pool.get(base).target is .Some(key) {
-        if c.module_property(p, key, n.text) is .Some(found) { return found }
-    }
-    if c.pool.builtin_property(base, n.text) is .Some(method) { return method }
+    if c.index_for(p, base, name) is .Some(field) { return field.ty }
+    if kind == .Never { c.error(p, n, 2339, "Property '${n.text}' does not exist on type 'never'."); return TY_ANY }
+    if c.pool.kind(c.apparent(p, base)) == .Any { return TY_ANY }
     c.no_property(p, n, base, name)
     TY_ANY
-}
-
-fn TyPool.function_of(mut pool: TyPool, result: TyId, params: Vec<TyId>, required: u64) -> TyId {
-    pool.generic_function(result, params, required, [])
-}
-
-// The parts after the result are the signature's generic slots.
-fn TyPool.generic_function(mut pool: TyPool, result: TyId, params: Vec<TyId>, required: u64, slots: Vec<TyId>) -> TyId {
-    let sig = TyData { kind: .Function, parts: [result] }
-    for slot in slots { sig.parts.push(slot) }
-    for i in 0..params.len() {
-        sig.fields.push(FieldData { name: pool.intern("arg$i"), ty: params[i], flags: Modifiers { optional: i >= required } })
-    }
-    pool.alloc(move sig)
-}
-
-fn TyPool.variadic_function(mut pool: TyPool, result: TyId, param: TyId) -> TyId {
-    let rest = FieldData { name: pool.intern("arg0"), ty: pool.unary(.Array, param), flags: Modifiers { optional: true, rest: true } }
-    pool.alloc(TyData { kind: .Function, parts: [result], fields: [rest] })
-}
-
-fn TyPool.global_value(mut pool: TyPool, name: str) -> Option<TyId> {
-    match name {
-        "NaN" | "Infinity" => .Some(TY_NUMBER),
-        "parseInt" | "parseFloat" => .Some(pool.function_of(TY_NUMBER, [TY_STRING, TY_NUMBER], 1)),
-        "isNaN" | "isFinite" => .Some(pool.function_of(TY_BOOLEAN, [TY_NUMBER], 1)),
-        "String" => .Some(pool.function_of(TY_STRING, [TY_ANY], 0)),
-        "Number" => .Some(pool.function_of(TY_NUMBER, [TY_ANY], 0)),
-        "Boolean" => .Some(pool.function_of(TY_BOOLEAN, [TY_ANY], 0)),
-        "BigInt" => .Some(pool.function_of(TY_BIGINT, [TY_ANY], 1)),
-        "Symbol" => .Some(pool.function_of(TY_SYMBOL, [TY_STRING], 0)),
-        "Date" | "Error" | "RegExp" | "URL" | "TypeError" | "RangeError" | "Map" | "Set" =>
-            .Some(pool.variadic_function(pool.object(name), TY_ANY)),
-        "Math" | "JSON" | "console" | "Object" | "Array" | "Promise" | "Reflect" =>
-            .Some(pool.object(name)),
-        "globalThis" | "document" | "window" | "fetch" | "setTimeout" | "clearTimeout" | "setInterval" |
-        "clearInterval" | "queueMicrotask" | "import" | "arguments" | "eval" => .Some(TY_ANY),
-        _ => .None,
-    }
-}
-
-fn TyPool.builtin_property(mut pool: TyPool, t: TyId, name: str) -> Option<TyId> {
-    if pool.kind(t) == .Function && pool.result(t) == TY_SYMBOL {
-        if name == "for" || name == "keyFor" { return .Some(TY_ANY) }
-        if name is "iterator" | "asyncIterator" | "hasInstance" | "toPrimitive" | "toStringTag" | "species" | "dispose" | "asyncDispose" |
-            "match" | "matchAll" | "replace" | "search" | "split" | "isConcatSpreadable" | "unscopables" { return .Some(TY_SYMBOL) }
-    }
-    if name == "toString" || name == "toLocaleString" { return .Some(pool.function_of(TY_STRING, [TY_NUMBER], 0)) }
-    if name == "valueOf" { return .Some(pool.function_of(pool.widen(t), [], 0)) }
-    let base = pool.base(t)
-    let kind = pool.kind(t)
-    let readonly = pool.get(t).readonly
-    if base == .String {
-        return match name {
-            "toUpperCase" | "toLowerCase" | "trim" | "trimStart" | "trimEnd" => .Some(pool.function_of(TY_STRING, [], 0)),
-            "slice" | "substring" | "substr" | "charAt" => .Some(pool.function_of(TY_STRING, [TY_NUMBER, TY_NUMBER], 0)),
-            "includes" | "startsWith" | "endsWith" => .Some(pool.function_of(TY_BOOLEAN, [TY_STRING, TY_NUMBER], 1)),
-            "indexOf" | "lastIndexOf" => .Some(pool.function_of(TY_NUMBER, [TY_STRING, TY_NUMBER], 1)),
-            "split" => .Some(pool.function_of(pool.unary(.Array, TY_STRING), [TY_ANY, TY_NUMBER], 0)),
-            "replace" | "replaceAll" | "padStart" | "padEnd" | "repeat" | "concat" => .Some(pool.variadic_function(TY_STRING, TY_ANY)),
-            _ => .None,
-        }
-    }
-    if base == .Number && (name == "toFixed" || name == "toPrecision" || name == "toExponential") {
-        return .Some(pool.function_of(TY_STRING, [TY_NUMBER], 0))
-    }
-    if kind is .Array | .Tuple {
-        let element = pool.element(t)
-        return match name {
-            "map" | "filter" | "forEach" | "find" | "every" | "some" => {
-                let variable = pool.variable("U")
-                let callback = pool.function_of(if name == "map" { variable } else { TY_ANY },
-                    [element, TY_NUMBER, t], 3)
-                let out = match name {
-                    "map" => pool.unary(.Array, variable), "filter" => t,
-                    "forEach" => TY_VOID, "find" => pool.either(element, TY_UNDEFINED), _ => TY_BOOLEAN,
-                }
-                .Some(if name == "map" { pool.generic_function(out, [callback], 1, [variable]) } else { pool.function_of(out, [callback], 1) })
-            },
-            "join" => .Some(pool.function_of(TY_STRING, [TY_STRING], 0)),
-            "includes" => .Some(pool.function_of(TY_BOOLEAN, [element, TY_NUMBER], 1)),
-            "indexOf" => .Some(pool.function_of(TY_NUMBER, [element, TY_NUMBER], 1)),
-            "slice" => .Some(pool.function_of(t, [TY_NUMBER, TY_NUMBER], 0)),
-            "push" | "unshift" if !readonly => .Some(pool.variadic_function(TY_NUMBER, element)),
-            "pop" | "shift" if !readonly => .Some(pool.function_of(pool.either(element, TY_UNDEFINED), [], 0)),
-            "concat" | "reverse" | "sort" | "flat" => .Some(pool.variadic_function(t, TY_ANY)),
-            "reduce" => {
-                let callback = pool.function_of(element, [element, element, TY_NUMBER, t], 4)
-                .Some(pool.function_of(element, [callback, element], 1))
-            },
-            "flatMap" | "splice" => .Some(TY_ANY),
-            _ => .None,
-        }
-    }
-    let owner = pool.text(pool.get(t).name).to_owned()
-    if owner == "Math" {
-        if name == "PI" || name == "E" { return .Some(TY_NUMBER) }
-        return .Some(pool.variadic_function(TY_NUMBER, TY_NUMBER))
-    }
-    if owner == "console" { return .Some(pool.variadic_function(TY_VOID, TY_ANY)) }
-    if owner == "JSON" && name == "stringify" { return .Some(pool.variadic_function(TY_STRING, TY_ANY)) }
-    if owner == "Promise" && name == "resolve" {
-        let slot = pool.variable("T")
-        return .Some(pool.generic_function(pool.unary(.Promise, slot), [slot], 0, [slot]))
-    }
-    if owner == "Date" {
-        if name == "toISOString" { return .Some(pool.function_of(TY_STRING, [], 0)) }
-        return .Some(pool.variadic_function(TY_NUMBER, TY_ANY))
-    }
-    if owner == "Error" && (name == "message" || name == "name") { return .Some(TY_STRING) }
-    if owner == "Object" && name == "keys" { return .Some(pool.function_of(pool.unary(.Array, TY_STRING), [TY_ANY], 1)) }
-    if owner == "Object" || owner == "Array" || owner == "JSON" || owner == "Promise" ||
-        kind == .Promise || owner == "RegExp" || owner == "Map" || owner == "Set" { return .Some(TY_ANY) }
-    .None
 }

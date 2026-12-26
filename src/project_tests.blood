@@ -39,9 +39,9 @@ test "resolver loads aliased imports and reexports outside the include set once,
         let opt = load_config("app", mut errors)
         let p = load_program(move opt, mut stats, mut errors)
         assert errors.is_empty()
-        assert p.files.len() == 3
-        assert p.files[2].dependencies.get_cloned_str("../src/main") == .Some(0)
-        let key = p.bindings.lookup(p.files[0].tree.scope_id, "Item") ?? SymbolRef { scope_id: 0, index: 0 }
+        assert p.files.len() == 4
+        assert p.files[3].dependencies.get_cloned_str("../src/main") == .Some(1)
+        let key = p.bindings.lookup(p.files[1].tree.scope_id, "Item") ?? SymbolRef { scope_id: 0, index: 0 }
         let origin = p.bindings.symbol(p.follow(key))
         assert origin.name == "Box"
         assert p.decl(origin.sites[0]).kind == .Interface
@@ -92,7 +92,7 @@ test "star-reexport cycles terminate without masking later exports" {
         let stats = Stats {}
         let program = load_program(Options { files: ["main.ts"] }, mut stats, mut errors)
         check_program(program, mut stats, mut errors)
-        assert program.files.len() == 4
+        assert program.files.len() == 5
         assert errors.len() == 1
         assert errors[0].code == 2305
         assert errors[0].message.contains("missing")

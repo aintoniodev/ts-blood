@@ -1,0 +1,240 @@
+namespace tsblood
+
+// Written types are resolved silently, wherever and as often as needed. This
+// walk visits each one once, in the file it is in, and reports what is wrong.
+fn Checker.check_type(mut c: Checker, p: Program, n: Node) {
+    if c.quiet > 0 { return }
+    match n.kind {
+        .Reference | .Heritage | .Implements => c.check_reference(p, n),
+        .TypeQuery => {
+            let _ = c.query(p, n)
+            if n.child(.TypeArguments) is .Some(args) { for arg in args.children { c.check_type(p, arg) } }
+        },
+        .FunctionType | .ConstructorType => c.check_signature(p, n),
+        .ObjectType => { for member in n.children { c.check_member(p, member) } },
+        .IndexedAccess => {
+            c.check_type(p, n.children[0])
+            c.check_type(p, n.children[1])
+            c.check_indexed(p, n)
+        },
+        .MappedType => {
+            let before = c.errors.len()
+            for child in n.children { c.check_type(p, child) }
+            if c.errors.len() == before {
+                let keys = c.apparent(p, c.type_of(p, n.children[0]))
+                let all = c.pool.alloc(TyData { kind: .Union, parts: [TY_STRING, TY_NUMBER, TY_SYMBOL] })
+                if !c.assignable(p, keys, all) { c.error(p, n.children[0], 2322, "Type '${c.show(keys)}' is not assignable to type 'string | number | symbol'.") }
+            }
+            if !n.has(.Annotation) && c.implicit { c.error(p, n, 7039, "Mapped object type implicitly has an 'any' template type.") }
+        },
+        .Infer => {
+            for child in n.children { c.check_type(p, child) }
+            let id = n.scope_id
+            while id != 0 && p.bindings.scopes[id].kind != .ConditionalType { id = p.bindings.scopes[id].parent }
+            if id == 0 { c.error(p, n, 1338, "'infer' declarations are only permitted in the 'extends' clause of a conditional type.") }
+        },
+        .ImportType => c.check_import_type(p, n),
+        .LiteralType | .TemplateText => {},
+        .ConditionalType => {
+            c.check_type(p, n.children[0])
+            c.check_type(p, n.children[1])
+            // Where T extends U holds, T is known to be a U as well.
+            let checked = c.type_of(p, n.children[0])
+            let limit = c.type_of(p, n.children[1])
+            c.implied.push(TypePair { left: checked, right: limit })
+            c.check_type(p, n.children[2])
+            c.implied.truncate(c.implied.len() - 1)
+            c.check_type(p, n.children[3])
+        },
+        _ => { for child in n.children { c.check_type(p, child) } },
+    }
+}
+
+fn Checker.with_implied(mut c: Checker, p: Program, t: TyId) -> TyId {
+    if c.implied.is_empty() { return t }
+    let result = t
+    for i in 0..c.implied.len() {
+        let known = c.implied[i]
+        if known.right == TY_ANY || known.right == TY_UNKNOWN { continue }
+        if t == known.left { result = c.pool.intersect(result, known.right) }
+        else if c.pool.kind(known.left) == .Variable && c.pool.get(known.left).target is .Some(key) {
+            let narrow = c.pool.intersect(known.left, known.right)
+            let mapping = c.mapping([Substitution { key, value: narrow }])
+            result = c.substitute(p, result, mapping)
+        }
+    }
+    result
+}
+
+priv fn Checker.check_import_type(mut c: Checker, p: Program, n: Node) {
+    if p.dependency(p.file_of(n), n.text).is_none() && p.bindings.ambient_module(n.text).is_none() { c.missing_module(p, n, n.text); return }
+    if n.children.is_empty() { return }
+    let member = n.children[0]
+    if member.child(.TypeArguments) is .Some(args) { for arg in args.children { c.check_type(p, arg) } }
+    let first = member.text.split(".")[0].clone()
+    if module_member(p.files, p.bindings, p.file_of(n), n.text, first, ALIAS_BUDGET).is_none() { c.error(p, member, 2694, "Namespace '\"${n.text}\"' has no exported member '$first'.") }
+}
+
+priv fn Checker.check_indexed(mut c: Checker, p: Program, n: Node) {
+    let object = c.with_implied(p, c.force(p, c.type_of(p, n.children[0])))
+    let key = c.with_implied(p, c.force(p, c.type_of(p, n.children[1])))
+    if object == TY_ANY || key == TY_ANY || c.overflowed() { return }
+    if !c.pool.get(object).open && !c.pool.get(key).open {
+        if c.indexed(p, object, key).is_some() { return }
+        if c.pool.kind(object) == .Tuple && c.pool.kind(key) == .NumberLiteral {
+            c.error(p, n.children[1], 2493, "Tuple type '${c.show(object)}' of length '${c.pool.arity(object)}' has no element at index '${c.show(key)}'.")
+        } else if c.key_name(key) is .Some(name) { c.error(p, n.children[1], 2339, "Property '${c.pool.text(name)}' does not exist on type '${c.show(object)}'.") }
+        else if c.pool.kind(key) is .String | .Number | .Symbol { c.error(p, n, 2537, "Type '${c.show(object)}' has no matching index signature for type '${c.show(key)}'.") }
+        else if c.pool.kind(key) == .Union {
+            for i in 0..c.pool.arity(key) {
+                let part = c.pool.part(key, i)
+                if c.indexed(p, object, part).is_none() && c.key_name(part) is .Some(name) { c.error(p, n.children[1], 2339, "Property '${c.pool.text(name)}' does not exist on type '${c.show(object)}'."); return }
+            }
+        } else { c.error(p, n.children[1], 2538, "Type '${c.show(key)}' cannot be used as an index type.") }
+        return
+    }
+    if c.assignable(p, key, c.keys_of(p, object)) { return }
+    let whole = c.apparent(p, object)
+    let index = c.apparent(p, key)
+    if whole == TY_ANY || index == TY_ANY || c.pool.kind(whole) == .Never { return }
+    if whole != TY_UNKNOWN && index != TY_UNKNOWN && !c.pool.get(key).open && c.indexed(p, whole, index).is_some() { return }
+    if c.pool.get(key).open && !c.pool.get(object).open && index != TY_UNKNOWN && c.indexed(p, whole, index).is_some() { return }
+    if c.pool.base(index) == .Number && c.pool.kind(whole) is .Array | .Tuple { return }
+    c.error(p, n, 2536, "Type '${c.show(key)}' cannot be used to index type '${c.show(object)}'.")
+}
+
+// Explain why a qualified type name did not resolve.
+fn Checker.unresolved_type(mut c: Checker, p: Program, n: Node) {
+    let parts = n.text.split(".")
+    if parts.len() == 1 { c.unknown_name(p, n); return }
+    let .Some(head) = p.entity(n, parts[0]) else {
+        c.error(p, n, 2503, "Cannot find namespace '${parts[0]}'.")
+        return
+    }
+    let path = parts[0].clone()
+    for i in 1..parts.len() {
+        if p.bindings.opaque(p.files, head) { return }
+        let owner = move path
+        path = "$owner.${parts[i]}"
+        let .Some(next) = p.entity(n, path) else {
+            if i == 1 && p.bindings.symbol(head).namespace_exports.is_none() && !p.bindings.symbol(head).alias && p.bindings.symbol(head).sites[0].kind != .Enum {
+                if p.bindings.symbol(head).type_name { c.error(p, n, 2702, "'$owner' only refers to a type, but is being used as a namespace here.") }
+                else { c.error(p, n, 2503, "Cannot find namespace '$owner'.") }
+                return
+            }
+            c.error(p, n, 2694, "Namespace '$owner' has no exported member '${parts[i]}'.")
+            return
+        }
+        head = next
+    }
+}
+
+priv fn Checker.check_reference(mut c: Checker, p: Program, n: Node) {
+    let given = 0u64
+    if n.child(.TypeArguments) is .Some(args) {
+        given = args.children.len()
+        for arg in args.children { c.check_type(p, arg) }
+    }
+    if n.text.is_empty() || primitive(n.text).is_some() || n.text == "this" { return }
+    if n.text == "intrinsic" && p.files[p.file_of(n)].declaration { return }
+    let .Some(key) = p.type_key(n) else { c.unresolved_type(p, n); return }
+    let symbol = p.bindings.symbol(key)
+    if !symbol.type_name {
+        if symbol.alias && p.bindings.opaque(p.files, key) { return }
+        c.error(p, n, 2749, "'${n.text}' refers to a value, but is being used as a type here. Did you mean 'typeof ${n.text}'?")
+        return
+    }
+    if symbol.alias { return }
+    let kind = symbol.sites[0].kind
+    if symbol.sites.len() == 1 && kind == .Namespace { c.error(p, n, 2709, "Cannot use namespace '${n.text}' as a type."); return }
+    let params: Vec<SymbolRef> = []
+    let required = 0u64
+    if p.generic_decl(key) is .Some(decl) && decl.child(.TypeParameters) is .Some(list) {
+        for param in list.children {
+            params.push(p.bindings.parameter_key(param.scope_id, param.text))
+            if !param.has(.DefaultType) { required = params.len() }
+        }
+    }
+    if params.is_empty() && given > 0 { c.error(p, n, 2315, "Type '${n.text}' is not generic."); return }
+    if given < required || given > params.len() {
+        if required == params.len() { c.error(p, n, 2314, "Generic type '${n.text}' requires ${params.len()} type argument(s).") }
+        else { c.error(p, n, 2707, "Generic type '${n.text}' requires between $required and ${params.len()} type arguments.") }
+        return
+    }
+    if n.child(.TypeArguments) is .Some(args) {
+        let values = c.arguments(p, n)
+        let env: Vec<Substitution> = []
+        for i in 0..given { env.push(Substitution { key: params[i], value: values[i] }) }
+        let mapping = c.mapping(env)
+        for i in 0..given {
+            let decl = p.decl(p.bindings.symbol(params[i]).sites[0])
+            if !decl.has(.Constraint) { continue }
+            let slot = c.pool.variable(params[i], decl.text)
+            let bound = c.substitute(p, c.constraint_of(p, slot), mapping)
+            if !c.assignable(p, c.with_implied(p, values[i]), bound) && !c.overflowed() {
+                c.error(p, args.children[i], 2344, "Type '${c.show(values[i])}' does not satisfy the constraint '${c.show(bound)}'.")
+                return
+            }
+        }
+    }
+    if kind == .Alias && c.barrier == c.env.len() { let _ = c.type_of(p, n) }
+}
+
+fn Checker.check_parameter(mut c: Checker, p: Program, param: Node) {
+    for child in param.children { c.check_type(p, child) }
+    if param.child(.Constraint) is .Some(bound) && bound.children[0].kind == .Reference && bound.children[0].text == param.text {
+        c.error(p, bound.children[0], 2313, "Type parameter '${param.text}' has a circular constraint.")
+        return
+    }
+    if param.child(.Constraint) is .Some(bound) && param.child(.DefaultType) is .Some(fallback) {
+        let limit = c.type_of(p, bound)
+        let value = c.type_of(p, fallback)
+        if !c.assignable(p, value, limit) { c.error(p, fallback.children[0], 2344, "Type '${c.show(value)}' does not satisfy the constraint '${c.show(limit)}'.") }
+    }
+}
+
+// The types a signature is written with. Its body is checked on its own.
+fn Checker.check_signature(mut c: Checker, p: Program, n: Node) {
+    if c.quiet > 0 { return }
+    if n.child(.TypeParameters) is .Some(params) { for param in params.children { c.check_parameter(p, param) } }
+    let bodiless = !n.has(.Block) && n.kind != .Arrow
+    if n.child(.Parameters) is .Some(params) {
+        for param in params.children {
+            if param.child(.Annotation) is .Some(written) {
+                c.check_type(p, written)
+                if param.flags.rest {
+                    let whole = c.apparent(p, c.with_implied(p, c.type_of(p, written)))
+                    if !(c.pool.kind(whole) is .Array | .Tuple | .Any | .Union) { c.error(p, param, 2370, "A rest parameter must be of an array type.") }
+                }
+            } else if bodiless && c.implicit && !param.has(.Initializer) && param.text != "this" {
+                let code = if param.flags.rest { 7019u64 } else { 7006u64 }
+                if !param.text.is_empty() { c.error(p, param, code, if code == 7019 { "Rest parameter '${param.text}' implicitly has an 'any[]' type." } else { "Parameter '${param.text}' implicitly has an 'any' type." }) }
+            }
+        }
+    }
+    if n.child(.Annotation) is .Some(written) { c.check_type(p, written); if n.flags.is_async && !n.flags.generator { c.check_async_result(p, n, written) } }
+    else if bodiless && c.implicit && !n.flags.setter && n.kind != .Constructor && !(n.kind is .FunctionType | .ConstructorType) {
+        if n.text.is_empty() { c.error(p, n, 7020, "Call signature, which lacks return-type annotation, implicitly has an 'any' return type.") }
+        else { c.error(p, n, 7010, "'${n.text}', which lacks return-type annotation, implicitly has an 'any' return type.") }
+    }
+}
+
+priv fn Checker.check_async_result(mut c: Checker, p: Program, n: Node, written: Node) {
+    let result = c.force(p, c.type_of(p, written))
+    if result == TY_ANY || c.globals.promise.is_none() || c.pool.get(result).target == c.globals.promise { return }
+    c.error(p, written.children[0], 1064, "The return type of an async function or method must be the global Promise<T> type. Did you mean to write 'Promise<${c.show(c.awaited(p, result))}>'?")
+}
+
+// A member of an interface, object type or class, apart from its body.
+fn Checker.check_member(mut c: Checker, p: Program, member: Node) {
+    if c.quiet > 0 { return }
+    if member.kind == .Method { c.check_signature(p, member); return }
+    if member.kind == .IndexSignature {
+        for child in member.children { if child.child(.Annotation) is .Some(written) { c.check_type(p, written) } }
+        if member.child(.Annotation) is .Some(written) { c.check_type(p, written) }
+        else { c.error(p, member, 1021, "An index signature must have a type annotation.") }
+        return
+    }
+    if member.child(.Annotation) is .Some(written) { c.check_type(p, written) }
+    else if c.implicit && member.kind == .Property && !member.has(.Initializer) && !member.flags.computed && member.flags.ambient { c.error(p, member, 7008, "Member '${member.text}' implicitly has an 'any' type.") }
+}

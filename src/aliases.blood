@@ -107,8 +107,11 @@ fn member_symbol(files: Vec<SourceFile>, b: Bindings, key: SymbolRef, name: str,
 fn resolve_entity(files: Vec<SourceFile>, b: Bindings, scope_id: u64, text: str, budget: u64) -> Option<SymbolRef> {
     if budget == 0 { return .None }
     let parts = text.split(".")
-    let key = b.settle(files, b.lookup(scope_id, parts[0])?, budget - 1)
-    for i in 1..parts.len() {
+    // `globalThis.X` is X as seen from the global scope.
+    let global = parts.len() > 1 && parts[0] == "globalThis"
+    let first = if global { b.own(0, parts[1]) } else { b.lookup(scope_id, parts[0]) }
+    let key = b.settle(files, first?, budget - 1)
+    for i in (if global { 2u64 } else { 1u64 })..parts.len() {
         key = b.settle(files, member_symbol(files, b, key, parts[i], budget - 1)?, budget - 1)
     }
     .Some(key)

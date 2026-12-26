@@ -1,0 +1,117 @@
+namespace tsblood
+
+// The declarations of the language and its host live in the `lib.*.d.ts` files
+// of a TypeScript installation. Version 7 keeps them in the package of the
+// native compiler, next to the `typescript` one.
+priv fn installed_libs(modules: str) -> Option<str> needs { std.sys.Fs } {
+    let places: Vec<str> = [join_path(modules, "typescript")]
+    let real = std.sys.Fs.resolve(places[0]) ?? places[0].clone()
+    places.push(parent_dir(real))
+    places.push(modules.clone())
+    for place in places {
+        let direct = join_path(place, "lib")
+        if file_exists(join_path(direct, "lib.es5.d.ts")) { return .Some(move direct) }
+        let scope = join_path(place, "@typescript")
+        let entries = std.sys.Fs.list(scope) ?? []
+        for entry in entries {
+            if !entry.name.starts_with("typescript-") { continue }
+            let native = join_path(scope, "${entry.name}/lib")
+            if file_exists(join_path(native, "lib.es5.d.ts")) { return .Some(move native) }
+        }
+    }
+    .None
+}
+
+// An explicit directory wins, then the project's own TypeScript, then the one
+// installed around this compiler.
+fn library_dir(opt: Options) -> Option<str> needs { std.sys.Fs } {
+    if !opt.lib_dir.is_empty() && file_exists(join_path(opt.lib_dir, "lib.es5.d.ts")) { return .Some(opt.lib_dir.clone()) }
+    for start in [opt.base.clone(), opt.home.clone()] {
+        if start.is_empty() { continue }
+        let dir = std.sys.Fs.resolve(start) ?? start.clone()
+        while true {
+            if installed_libs(join_path(dir, "node_modules")) is .Some(found) { return .Some(move found) }
+            let up = parent_dir(dir)
+            if up == dir || up == "." { break }
+            dir = move up
+        }
+    }
+    .None
+}
+
+// The file a `lib` entry stands for. Some features kept the name they had
+// before they became part of a yearly edition.
+fn library_file(dir: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let lower = case_name("Lowercase", name.trim())
+    if lower == "es6" { lower = "es2015" } else if lower == "es7" { lower = "es2016" }
+    else if lower == "esnext.regexp" { lower = "es2024.regexp" }
+    let path = join_path(dir, "lib.$lower.d.ts")
+    if file_exists(path) { return .Some(move path) }
+    if !lower.starts_with("esnext.") { return .None }
+    let feature = copy_range(lower, 7, lower.len())
+    let year = 2026u64
+    while year >= 2018 {
+        path = join_path(dir, "lib.es$year.$feature.d.ts")
+        if file_exists(path) { return .Some(move path) }
+        year = year - 1
+    }
+    .None
+}
+
+priv fn default_library(dir: str, target: str) -> str needs { std.sys.Fs } {
+    let name = match target {
+        "es3" | "es5" => "lib.d.ts",
+        "es6" | "es2015" => "lib.es6.d.ts",
+        _ => "lib.$target.full.d.ts",
+    }
+    let path = join_path(dir, name)
+    if file_exists(path) { return move path }
+    // An installation older than the target has no file of its own for it.
+    join_path(dir, "lib.esnext.full.d.ts")
+}
+
+// References stand before any declaration, so the start of a file has them all.
+priv fn library_references(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let head = std.bytes.Bytes.new()
+    let file = try { std.sys.Fs.open(path, .Read)? } catch { std.sys.IoError { .. } => return [] }
+    let _ = std.sys.Fs.read_at(file, 0, 4096, mut head) ?? 0
+    std.sys.Fs.close(move file) ?? {}
+    let names: Vec<str> = []
+    let text = head.to_str() ?? ""
+    for line in text.split("\n") {
+        if !line.starts_with("/// <reference lib=\"") { continue }
+        let rest = copy_range(line, 20, line.len())
+        names.push(copy_range(rest, 0, rest.find("\"") ?? rest.len()))
+    }
+    move names
+}
+
+// Every library file the options ask for, each one once and after the files it
+// refers to. The largest is read by one thread while the others share the rest,
+// so it goes first.
+fn library_files(opt: Options, dir: str, mut errors: Vec<Diagnostic>) -> Vec<str> needs { std.sys.Fs } {
+    let roots: Vec<str> = []
+    if !opt.lib_given { roots.push(default_library(dir, opt.target)) }
+    for name in opt.lib {
+        if library_file(dir, name) is .Some(path) { roots.push(move path) }
+        else { report(mut errors, "", Position {}, 6046, "Argument for '--lib' option must be the name of a bundled library, not '$name'.") }
+    }
+    let found: Vec<str> = []
+    let seen = std.Set.new<str>()
+    for root in roots { visit_library(dir, root, mut seen, mut found) }
+    let dom = join_path(dir, "lib.dom.d.ts")
+    if seen.contains(dom) {
+        let ordered: Vec<str> = [dom.clone()]
+        for path in move found { if path != dom { ordered.push(move path) } }
+        return move ordered
+    }
+    move found
+}
+
+priv fn visit_library(dir: str, path: str, mut seen: std.Set<str>, mut found: Vec<str>) needs { std.sys.Fs } {
+    if !seen.insert(path.clone()) { return }
+    for name in library_references(path) {
+        if library_file(dir, name) is .Some(next) { visit_library(dir, next, mut seen, mut found) }
+    }
+    found.push(path.clone())
+}
