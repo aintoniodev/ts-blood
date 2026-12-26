@@ -7,7 +7,9 @@ fn Checker.bind_pattern(mut c: Checker, p: Program, decl: Node, value: TyId) {
             let item = pattern.children[i]
             if item.kind == .Empty { continue }
             let name = if pattern.kind == .ArrayBinding { c.pool.intern("$i") } else { c.pool.intern(item.text) }
-            let prop = if item.flags.rest { value } else if c.pool.property(value, name, c.strict) is .Some(field) { field }
+            if item.flags.computed { c.evaluate(p, item.children[0]) }
+            let prop = if item.flags.computed || value == TY_ANY { TY_ANY }
+            else if item.flags.rest { value } else if c.pool.property(value, name, c.strict) is .Some(field) { field }
             else {
                 c.no_property(p, item, value, name)
                 TY_ANY
@@ -16,10 +18,13 @@ fn Checker.bind_pattern(mut c: Checker, p: Program, decl: Node, value: TyId) {
                 let fallback = c.expression(p, init.children[0])
                 prop = c.pool.either(c.pool.without_undefined(prop), fallback)
             }
+            for nested in item.children {
+                if nested.kind is .ObjectBinding | .ArrayBinding { c.bind_pattern(p, item, prop); break }
+            }
             if item.child(.BindingElement) is .Some(alias) {
                 c.bind_pattern(p, alias, prop)
                 c.remember(p, alias, prop)
-            } else { c.remember(p, item, prop) }
+            } else if !item.text.is_empty() && !item.flags.computed { c.remember(p, item, prop) }
         }
     }
 }
@@ -71,6 +76,7 @@ fn Checker.check_statement(mut c: Checker, p: Program, n: Node) {
         },
         .Import | .Export => c.imports(p, n),
         .VariableList => { for item in n.children { c.variable(p, item) } },
+        .ExpressionStatement if n.flags.is_default => c.export_assignment(p, n.children[0]),
         .ExpressionStatement | .Throw => { if !n.children.is_empty() { c.evaluate(p, n.children[0]) } },
         .Function => {
             let sig = c.check_function(p, n, TY_ANY)
@@ -85,6 +91,13 @@ fn Checker.check_statement(mut c: Checker, p: Program, n: Node) {
         .For | .ForIn | .ForOf | .While | .DoWhile => c.check_loop(p, n),
         .Switch => c.check_switch(p, n),
         .Label => c.check_statement(p, n.children[0]),
+        .ExportAssignment => c.export_assignment(p, n.children[0]),
+        .ImportEquals => c.import_equals(p, n),
+        .With => {
+            // Names in the body may be properties of the object, so none is checked.
+            c.error(p, n, 2410, "The 'with' statement is not supported. All symbols in a 'with' block will have type 'any'.")
+            c.evaluate(p, n.children[0])
+        },
         .Enum => {
             for item in n.children {
                 if item.child(.Initializer) is .Some(init) && init.children[0].kind != .Identifier { c.evaluate(p, init.children[0]) }
@@ -92,6 +105,12 @@ fn Checker.check_statement(mut c: Checker, p: Program, n: Node) {
         },
         _ => {},
     }
+}
+
+// An exported entity name may be a type or a namespace.
+fn Checker.export_assignment(mut c: Checker, p: Program, value: Node) {
+    if entity_name(value) is .Some(name) && p.entity(value, name).is_some() { return }
+    c.evaluate(p, value)
 }
 
 fn Checker.branch(mut c: Checker, p: Program, n: Node) {
@@ -170,19 +189,25 @@ fn Checker.check_declaration(mut c: Checker, p: Program, n: Node) {
     c.type_params(p, n, [], n, false)
     let key = p.bindings.lookup(n.scope_id, n.text)
     let resolving = c.resolving.len()
-    if resolving == 0 { c.expansion_start = c.type_count }
+    if resolving == 0 {
+        c.expansion_start = c.type_count
+        c.expansion_work = c.instantiations
+    }
     if key is .Some(sym) { c.resolving.push(sym) }
     if n.kind == .Alias {
         let _ = c.annotation(p, n)
     } else {
         let members = TyData { kind: .Object, name: c.pool.intern(n.text), target: key }
         c.fill_object(p, n, mut members, false)
+        if n.kind == .Class && key is .Some(sym) { c.merged_interfaces(p, sym, mut members) }
         let instance = c.pool.alloc(move members)
         c.check_heritage(p, n, instance)
         if n.kind == .Class {
             c.receivers.push(instance)
             for member in n.children {
-                if member.kind == .Implements {
+                for item in member.children { if item.kind == .Decorator { c.evaluate(p, item.children[0]) } }
+                if member.kind == .Decorator { c.evaluate(p, member.children[0]) }
+                else if member.kind == .Implements {
                     let contract = c.type_of(p, member)
                     if !c.pool.assignable(instance, contract, c.strict) {
                         c.error(p, n, 2420, "Class '${n.text}' incorrectly implements interface '${c.show(contract)}'.")
@@ -231,7 +256,7 @@ fn TyPool.initial_flow_type(mut pool: TyPool, declared: TyId, initializer: TyId,
 fn Checker.check_heritage(mut c: Checker, p: Program, decl: Node, instance: TyId) {
     for base in decl.children {
         if base.kind != .Heritage { continue }
-        let parent = c.type_of(p, base)
+        let parent = c.base_type(p, base)
         if c.pool.assignable(instance, parent, c.strict) { continue }
         if decl.kind == .Interface {
             c.error(p, decl, 2430, "Interface '${decl.text}' incorrectly extends interface '${c.show(parent)}'.")

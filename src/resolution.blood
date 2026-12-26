@@ -1,0 +1,358 @@
+namespace tsblood
+
+// Module resolution as `moduleResolution: bundler` and `node16`/`nodenext` do it:
+// relative files, `paths`, a package's own name, `node_modules` up the tree with
+// `exports`, and `@types`.
+
+// Reads each package.json once.
+pub struct Resolver {
+    manifests: std.Map<str, std.json.Value> = std.Map.new<str, std.json.Value>(),
+    // The working directory, looked up the first time a link has to be undone.
+    cwd: str = "",
+}
+
+fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let kind = std.sys.Fs.stat(path)?.kind
+        // stat describes the link itself; what matters is where it leads.
+        if kind == .Symlink { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.kind != .Dir } else { kind != .Dir }
+    } catch { std.sys.IoError { .. } => false }
+}
+
+fn Resolver.manifest(mut r: Resolver, dir: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let path = join_path(dir, "package.json")
+    if r.manifests.get_cloned_str(path) is .Some(known) {
+        return if known.is_object() { .Some(move known) } else { .None }
+    }
+    let parsed = if file_exists(path) { std.json.Value.parse(std.sys.Fs.read_text(path) ?? "") ?? std.json.Value.Null } else { std.json.Value.Null }
+    r.manifests.insert(move path, parsed.clone())
+    if parsed.is_object() { .Some(move parsed) } else { .None }
+}
+
+// The TypeScript sources and declarations a specifier may stand for. An
+// extension that names JavaScript output is replaced by its source's.
+priv fn typed_candidates(base: str) -> Vec<str> {
+    // `./types.cts` names the source, but a package only ships `types.d.cts`.
+    for ext in [".ts", ".mts", ".cts"] {
+        if base.ends_with(ext) && !is_declaration(base) {
+            return [base.clone(), "${copy_range(base, 0, base.len() - ext.len())}.d$ext"]
+        }
+    }
+    if is_source(base) { return [base.clone()] }
+    let swaps: Vec<(str, Vec<str>)> = [
+        (".js", [".ts", ".tsx", ".d.ts"]), (".jsx", [".tsx", ".ts", ".d.ts"]),
+        (".mjs", [".mts", ".d.mts"]), (".cjs", [".cts", ".d.cts"]),
+    ]
+    for swap in swaps {
+        if !base.ends_with(swap.0) { continue }
+        let stem = copy_range(base, 0, base.len() - swap.0.len())
+        let out: Vec<str> = []
+        for ext in swap.1 { out.push("$stem$ext") }
+        return move out
+    }
+    let out: Vec<str> = []
+    for ext in [".ts", ".tsx", ".d.ts", ".mts", ".cts", ".d.mts", ".d.cts"] { out.push("$base$ext") }
+    // `./page.html` may be described by `page.d.html.ts`.
+    let name = std.path.relative(parent_dir(base), base)
+    let at = name.find(".") ?? 0
+    if at > 0 {
+        let cut = base.len() - name.len() + at
+        out.push("${copy_range(base, 0, cut)}.d${copy_range(base, cut, base.len())}.ts")
+    }
+    move out
+}
+
+priv fn script_candidates(base: str) -> Vec<str> {
+    if javascript(base) || base.ends_with(".json") { return [base.clone()] }
+    ["$base.js", "$base.jsx"]
+}
+
+// With `scripts` set only untyped files count: JavaScript and JSON.
+fn first_file(base: str, scripts: bool) -> Option<str> needs { std.sys.Fs } {
+    let candidates = if scripts { script_candidates(base) } else { typed_candidates(base) }
+    for name in candidates { if file_exists(name) { return .Some(name.clone()) } }
+    .None
+}
+
+priv fn Resolver.file_or_directory(mut r: Resolver, base: str, scripts: bool) -> Option<str> needs { std.sys.Fs } {
+    let direct = first_file(base, scripts)
+    if direct.is_some() || !is_directory(base) { return move direct }
+    if r.manifest(base) is .Some(manifest) {
+        for key in ["types", "typings", "main"] {
+            let entry = config_field(manifest, key)
+            if entry.is_empty() { continue }
+            let target = join_path(base, entry)
+            let found = first_file(target, scripts)
+            if found.is_none() { found = first_file(join_path(target, "index"), scripts) }
+            if found.is_some() { return move found }
+        }
+    }
+    first_file(join_path(base, "index"), scripts)
+}
+
+// Follows links, unlike is_dir: packages are often linked into node_modules.
+priv fn is_directory(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.kind == .Dir } catch { std.sys.IoError { .. } => false }
+}
+
+fn node_resolution(opt: Options) -> bool {
+    let mode = if opt.module_resolution.is_empty() { opt.module_kind.clone() } else { opt.module_resolution.clone() }
+    mode.starts_with("node") && mode != "node10" && mode != "node"
+}
+
+// The nearest package.json at or above `dir`.
+priv fn Resolver.package_scope(mut r: Resolver, dir: str) -> Option<(str, std.json.Value)> needs { std.sys.Fs } {
+    let at = dir.clone()
+    while true {
+        if r.manifest(at) is .Some(manifest) { return .Some((move at, move manifest)) }
+        let parent = parent_of(at)
+        if parent == at { return .None }
+        at = move parent
+    }
+    .None
+}
+
+// One directory up. A relative path climbs past the working directory with "..".
+priv fn parent_of(dir: str) -> str {
+    if dir == "/" { return "/" }
+    if dir == "." { return ".." }
+    if dir == ".." || dir.ends_with("/..") {
+        // Without the absolute path the end is unknown; eight levels are plenty.
+        return if dir.split("/").len() >= 8 { dir.clone() } else { "$dir/.." }
+    }
+    parent_dir(dir)
+}
+
+priv fn Resolver.conditions(mut r: Resolver, opt: Options, importer: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = ["types"]
+    if node_resolution(opt) {
+        let modern = importer.ends_with(".mts") || importer.ends_with(".mjs") || (!importer.ends_with(".cts") && !importer.ends_with(".cjs") &&
+            (if r.package_scope(parent_dir(importer)) is .Some(scope) { config_field(scope.1, "type") == "module" } else { false }))
+        out.push("node")
+        out.push(if modern { "import" } else { "require" })
+    } else { out.push("import") }
+    for name in opt.conditions { out.push(name.clone()) }
+    move out
+}
+
+// `types@>=4.2` and `typesVersions` ranges, against the version implemented.
+priv fn version_matches(range: str) -> bool {
+    if range == "*" { return true }
+    if !range.starts_with(">") { return false }
+    let digits = range.replace(">", "").replace("=", "").trim().split(".")
+    (std.num.parse_u64(digits[0]) ?? 99) <= 7
+}
+
+priv fn Resolver.export_target(mut r: Resolver, root: str, target: std.json.Value, capture: str, conditions: Vec<str>, scripts: bool) -> Option<str> needs { std.sys.Fs } {
+    if target.as_str() is .Some(path) {
+        if !path.starts_with("./") { return .None }
+        return first_file(join_path(root, path.replace("*", capture)), scripts)
+    }
+    if target is .List { items } {
+        for i in 0..items.len() {
+            let found = r.export_target(root, items.get(i), capture, conditions, scripts)
+            if found.is_some() { return move found }
+        }
+    } else if target is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            let versioned = key.starts_with("types@") && version_matches(copy_range(key, 6, key.len()))
+            if key != "default" && !versioned && !conditions.contains(key) { continue }
+            let found = r.export_target(root, values.get(i), capture, conditions, scripts)
+            if found.is_some() { return move found }
+        }
+    }
+    .None
+}
+
+// Look `subpath` up in an `exports` or `imports` table: an exact key, else the
+// pattern with the longest text before its '*'.
+priv fn table_entry(table: std.json.Value, subpath: str, prefix: str) -> Option<(std.json.Value, str)> {
+    if table is .Object { keys, values } {
+        let best: Option<(std.json.Value, str)> = .None
+        let longest = 0u64
+        let has_paths = false
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            if !key.starts_with(prefix) { continue }
+            has_paths = true
+            if key == subpath { return .Some((values.get(i).clone(), "")) }
+            let star = key.find("*") ?? key.len()
+            if star == key.len() || star < longest { continue }
+            if alias_capture(key, subpath) is .Some(capture) {
+                longest = star
+                best = .Some((values.get(i).clone(), move capture))
+            }
+        }
+        if has_paths { return move best }
+    }
+    if subpath == "." { .Some((table.clone(), "")) } else { .None }
+}
+
+priv fn Resolver.in_package(mut r: Resolver, root: str, rest: str, conditions: Vec<str>, scripts: bool) -> Option<str> needs { std.sys.Fs } {
+    let manifest = r.manifest(root) ?? std.json.Value.Null
+    if manifest.get_view("exports") is .Some(exports) && !exports.is_null() {
+        let entry = table_entry(exports, if rest.is_empty() { "." } else { "./$rest" }, ".")?
+        return r.export_target(root, entry.0, entry.1, conditions, scripts)
+    }
+    if manifest.get_view("typesVersions") is .Some(versions) && versions is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !version_matches(keys.get(i)) { continue }
+            let main = config_field(manifest, "types")
+            let path = if !rest.is_empty() { rest.clone() } else if main.is_empty() { "index.d.ts" } else { std.path.normalize(main) }
+            if table_entry(values.get(i), path, "") is .Some(entry) {
+                for target in config_strings(entry.0) {
+                    let found = r.file_or_directory(join_path(root, target.replace("*", entry.1)), scripts)
+                    if found.is_some() { return move found }
+                }
+            }
+            break
+        }
+    }
+    r.file_or_directory(if rest.is_empty() { root.clone() } else { join_path(root, rest) }, scripts)
+}
+
+// "@scope/pkg/a/b" -> ("@scope/pkg", "a/b")
+priv fn split_package(spec: str) -> (str, str) {
+    let first = spec.find("/") ?? spec.len()
+    let end = if spec.starts_with("@") && first < spec.len() { spec.find_from("/", first + 1) ?? spec.len() } else { first }
+    (copy_range(spec, 0, end), if end < spec.len() { copy_range(spec, end + 1, spec.len()) } else { "" })
+}
+
+priv fn Resolver.in_node_modules(mut r: Resolver, start: str, spec: str, conditions: Vec<str>, scripts: bool) -> Option<str> needs { std.sys.Fs } {
+    let (name, rest) = split_package(spec)
+    let types_name = if name.starts_with("@") { copy_range(name, 1, name.len()).replace("/", "__") } else { name.clone() }
+    let dir = start.clone()
+    while true {
+        let modules = join_path(dir, "node_modules")
+        if !dir.ends_with("node_modules") && (std.sys.Fs.exists(modules) ?? false) {
+            for package in [name.clone(), "@types/$types_name"] {
+                let root = join_path(modules, package)
+                // A lone declaration file, `node_modules/name.d.ts`, also counts.
+                if rest.is_empty() && !package.starts_with("@types/") {
+                    let lone = first_file(root, scripts)
+                    if lone.is_some() { return move lone }
+                }
+                if !(std.sys.Fs.exists(root) ?? false) { continue }
+                let found = r.in_package(root, rest, conditions, scripts)
+                if found.is_some() { return move found }
+            }
+        }
+        let parent = parent_of(dir)
+        if parent == dir { return .None }
+        dir = move parent
+    }
+    .None
+}
+
+// A package linked into several places is one file, and its own dependencies
+// sit next to its real location. Paths stay relative when the importer's is.
+priv fn Resolver.real_path(mut r: Resolver, move path: str, importer: str) -> str needs { std.sys.Fs } {
+    let real = std.sys.Fs.resolve(path) ?? path.clone()
+    if importer.starts_with("/") { return move real }
+    if r.cwd.is_empty() { r.cwd = std.sys.Fs.resolve(".") ?? "/" }
+    std.path.relative(r.cwd, real)
+}
+
+// The file a specifier refers to. A JavaScript or JSON file comes back when
+// nothing typed exists; the caller decides whether that is an error.
+pub fn Resolver.resolve(mut r: Resolver, opt: Options, importer: str, spec: str) -> Option<str> needs { std.sys.Fs } {
+    if spec.is_empty() { return .None }
+    let typed = r.resolve_as(opt, importer, spec, false)
+    if typed.is_some() { typed } else { r.resolve_as(opt, importer, spec, true) }
+}
+
+priv fn Resolver.resolve_as(mut r: Resolver, opt: Options, importer: str, spec: str, scripts: bool) -> Option<str> needs { std.sys.Fs } {
+    let dir = parent_dir(importer)
+    if spec.starts_with("./") || spec.starts_with("../") || spec == "." || spec == ".." || spec.starts_with("/") {
+        return r.file_or_directory(join_path(dir, spec), scripts)
+    }
+    for alias in opt.aliases {
+        if alias_capture(alias.pattern, spec) is .Some(capture) {
+            for target in alias.targets {
+                let found = r.file_or_directory(join_path(opt.paths_base, target.replace("*", capture)), scripts)
+                if found.is_some() { return move found }
+            }
+        }
+    }
+    if !opt.base_url.is_empty() {
+        let found = r.file_or_directory(join_path(opt.base_url, spec), scripts)
+        if found.is_some() { return move found }
+    }
+    let conditions = r.conditions(opt, importer)
+    if r.package_scope(dir) is .Some(scope) {
+        let (root, manifest) = move scope
+        if spec.starts_with("#") {
+            let entry = table_entry(manifest.get("imports") ?? std.json.Value.Null, spec, "#")?
+            if entry.0.as_str() is .Some(target) && !target.starts_with("./") {
+                return r.in_node_modules(root, target.replace("*", entry.1), conditions, scripts)
+            }
+            return r.export_target(root, entry.0, entry.1, conditions, scripts)
+        }
+        let (name, rest) = split_package(spec)
+        if manifest.get_view("exports").is_some() && config_field(manifest, "name") == name {
+            let found = r.in_package(root, rest, conditions, scripts)
+            if found.is_some() { return move found }
+        }
+    }
+    let found = r.in_node_modules(dir, spec, conditions, scripts)?
+    .Some(r.real_path(move found, importer))
+}
+
+// `types: ["node"]` and `/// <reference types="node" />`.
+pub fn Resolver.type_package(mut r: Resolver, opt: Options, importer: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let conditions = r.conditions(opt, importer)
+    for root in opt.type_roots {
+        let found = r.in_package(join_path(root, name), "", conditions, false)
+        if found.is_some() { return .Some(r.real_path(found ?? "", importer)) }
+    }
+    if name.starts_with(".") { return r.file_or_directory(join_path(parent_dir(importer), name), false) }
+    let dir = parent_dir(importer)
+    let found = r.in_node_modules(dir, "@types/$name", conditions, false) ?? r.in_node_modules(dir, name, conditions, false)?
+    .Some(r.real_path(move found, importer))
+}
+
+// `types: ["*"]`: every package under the nearest @types directories.
+fn all_type_packages(opt: Options) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    let roots = opt.type_roots.clone()
+    let dir = opt.base.clone()
+    while opt.type_roots.is_empty() {
+        roots.push(join_path(dir, "node_modules/@types"))
+        let parent = parent_of(dir)
+        if parent == dir { break }
+        dir = move parent
+    }
+    for root in roots {
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(root) ?? []
+        for entry in entries { if !entry.name.starts_with(".") && !names.contains(entry.name) { names.push(entry.name.clone()) } }
+    }
+    move names
+}
+
+// The config file `extends` finds in a package.
+fn Resolver.config_package(mut r: Resolver, start: str, spec: str) -> Option<str> needs { std.sys.Fs } {
+    let (name, rest) = split_package(spec)
+    let dir = start.clone()
+    while true {
+        let root = join_path(dir, "node_modules/$name")
+        if std.sys.Fs.exists(root) ?? false {
+            let manifest = r.manifest(root) ?? std.json.Value.Null
+            let wanted = if rest.is_empty() { "tsconfig.json" } else { rest.clone() }
+            if manifest.get_view("exports") is .Some(exports) {
+                if table_entry(exports, if rest.is_empty() { "." } else { "./$rest" }, ".") is .Some(entry) && entry.0.as_str() is .Some(target) {
+                    wanted = target.replace("*", entry.1)
+                }
+            } else if rest.is_empty() && !config_field(manifest, "tsconfig").is_empty() { wanted = config_field(manifest, "tsconfig") }
+            let path = join_path(root, wanted)
+            for candidate in [path.clone(), "$path.json", join_path(path, "tsconfig.json")] {
+                // Its own paths are relative to where the package really is.
+                if file_exists(candidate) { return .Some(r.real_path(candidate.clone(), start)) }
+            }
+        }
+        let parent = parent_of(dir)
+        if parent == dir { return .None }
+        dir = move parent
+    }
+    .None
+}

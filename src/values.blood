@@ -2,16 +2,18 @@ namespace tsblood
 
 fn Checker.identifier(mut c: Checker, p: Program, n: Node) -> TyId {
     if n.text == "undefined" { return TY_UNDEFINED }
+    if n.text.starts_with("#") { return TY_ANY }
     if p.bindings.lookup(n.scope_id, n.text) is .Some(origin) {
         let local = p.bindings.symbol(origin)
         if !local.value && n.kind != .TypeQuery {
-            if local.module_name.is_empty() { c.error(p, n, 2693, "'${n.text}' only refers to a type, but is being used as a value here.") }
+            if local.sites[0].kind == .Namespace { c.error(p, n, 2708, "Cannot use namespace '${n.text}' as a value.") }
+            else if !local.alias { c.error(p, n, 2693, "'${n.text}' only refers to a type, but is being used as a value here.") }
             else { c.error(p, n, 1361, "'${n.text}' cannot be used as a value because it was imported using 'import type'.") }
             return TY_ANY
         }
         if find_value(c.facts, origin) is .Some(value) { c.leak(); return value }
         let resolved = p.follow(origin)
-        if resolved != origin && !p.bindings.symbol(resolved).value && n.kind != .TypeQuery {
+        if resolved != origin && !p.bindings.symbol(resolved).alias && !p.bindings.symbol(resolved).value && n.kind != .TypeQuery {
             c.error(p, n, 2693, "'${n.text}' only refers to a type, but is being used as a value here.")
             return TY_ANY
         }
@@ -64,7 +66,7 @@ fn Checker.evaluate_symbol(mut c: Checker, p: Program, key: SymbolRef) -> TyId {
         } else if decl.kind == .Class {
             result = c.class_value(p, decl, key)
             break
-        } else if decl.kind == .ExpressionStatement && decl.flags.is_default {
+        } else if decl.kind is .ExpressionStatement | .ExportAssignment {
             result = c.expression(p, decl.children[0])
             break
         } else if decl.kind == .EnumMember {
@@ -74,8 +76,8 @@ fn Checker.evaluate_symbol(mut c: Checker, p: Program, key: SymbolRef) -> TyId {
         } else if decl.kind == .Enum {
             result = c.pool.alloc(c.pool.enum_type(decl, key, true))
             break
-        } else if decl.kind == .Namespace || decl.kind == .ImportSpecifier {
-            if decl.kind == .Namespace || decl.children[0].text == "*" {
+        } else if decl.kind == .Namespace || alias_kind(decl.kind) {
+            if decl.kind == .Namespace || (whole_module(decl) && !p.bindings.opaque(p.files, key)) {
                 result = c.pool.alloc(TyData { kind: .Module, target: .Some(key), name: c.pool.intern("typeof ${decl.text}") })
             }
             break
@@ -97,20 +99,10 @@ fn Checker.evaluate_symbol(mut c: Checker, p: Program, key: SymbolRef) -> TyId {
 
 fn Checker.module_property(mut c: Checker, p: Program, key: SymbolRef, name: str) -> Option<TyId> {
     let sym = p.bindings.symbol(key)
-    for site in sym.sites {
-        let decl = p.decl(site)
-        if decl.kind == .ImportSpecifier {
-            let file = p.dependency(site.file, sym.module_name)?
-            let found = p.exported(file, name)?
-            return .Some(c.value(p, p.follow(found)))
-        }
-        if decl.kind == .Namespace && decl.child(.Block) is .Some(block) {
-            if p.bindings.local(block.scope_id, name) is .Some(found) {
-                if p.bindings.symbol(found).exported || decl.flags.ambient { return .Some(c.value(p, found)) }
-            }
-        }
-    }
-    .None
+    if sym.namespace_exports.is_none() && !sym.alias { return .None }
+    let found = p.follow(member_symbol(p.files, p.bindings, key, name, ALIAS_BUDGET)?)
+    if !p.bindings.symbol(found).value { return .None }
+    .Some(c.value(p, found))
 }
 
 fn Checker.no_property(mut c: Checker, p: Program, n: Node, t: TyId, name: Name) {
@@ -149,7 +141,11 @@ fn Checker.member(mut c: Checker, p: Program, n: Node) -> TyId {
     }
     let value = if n.kind == .Element {
         let index = c.expression(p, n.children[1])
-        if c.pool.indexed(base, index, c.strict) is .Some(found) { found }
+        if c.pool.kind(index) == .Symbol {
+            // Members declared as `[key]` are named by the source text of the key.
+            let name = if entity_name(n.children[1]) is .Some(key) { c.pool.intern("[$key]") } else { NO_NAME }
+            c.pool.property(base, name, c.strict) ?? TY_ANY
+        } else if c.pool.indexed(base, index, c.strict) is .Some(found) { found }
         else {
             if c.pool.kind(base) == .Tuple && c.pool.kind(index) == .NumberLiteral {
                 c.error(p, n.children[1], 2493, "Tuple type '${c.show(base)}' of length '${c.pool.arity(base)}' has no element at index '${c.pool.text(c.pool.get(index).name)}'.")
@@ -170,9 +166,11 @@ fn Checker.read_property(mut c: Checker, p: Program, n: Node, base: TyId) -> TyI
         if c.module_property(p, key, n.text) is .Some(found) { return found }
     }
     if kind == .Class && c.pool.get(base).target is .Some(key) {
-        let decl = p.decl(p.bindings.symbol(key).sites[0])
         let static_members = ty(.Object)
-        c.fill_object(p, decl, mut static_members, true)
+        for site in p.bindings.symbol(key).sites {
+            let decl = p.decl(site)
+            if decl.kind == .Class { c.fill_object(p, decl, mut static_members, true) }
+        }
         let statics = c.pool.alloc(move static_members)
         if c.pool.property(statics, name, c.strict) is .Some(found) { return found }
     }
@@ -188,6 +186,10 @@ fn Checker.read_property(mut c: Checker, p: Program, n: Node, base: TyId) -> TyI
         }
     }
     if c.pool.property(base, name, c.strict) is .Some(field) { return field }
+    // A namespace merged with the class, function or enum exports the rest.
+    if kind is .Class | .Function | .Enum && c.pool.get(base).target is .Some(key) {
+        if c.module_property(p, key, n.text) is .Some(found) { return found }
+    }
     if c.pool.builtin_property(base, n.text) is .Some(method) { return method }
     c.no_property(p, n, base, name)
     TY_ANY
@@ -233,6 +235,11 @@ fn TyPool.global_value(mut pool: TyPool, name: str) -> Option<TyId> {
 }
 
 fn TyPool.builtin_property(mut pool: TyPool, t: TyId, name: str) -> Option<TyId> {
+    if pool.kind(t) == .Function && pool.result(t) == TY_SYMBOL {
+        if name == "for" || name == "keyFor" { return .Some(TY_ANY) }
+        if name is "iterator" | "asyncIterator" | "hasInstance" | "toPrimitive" | "toStringTag" | "species" | "dispose" | "asyncDispose" |
+            "match" | "matchAll" | "replace" | "search" | "split" | "isConcatSpreadable" | "unscopables" { return .Some(TY_SYMBOL) }
+    }
     if name == "toString" || name == "toLocaleString" { return .Some(pool.function_of(TY_STRING, [TY_NUMBER], 0)) }
     if name == "valueOf" { return .Some(pool.function_of(pool.widen(t), [], 0)) }
     let base = pool.base(t)

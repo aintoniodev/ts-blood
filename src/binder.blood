@@ -7,6 +7,10 @@ pub struct Site {
     trail: Vec<u64>,
     kind: Kind,
     pos: Position,
+    // Exists at run time.
+    value: bool = false,
+    // Declared by `var` or as a parameter, which may be declared again.
+    function_scoped: bool = false,
 }
 
 pub struct Symbol {
@@ -16,6 +20,8 @@ pub struct Symbol {
     is_default: bool = false,
     value: bool = false,
     type_name: bool = false,
+    // Stands for another declaration, in `module_name` unless that is empty.
+    alias: bool = false,
     module_name: str = "",
     namespace_exports: Option<u64> = .None,
 }
@@ -55,9 +61,11 @@ pub struct Bindings {
     // all scopes hold a few names, where a map costs more than it saves.
     indexes: Vec<std.Map<str, u64>> = [],
     exports: Vec<ExportTable> = [],
-    // Every import alias, in the order declared.
+    // Names of `declare module "a*b"`, quotes included.
+    patterns: Vec<str> = [],
+    // Every alias, in the order declared.
     imports: Vec<SymbolRef> = [],
-    // Import alias -> the declaration it finally resolves to.
+    // Alias -> the declaration it finally resolves to.
     origins: std.Map<SymbolRef, SymbolRef> = std.Map.new<SymbolRef, SymbolRef>(),
     flow: Vec<FlowMarker> = [],
     symbol_count: u64 = 0,
@@ -68,11 +76,13 @@ pub struct Program {
     files: Vec<SourceFile>,
     bindings: Bindings,
     options: Options,
+    checkable: bool = true,
 }
 
 priv const SCAN_LIMIT: u64 = 16
 
-pub fn Bindings.local(b: Bindings, scope_id: u64, name: str) -> Option<SymbolRef> {
+// The symbol a scope holds itself.
+fn Bindings.own(b: Bindings, scope_id: u64, name: str) -> Option<SymbolRef> {
     if b.scopes[scope_id].index is .Some(at) {
         if b.indexes[at].get_cloned_str(name) is .Some(index) { return .Some(SymbolRef { scope_id, index }) }
     } else {
@@ -81,7 +91,14 @@ pub fn Bindings.local(b: Bindings, scope_id: u64, name: str) -> Option<SymbolRef
             if table[i].name == name { return .Some(SymbolRef { scope_id, index: i }) }
         }
     }
-    if b.scopes[scope_id].namespace_exports is .Some(exports) { return b.local(exports, name) }
+    .None
+}
+
+// A namespace block also sees what the other blocks export. The result may
+// therefore belong to another scope than the one asked.
+pub fn Bindings.local(b: Bindings, scope_id: u64, name: str) -> Option<SymbolRef> {
+    if b.own(scope_id, name) is .Some(sym) { return .Some(sym) }
+    if b.scopes[scope_id].namespace_exports is .Some(exports) { return b.own(exports, name) }
     .None
 }
 
@@ -131,13 +148,63 @@ priv fn Bindings.add_symbol(mut b: Bindings, scope_id: u64, move symbol: Symbol)
     b.scopes[scope_id].symbols.push(move symbol)
 }
 
-priv fn can_merge(old: Kind, new_kind: Kind) -> bool {
-    if old == new_kind && old is .Interface | .Namespace | .Function | .Enum { return true }
-    if old == .Namespace && new_kind is .Class | .Function | .Enum { return true }
-    if new_kind == .Namespace && old is .Class | .Function | .Enum { return true }
-    if old is .Interface | .Alias && new_kind is .Variable | .Function { return true }
-    if new_kind is .Interface | .Alias && old is .Variable | .Function { return true }
-    (old == .Interface && new_kind == .Class) || (old == .Class && new_kind == .Interface)
+// Which declarations may share a name, after tsc's symbol exclusion rules:
+// values clash with values and types with types, save for the merging pairs.
+priv fn conflicts(old: Site, new_site: Site) -> bool {
+    let a = old.kind
+    let b = new_site.kind
+    // An import may add the meaning a local declaration lacks.
+    if alias_kind(a) || alias_kind(b) { return alias_kind(a) && alias_kind(b) }
+    let namespace_pair = a == .Namespace || b == .Namespace
+    let host = a is .Namespace | .Function | .Class | .Enum && b is .Namespace | .Function | .Class | .Enum
+    if old.value && new_site.value && !(old.function_scoped && new_site.function_scoped && !(a == .Parameter && b == .Parameter)) {
+        let merges = (namespace_pair && host) || (a == b && a is .Function | .Enum) ||
+            (a == .Function && b == .Class) || (a == .Class && b == .Function)
+        if !merges { return true }
+    }
+    if names_type(a) && names_type(b) {
+        return !((a == .Interface && b is .Interface | .Class) || (a == .Class && b == .Interface) || (a == .Enum && b == .Enum))
+    }
+    false
+}
+
+priv fn names_type(kind: Kind) -> bool { kind is .Alias | .Interface | .Class | .Enum | .TypeParameter }
+
+priv fn block_scoped(site: Site) -> bool { site.kind is .Variable | .BindingElement && !site.function_scoped }
+
+priv fn clash_code(old: Site, new_site: Site) -> u64 {
+    if old.kind == .ExpressionStatement && new_site.kind == .ExpressionStatement { return 2528 }
+    if block_scoped(old) || block_scoped(new_site) { return 2451 }
+    if old.kind == .Enum || new_site.kind == .Enum { return 2567 }
+    2300
+}
+
+priv fn clash_message(code: u64, name: str) -> str {
+    match code {
+        2451 => "Cannot redeclare block-scoped variable '$name'.",
+        2528 => "A module cannot have multiple default exports.",
+        2567 => "Enum declarations can only merge with namespace or other enum declarations.",
+        _ => "Duplicate identifier '$name'.",
+    }
+}
+
+// A namespace with only types in it does not exist at run time.
+priv fn instantiated(n: Node) -> bool {
+    let .Some(body) = n.child(.Block) else { return n.text.starts_with("\"") }
+    for stmt in body.children {
+        if stmt.kind is .Interface | .Alias | .Empty | .Import { continue }
+        if stmt.kind == .ImportEquals && !stmt.flags.exported { continue }
+        if stmt.kind == .Namespace && !instantiated(stmt) { continue }
+        return true
+    }
+    false
+}
+
+priv fn function_kind(kind: Kind) -> bool { kind is .Function | .Method | .Constructor | .Arrow }
+
+// Where a named function or class is a declaration and not an expression.
+priv fn statement_parent(kind: Kind) -> bool {
+    kind is .SourceFile | .Block | .If | .While | .DoWhile | .For | .ForIn | .ForOf | .Label | .With
 }
 
 priv struct Binder {
@@ -151,6 +218,9 @@ priv struct Binder {
     declaration: bool = false,
     skip_lib_check: bool = false,
     has_namespaces: bool = false,
+    // How the pattern being visited declares its names.
+    function_scoped: bool = false,
+    in_parameter: bool = false,
     // Paths by file index, "" for a .d.ts. Filled only under skipLibCheck, and
     // not when a file binds alone: there it can only clash with itself.
     sources: Vec<str> = [],
@@ -169,21 +239,23 @@ priv fn Binder.conflict(mut b: Binder, old: Site, pos: Position, code: u64, move
     report(mut b.errors, b.path, pos, code, move message)
 }
 
-priv fn Binder.declare(mut b: Binder, n: Node, id: u64, module_name: str) {
-    if n.text.is_empty() && !n.flags.is_default { return }
+priv fn Binder.declare(mut b: Binder, n: Node, id: u64, module_name: str, name: str) {
     let table = if id == b.root && b.global_script { 0u64 } else { id }
     let public_member = n.flags.exported || b.bindings.scopes[id].ambient
     if public_member && b.bindings.scopes[id].namespace_exports is .Some(exports) { table = exports }
-    let name = if n.text.is_empty() { "default" } else { n.text.clone() }
-    let site = Site { file: b.file, trail: b.trail.clone(), kind: n.kind, pos: n.pos }
-    let type_name = n.kind is .Alias | .Interface | .Class | .Namespace | .TypeParameter | .Enum | .ImportSpecifier
-    let value = !(n.kind is .Alias | .Interface | .TypeParameter) && !n.flags.type_only
-    if b.bindings.local(table, name) is .Some(key) {
-        let old = b.bindings.scopes[table].symbols[key.index].sites[0]
-        if !can_merge(old.kind, n.kind) {
-            let code = if n.kind == .Variable { 2451u64 } else { 2300u64 }
-            let message = if code == 2451 { "Cannot redeclare block-scoped variable '$name'." } else { "Duplicate identifier '$name'." }
-            b.conflict(old, n.pos, code, move message)
+    let entity = !alias_kind(n.kind) && n.kind is .ExpressionStatement | .ExportAssignment && alias_entity(n).is_some()
+    let alias = alias_kind(n.kind) || entity
+    let type_name = alias || n.kind is .Alias | .Interface | .Class | .Namespace | .TypeParameter | .Enum
+    let value = !(n.kind is .Alias | .Interface | .TypeParameter) && !n.flags.type_only && (n.kind != .Namespace || instantiated(n))
+    let site = Site {
+        file: b.file, trail: b.trail.clone(), kind: if b.in_parameter && n.kind == .BindingElement { .Parameter } else { n.kind },
+        pos: n.pos, value, function_scoped: b.function_scoped && n.kind is .Variable | .Parameter | .BindingElement,
+    }
+    if b.bindings.own(table, name) is .Some(key) {
+        let clash = 0u64
+        for old in b.bindings.scopes[table].symbols[key.index].sites { if conflicts(old, site) { clash = clash_code(old, site); break } }
+        if clash > 0 {
+            for old in b.bindings.scopes[table].symbols[key.index].sites.clone() { b.conflict(old, n.pos, clash, clash_message(clash, name)) }
         }
         let prior_value = b.bindings.scopes[table].symbols[key.index].value
         let prior_type = b.bindings.scopes[table].symbols[key.index].type_name
@@ -194,16 +266,21 @@ priv fn Binder.declare(mut b: Binder, n: Node, id: u64, module_name: str) {
         return
     }
     let symbol = Symbol {
-        name: move name, value, type_name, module_name: module_name.clone(),
-        exported: public_member || (b.declaration && id == b.root && !b.global_script),
+        name: name.clone(), value, type_name, alias, module_name: module_name.clone(),
+        exported: public_member || (b.declaration && id == b.root && !b.global_script && !alias_kind(n.kind)),
         is_default: n.flags.is_default, sites: Vec.with_capacity(1),
     }
     symbol.sites.push(move site)
-    if !module_name.is_empty() {
-        b.bindings.imports.push(SymbolRef { scope_id: table, index: b.bindings.scopes[table].symbols.len() })
-    }
+    if alias { b.bindings.imports.push(SymbolRef { scope_id: table, index: b.bindings.scopes[table].symbols.len() }) }
     b.bindings.add_symbol(table, move symbol)
     b.bindings.symbol_count = b.bindings.symbol_count + 1
+}
+
+// The scope a `var` belongs to, past the blocks around it.
+priv fn Binder.hoisted(b: Binder, outer: u64) -> u64 {
+    let id = outer
+    while id != b.root && b.bindings.scopes[id].kind is .Block | .For | .ForOf | .ForIn | .Switch | .Catch { id = b.bindings.scopes[id].parent }
+    id
 }
 
 priv fn Binder.marker(mut b: Binder, n: Node, kind: FlowKind) {
@@ -216,28 +293,36 @@ priv fn Binder.visit(mut b: Binder, mut n: Node, outer: u64, parent: Kind, conte
     // Leaves of a declaration file only need the scope their name resolves in.
     if b.declaration && n.children.is_empty() && n.kind is .Reference | .LiteralType { return }
     let id = outer
-    if (n.kind == .ExpressionStatement && n.flags.is_default) || n.kind is .Function | .Class | .Interface | .Alias | .Enum | .EnumMember | .Namespace | .Variable |
-        .Parameter | .TypeParameter | .ImportSpecifier | .BindingElement {
-        let expression = parent is .Initializer | .Call | .Field | .Return | .Group | .Array | .Binary | .Conditional
-        let binding_key = n.kind == .BindingElement && n.has(.BindingElement)
-        if !expression && !binding_key && !(n.kind == .Parameter && parent == .IndexSignature) {
-            let declaring = outer
-            if n.kind == .Variable && context == "var" {
-                while declaring != b.root && b.bindings.scopes[declaring].kind is .Block | .For | .ForOf | .ForIn | .Switch {
-                    declaring = b.bindings.scopes[declaring].parent
-                }
-            }
-            b.declare(n, declaring, if n.kind == .ImportSpecifier { context.clone() } else { "" })
+    let augments_global = n.kind == .Namespace && n.text == "global"
+    let nested_expression = n.kind is .Function | .Class && !statement_parent(parent)
+    if (n.kind is .ExpressionStatement | .ExportAssignment && n.flags.exported) || n.kind is .Function | .Class | .Interface | .Alias |
+        .Enum | .EnumMember | .Namespace | .Variable | .Parameter | .TypeParameter | .ImportSpecifier | .ImportEquals | .BindingElement {
+        // A renamed property, or the key of an index signature, declares nothing.
+        let renamed = n.kind == .BindingElement && (n.has(.BindingElement) || n.flags.computed)
+        let named = !n.text.is_empty() || n.flags.is_default
+        if named && !nested_expression && !renamed && !augments_global && !(n.kind == .Parameter && parent == .IndexSignature) {
+            let declaring = if b.function_scoped && n.kind is .Variable | .BindingElement { b.hoisted(outer) } else { outer }
+            let module_name = if n.kind == .ImportSpecifier { context.clone() }
+                else if n.kind == .ImportEquals && n.child(.ModuleName) is .Some(spec) { spec.text.clone() } else { "" }
+            b.declare(n, declaring, module_name, if n.text.is_empty() { "default" } else { n.text })
         }
+    } else if n.kind == .ExportSpecifier && n.children[0].text == "*" && n.text != "*" {
+        // Only a re-export can name it, so its key is not a valid identifier.
+        b.declare(n, outer, context, "* as ${n.text}")
     }
     if n.kind is .Function | .Arrow | .Method | .Constructor | .Class | .Interface | .Alias | .Enum |
         .FunctionType | .ConstructorType | .Namespace | .Catch | .For | .ForIn | .ForOf | .Switch | .ObjectType |
-        .MappedType || (n.kind == .Block && parent != .Namespace) {
+        .MappedType || (n.kind == .Block && parent != .Namespace && !function_kind(parent)) {
         id = b.bindings.enter(outer, b.file, n.kind)
+        if nested_expression && !n.text.is_empty() { b.declare(n, id, "", n.text) }
     }
-    // Merged namespace blocks share only their exports. Each block keeps
-    // its own private declarations and source file for diagnostics.
-    if n.kind == .Namespace && b.bindings.lookup(outer, n.text) is .Some(key) {
+    if augments_global {
+        // `declare global` adds to the scope every file shares.
+        b.bindings.scopes[id].namespace_exports = .Some(0)
+        b.bindings.scopes[id].ambient = true
+    } else if n.kind == .Namespace && b.bindings.lookup(outer, n.text) is .Some(key) {
+        // Merged namespace blocks share only their exports. Each block keeps
+        // its own private declarations and source file for diagnostics.
         let exports = b.bindings.symbol(key).namespace_exports
         if exports.is_none() {
             let shared = b.bindings.enter(outer, b.file, .Namespace)
@@ -246,7 +331,7 @@ priv fn Binder.visit(mut b: Binder, mut n: Node, outer: u64, parent: Kind, conte
             b.bindings.scopes[key.scope_id].symbols[key.index].namespace_exports = exports
         }
         b.bindings.scopes[id].namespace_exports = exports
-        b.bindings.scopes[id].ambient = n.flags.ambient || b.declaration
+        b.bindings.scopes[id].ambient = n.flags.ambient || b.declaration || b.bindings.scopes[outer].ambient
     }
     if b.declaration {
         // Ambient code never runs, so it has no control flow to record.
@@ -257,11 +342,18 @@ priv fn Binder.visit(mut b: Binder, mut n: Node, outer: u64, parent: Kind, conte
     else if n.kind is .Return | .Throw | .Break | .Continue { b.marker(n, .Exit) }
     else if n.kind == .Binary && n.text == "=" { b.marker(n, .Assignment) }
     let kind = n.kind
+    let function_scoped = b.function_scoped
+    let in_parameter = b.in_parameter
+    if kind == .VariableList { b.function_scoped = n.text == "var"; b.in_parameter = false }
+    else if kind == .Parameters { b.function_scoped = true; b.in_parameter = true }
+    else if kind == .Catch { b.function_scoped = false; b.in_parameter = false }
     for i in 0..n.children.len() {
         b.trail.push(i)
         b.visit(mut n.children[i], id, kind, n.text)
         b.trail.truncate(b.trail.len() - 1)
     }
+    b.function_scoped = function_scoped
+    b.in_parameter = in_parameter
 }
 
 priv fn Binder.bind_file(mut b: Binder, mut file: SourceFile, index: u64) {
@@ -294,8 +386,7 @@ pub fn bind(mut files: Vec<SourceFile>, mut errors: Vec<Diagnostic>, skip_lib_ch
     if skip_lib_check { b.sources = source_paths(files) }
     for i in 0..files.len() { b.bind_file(mut files[i], i) }
     errors.append_move(move b.errors)
-    link_exports(files, mut b.bindings)
-    link_imports(files, mut b.bindings)
+    link(files, mut b.bindings)
     move b.bindings
 }
 
@@ -338,9 +429,8 @@ priv fn Bindings.accepts(b: Bindings, part: Bindings) -> bool {
         let .Some(key) = b.local(0, symbol.name) else { continue }
         let old = b.symbol(key)
         if old.namespace_exports.is_some() && symbol.namespace_exports.is_some() { return false }
-        for i in 0..symbol.sites.len() {
-            if !can_merge(old.sites[0].kind, symbol.sites[i].kind) { return false }
-            if i > 0 && !can_merge(symbol.sites[0].kind, symbol.sites[i].kind) { return false }
+        for site in symbol.sites {
+            for earlier in old.sites { if conflicts(earlier, site) { return false } }
         }
     }
     true
@@ -377,8 +467,12 @@ priv fn Bindings.append(mut b: Bindings, move part: Bindings, has_namespaces: bo
     }
     for marker in mut part.flow { marker.scope_id = shifted(marker.scope_id, shift) }
     b.flow.append_move(move part.flow)
-    // A file with a top-level import is a module, so no import is in scope 0.
-    for key in part.imports { b.imports.push(SymbolRef { scope_id: shifted(key.scope_id, shift), index: key.index }) }
+    let shared: Vec<str> = []
+    for key in part.imports {
+        // `import a = b.c` is legal in a script, whose names merge into scope 0.
+        if key.scope_id == 0 { shared.push(part.scopes[0].symbols[key.index].name.clone()) }
+        else { b.imports.push(SymbolRef { scope_id: key.scope_id + shift, index: key.index }) }
+    }
     b.indexes.append_move(move part.indexes)
     let global = true
     for scope in move part.scopes {
@@ -387,6 +481,7 @@ priv fn Bindings.append(mut b: Bindings, move part: Bindings, has_namespaces: bo
             global = false
         } else { b.scopes.push(move scope) }
     }
+    for name in shared { if b.own(0, name) is .Some(key) { b.imports.push(key) } }
     shift
 }
 
@@ -429,8 +524,7 @@ pub fn bind_parallel(mut files: Vec<SourceFile>, mut errors: Vec<Diagnostic>, wo
     }
     for part in move parts { files.push(move part.source) }
     errors.append_move(move b.errors)
-    link_exports(files, mut b.bindings)
-    link_imports(files, mut b.bindings)
+    link(files, mut b.bindings)
     move b.bindings
 }
 
@@ -442,8 +536,13 @@ fn Program.exported(p: Program, file: u64, name: str) -> Option<SymbolRef> {
     find_export(p.files, p.bindings, file, name)
 }
 
+// The declaration `a.b.c` names from the scope of `n`.
+fn Program.entity(p: Program, n: Node, text: str) -> Option<SymbolRef> {
+    resolve_entity(p.files, p.bindings, n.scope_id, text, ALIAS_BUDGET)
+}
+
 fn Program.follow(p: Program, key: SymbolRef) -> SymbolRef {
-    if p.bindings.symbol(key).module_name.is_empty() { return key }
+    if !p.bindings.symbol(key).alias { return key }
     p.bindings.origins.get_cloned(key) ?? key
 }
 
@@ -451,6 +550,21 @@ fn Program.follow(p: Program, key: SymbolRef) -> SymbolRef {
 // re-export cycle also exceed it: there the answer depends on the entry file,
 // so they have no table and each query walks the chain instead.
 priv const MAX_CHAIN: u64 = 128
+
+priv fn link(files: Vec<SourceFile>, mut b: Bindings) {
+    let patterns: Vec<str> = []
+    for symbol in b.scopes[0].symbols {
+        if symbol.name.starts_with("\"") && symbol.name.contains("*") { patterns.push(symbol.name.clone()) }
+    }
+    b.patterns = move patterns
+    link_exports(files, mut b)
+    // Checking only reads the result.
+    for i in 0..b.imports.len() {
+        let key = b.imports[i]
+        let origin = resolve_alias(files, b, key, ALIAS_BUDGET)
+        b.origins.insert(key, origin)
+    }
+}
 
 priv fn link_exports(files: Vec<SourceFile>, mut b: Bindings) {
     for file in files {
@@ -498,7 +612,9 @@ priv fn build_exports(files: Vec<SourceFile>, mut b: Bindings, file: u64) {
             if names.contains_str(item.text) { continue }
             let remote = item.children[0].text
             if stmt.text.is_empty() {
-                names.insert(item.text.clone(), b.local(root.scope_id, remote))
+                names.insert(item.text.clone(), b.lookup(root.scope_id, remote))
+            } else if remote == "*" {
+                names.insert(item.text.clone(), b.own(root.scope_id, "* as ${item.text}"))
             } else if target is .Some(from) {
                 let found = find_export(files, b, from, remote)
                 if found.is_some() { names.insert(item.text.clone(), found) }
@@ -513,7 +629,7 @@ priv fn Bindings.forward_all(b: Bindings, file: u64, mut names: std.Map<str, Opt
     let scope_id = b.exports[file].scope_id
     let own = b.scopes[scope_id].symbols
     for i in 0..own.len() {
-        if own[i].exported && own[i].name != "default" && !names.contains_str(own[i].name) {
+        if own[i].exported && own[i].name != "default" && own[i].name != EXPORT_EQUALS && !own[i].name.starts_with("*") && !names.contains_str(own[i].name) {
             names.insert(own[i].name.clone(), .Some(SymbolRef { scope_id, index: i }))
         }
     }
@@ -530,13 +646,15 @@ priv fn Bindings.own_export(b: Bindings, file: u64, name: str) -> Option<SymbolR
     if b.symbol(sym).exported { .Some(sym) } else { .None }
 }
 
-priv fn find_export(files: Vec<SourceFile>, b: Bindings, file: u64, name: str) -> Option<SymbolRef> {
+fn find_export(files: Vec<SourceFile>, b: Bindings, file: u64, name: str) -> Option<SymbolRef> {
     if b.exports[file].height > MAX_CHAIN {
         let trail: Vec<u64> = []
         return export_walk(files, b, file, name, mut trail)
     }
     if b.own_export(file, name) is .Some(sym) { return .Some(sym) }
-    b.exports[file].forwarded.get_cloned_str(name) ?? Option<SymbolRef>.None
+    if b.exports[file].forwarded.get_cloned_str(name) is .Some(found) { return found }
+    // A module with `export =` has no other exports, so this is never a chain.
+    through_assignment(files, b, b.own_export(file, EXPORT_EQUALS)?, name, ALIAS_BUDGET)
 }
 
 priv fn export_walk(files: Vec<SourceFile>, b: Bindings, file: u64, name: str, mut trail: Vec<u64>) -> Option<SymbolRef> {
@@ -549,7 +667,8 @@ priv fn export_walk(files: Vec<SourceFile>, b: Bindings, file: u64, name: str, m
             if item.kind != .ExportSpecifier || (item.text != name && item.text != "*") { continue }
             if item.text == "*" && name == "default" { continue }
             let remote: view str = if item.text == "*" { name } else { item.children[0].text }
-            if stmt.text.is_empty() { return b.local(root.scope_id, remote) }
+            if stmt.text.is_empty() { return b.lookup(root.scope_id, remote) }
+            if remote == "*" { return b.own(root.scope_id, "* as ${item.text}") }
             if files[file].dependencies.get_cloned_str(stmt.text) is .Some(target) {
                 trail.push(file)
                 let found = export_walk(files, b, target, remote, mut trail)
@@ -559,36 +678,4 @@ priv fn export_walk(files: Vec<SourceFile>, b: Bindings, file: u64, name: str, m
         }
     }
     .None
-}
-
-// Resolve every import alias once; checking only reads the result.
-priv fn link_imports(files: Vec<SourceFile>, mut b: Bindings) {
-    for i in 0..b.imports.len() {
-        let key = b.imports[i]
-        let origin = resolve_alias(files, b, key)
-        b.origins.insert(key, origin)
-    }
-}
-
-priv fn resolve_alias(files: Vec<SourceFile>, b: Bindings, key: SymbolRef) -> SymbolRef {
-    let current = key
-    for _ in 0..64 {
-        let symbol = b.symbol(current)
-        if symbol.module_name.is_empty() { break }
-        let site = symbol.sites[0]
-        let remote = follow_site(files[site.file].tree, site.trail, 0).children[0].text
-        if remote == "*" { break }
-        if files[site.file].dependencies.get_cloned_str(symbol.module_name) is .Some(target) {
-            let .Some(next) = find_export(files, b, target, remote) else { break }
-            current = next
-        } else {
-            let .Some(module_key) = b.local(0, symbol.module_name) else { break }
-            let module_site = b.symbol(module_key).sites[0]
-            let module_decl = follow_site(files[module_site.file].tree, module_site.trail, 0)
-            let .Some(body) = module_decl.child(.Block) else { break }
-            let .Some(next) = b.local(body.scope_id, remote) else { break }
-            current = next
-        }
-    }
-    current
 }

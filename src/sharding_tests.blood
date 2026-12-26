@@ -21,7 +21,7 @@ test "parallel checking reports exactly what one thread reports, in the same ord
         let stats = Stats {}
         check_with(p, 1, mut stats, mut errors)
         assert errors.len() == 36
-        assert plan_shards(p.files, checked_files(p.files, false), 4).len() > 4
+        assert plan_shards(p.files, checked_files(p.files, p.options), 4).len() > 4
         // Explicit worker counts, so a one-core host still runs several shards.
         for workers in 2..9 {
             let again: Vec<Diagnostic> = []
@@ -49,7 +49,7 @@ test "shards cover every file once, largest first, grouped by directory" {
     let errors: Vec<Diagnostic> = []
     let p = sharding_program(mut errors)
     for workers in 1..9 {
-        let shards = plan_shards(p.files, checked_files(p.files, false), workers)
+        let shards = plan_shards(p.files, checked_files(p.files, p.options), workers)
         let seen: Vec<u64> = []
         for i in 0..shards.len() {
             assert !shards[i].files.is_empty()
@@ -60,9 +60,9 @@ test "shards cover every file once, largest first, grouped by directory" {
         assert seen.len() == p.files.len()
         for i in 0..seen.len() { assert seen[i] == i }
     }
-    assert plan_shards(p.files, checked_files(p.files, false), 1).len() == 1
+    assert plan_shards(p.files, checked_files(p.files, p.options), 1).len() == 1
     // One package per third of the files: a shard never returns to a directory it left.
-    for shard in plan_shards(p.files, checked_files(p.files, false), 2) {
+    for shard in plan_shards(p.files, checked_files(p.files, p.options), 2) {
         let changes = 0u64
         for i in 1..shard.files.len() {
             if parent_dir(p.files[shard.files[i]].path) != parent_dir(p.files[shard.files[i - 1]].path) { changes = changes + 1 }
@@ -76,10 +76,10 @@ test "skipLibCheck keeps declaration files out of every shard" {
     let files: Vec<SourceFile> = [
         fixture("a.ts", "export {};", mut errors), fixture("lib.d.ts", "declare const n: Missing;", mut errors), fixture("b.ts", "export {};", mut errors),
     ]
-    assert checked_files(files, true) == [0, 2]
-    assert checked_files(files, false) == [0, 1, 2]
+    assert checked_files(files, Options { skip_lib_check: true }) == [0, 2]
+    assert checked_files(files, Options {}) == [0, 1, 2]
     for workers in 1..4 {
-        for shard in plan_shards(files, checked_files(files, true), workers) { assert !shard.files.contains(1) }
+        for shard in plan_shards(files, checked_files(files, Options { skip_lib_check: true }), workers) { assert !shard.files.contains(1) }
     }
 }
 

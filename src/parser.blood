@@ -12,8 +12,43 @@ struct Parser {
     edits: Vec<Edit> = [],
     is_module: bool = false,
     tsx: bool = false,
+    // `in` ends the expression: the head of a for statement.
     no_in: bool = false,
+    // The true branch of a conditional, where a colon may end the expression.
+    in_branch: bool = false,
+    // A decorator, where '[' starts a computed member name.
+    in_decorator: bool = false,
+    // The `extends` operand of a conditional type, before its '?'.
+    in_extends: bool = false,
+    in_async: bool = false,
+    in_generator: bool = false,
+    // Inside `declare` or a .d.ts, so bodies are absent by design.
+    ambient: bool = false,
+    declaration: bool = false,
+    decorators: Vec<Node> = [],
+    requests: Vec<str> = [],
     depth: u64 = 0,
+}
+
+// What an enclosing construct imposes on the expressions directly inside it.
+@derive(Copy)
+struct Context { no_in: bool, in_branch: bool, in_decorator: bool, in_extends: bool }
+
+// Brackets and function bodies lift the restrictions; `leave` puts them back.
+fn Parser.enter(mut p: Parser) -> Context {
+    let saved = Context { no_in: p.no_in, in_branch: p.in_branch, in_decorator: p.in_decorator, in_extends: p.in_extends }
+    p.no_in = false
+    p.in_branch = false
+    p.in_decorator = false
+    p.in_extends = false
+    saved
+}
+
+fn Parser.leave(mut p: Parser, saved: Context) {
+    p.no_in = saved.no_in
+    p.in_branch = saved.in_branch
+    p.in_decorator = saved.in_decorator
+    p.in_extends = saved.in_extends
 }
 
 fn Parser.look(p: Parser, ahead: u64) -> view Token {
@@ -29,7 +64,11 @@ fn Parser.eof(p: Parser) -> bool { p.tokens[p.index].kind == .End }
 fn Parser.at(p: Parser, s: str) -> bool { p.tokens[p.index].text == s }
 fn Parser.next_is(p: Parser, s: str) -> bool { p.look(1).text == s }
 fn Parser.is_name(p: Parser) -> bool { p.tokens[p.index].kind is .Identifier | .PrivateName | .Keyword }
-fn Parser.line_before(p: Parser) -> bool { p.index > 0 && p.tokens[p.index - 1].pos.line < p.pos().line }
+fn Parser.line_before(p: Parser) -> bool { p.break_before(p.index) }
+// The word at the cursor modifies the name after it on the same line.
+fn Parser.names_next(p: Parser) -> bool {
+    p.look(1).kind is .Identifier | .Keyword && !p.break_before(p.index + 1)
+}
 
 fn Parser.bump(mut p: Parser) {
     if !p.eof() { p.index = p.index + 1 }
@@ -118,19 +157,6 @@ fn Parser.close_angle(mut p: Parser) {
     p.split_end = p.tokens[i].pos.offset
 }
 
-fn Parser.after_balanced(p: Parser, at: u64, open: str, close: str) -> u64 {
-    let depth = 0u64
-    for i in at..p.tokens.len() {
-        let tok = p.tokens[i]
-        if tok.text == open { depth = depth + 1 }
-        else if tok.text == close {
-            if depth <= 1 { return std.num.min(i + 1, p.tokens.len() - 1) }
-            depth = depth - 1
-        }
-    }
-    p.tokens.len() - 1
-}
-
 fn wrap( kind: Kind, move inner: Node) -> Node {
     let n = Node { kind, pos: inner.pos, end: inner.end }
     n.add(move inner)
@@ -146,15 +172,33 @@ fn Parser.too_deep(mut p: Parser) -> Node {
 fn Parser.block(mut p: Parser) -> Node {
     let block = p.start(.Block)
     p.expect("{")
+    let saved = p.enter()
     p.statements(mut block, false)
+    p.leave(saved)
     p.expect("}")
     p.finish(move block)
+}
+
+fn Parser.function_body(mut p: Parser, flags: Modifiers) -> Node {
+    let was_async = p.in_async
+    let was_generator = p.in_generator
+    p.in_async = flags.is_async
+    p.in_generator = flags.generator
+    let body = p.block()
+    p.in_async = was_async
+    p.in_generator = was_generator
+    move body
 }
 
 fn Parser.statements(mut p: Parser, mut owner: Node, cases: bool) {
     while !p.eof() && (owner.kind == .SourceFile || !p.at("}")) {
         if cases && (p.at("case") || p.at("default")) { break }
         let before = p.index
+        if !p.starts_statement() {
+            p.error(1128, "Declaration or statement expected.")
+            p.bump()
+            continue
+        }
         owner.add(p.statement())
         p.progress(before)
     }
@@ -171,8 +215,8 @@ fn Parser.statement(mut p: Parser) -> Node {
 fn Parser.statement_inner(mut p: Parser) -> Node {
     if p.at(";") { return p.leaf(.Empty) }
     if p.at("{") { return p.block() }
-    if p.at("import") && !p.next_is("(") && !p.next_is(".") { return p.import_decl() }
-    if p.at("if") || p.at("while") || p.at("do") || p.at("switch") || p.at("for") || p.at("try") {
+    if p.at("import") && !p.next_is("(") && !p.next_is(".") { return p.import_decl(p.pos(), false) }
+    if p.at("if") || p.at("while") || p.at("do") || p.at("switch") || p.at("for") || p.at("try") || p.at("with") {
         return p.control()
     }
     if p.at("return") || p.at("throw") || p.at("break") || p.at("continue") || p.at("debugger") {
@@ -194,38 +238,114 @@ fn Parser.statement_inner(mut p: Parser) -> Node {
     }
     let start = p.pos()
     let flags = Modifiers {}
+    p.read_decorators()
     if p.take("export") {
         if p.depth == 1 { p.is_module = true }
         if p.depth > 1 { p.erase(start.offset) }
         flags.exported = true
+        if p.at("import") { return p.import_decl(start, true) }
+        if p.at("=") { return p.export_assignment(start) }
+        if p.at("as") && p.next_is("namespace") {
+            p.bump()
+            p.bump()
+            let n = p.name(.Identifier)
+            p.semi()
+            p.erase(start.offset)
+            return Node { kind: .Empty, pos: start, end: p.end(), text: move n.text }
+        }
         flags.is_default = p.take("default")
         if !flags.is_default && (p.at("{") || p.at("*") || (p.at("type") && (p.next_is("{") || p.next_is("*")))) {
             return p.export_list(start)
         }
+        p.read_decorators()
     }
-    if p.at("declare") && p.look(1).kind is .Keyword | .Identifier { flags.ambient = true; p.bump() }
+    p.misplaced_modifiers()
+    if p.at("declare") && p.names_next() && p.starts_declaration(p.index + 1) { flags.ambient = true; p.bump() }
     if p.at("abstract") && p.next_is("class") { flags.is_abstract = true; p.skip_type_token() }
-    if p.at("async") && p.next_is("function") { flags.is_async = true; p.bump() }
+    if p.at("async") && p.next_is("function") && p.names_next() { flags.is_async = true; p.bump() }
     if p.at("const") && p.next_is("enum") { flags.constant = true; p.skip_type_token() }
-    let result = if p.at("class") || (p.at("interface") && !p.next_is("=")) { p.class_decl(flags, false) }
-    else if p.at("type") && p.look(1).kind is .Identifier | .Keyword { p.alias_decl(flags) }
+    let was_ambient = p.ambient
+    p.ambient = was_ambient || flags.ambient
+    let decorated = !p.decorators.is_empty()
+    let result = if p.at("class") || (p.at("interface") && p.names_next()) { p.class_decl(flags, false) }
+    else if p.at("type") && p.names_next() { p.alias_decl(flags) }
     else if p.at("enum") { p.enum_decl(flags) }
     else if p.at("function") { p.function_decl(flags, false) }
-    else if p.at("let") || p.at("const") || p.at("var") || (p.at("using") && p.look(1).kind == .Identifier) {
+    else if p.starts_variables() {
         let n = p.variable_list(flags)
         p.semi()
         p.finish(move n)
-    } else if (p.at("namespace") || p.at("module")) && !p.next_is(".") || (flags.ambient && p.at("global")) {
-        p.namespace_decl(flags)
+    } else if p.starts_namespace(p.index) { p.namespace_decl(flags) }
+    else if decorated {
+        p.error(1146, "Declaration expected.")
+        p.start(.Missing)
     } else {
         let n = p.start(.ExpressionStatement)
         n.flags = flags
-        n.add(p.expr(1))
+        n.add(p.expr(if flags.is_default { 2 } else { 1 }))
         p.semi()
         p.finish(move n)
     }
+    p.ambient = was_ambient
+    if !p.decorators.is_empty() {
+        if result.kind != .Missing { report(mut p.errors, p.file, p.decorators[0].pos, 1206, "Decorators are not valid here.") }
+        p.decorators.clear()
+    }
     if result.kind is .Interface | .Alias || result.flags.ambient { p.erase(start.offset) }
     move result
+}
+
+fn Parser.starts_variables(p: Parser) -> bool {
+    if p.at("const") || p.at("var") { return true }
+    if p.at("let") { return p.look(1).kind is .Identifier | .Keyword && !p.next_is("in") && !p.next_is("of") && !p.next_is("instanceof") || p.next_is("[") || p.next_is("{") }
+    if p.at("await") && p.next_is("using") {
+        return p.look(2).kind is .Identifier | .Keyword && !p.break_before(p.index + 1) && !p.break_before(p.index + 2)
+    }
+    p.at("using") && p.names_next() && !p.next_is("of") && !p.next_is("in")
+}
+
+fn Parser.starts_namespace(p: Parser, i: u64) -> bool {
+    if p.text_is(i, "global") { return p.text_is(i + 1, "{") }
+    if !p.text_is(i, "namespace") && !p.text_is(i, "module") || p.break_before(i + 1) { return false }
+    p.tokens[i + 1].kind is .Identifier | .Keyword | .String && !p.text_is(i + 1, "in") && !p.text_is(i + 1, "instanceof") &&
+        !p.text_is(i + 1, "as") && !p.text_is(i + 1, "satisfies")
+}
+
+// What may follow `declare`, which is otherwise an ordinary name.
+priv fn Parser.starts_declaration(p: Parser, i: u64) -> bool {
+    p.tokens[i].text is "class" | "interface" | "type" | "enum" | "function" | "let" | "const" | "var" | "abstract" | "async" |
+        "using" | "await" | "import" || p.starts_namespace(i)
+}
+
+// Modifiers that belong on class members, or appear twice.
+priv fn Parser.misplaced_modifiers(mut p: Parser) {
+    while p.names_next() && p.tokens[p.index].text is "public" | "private" | "protected" | "static" | "readonly" | "accessor" | "override" | "async" | "export" {
+        if p.at("async") && p.next_is("function") { return }
+        let i = p.index + 1
+        while p.tokens[i].text is "public" | "private" | "protected" | "static" | "readonly" | "accessor" | "export" | "declare" | "abstract" | "async" { i = i + 1 }
+        if p.tokens[i].text is "await" | "using" || !p.starts_declaration(i) { return }
+        let word = p.look(0).text.clone()
+        if word == "export" { p.error(1030, "'export' modifier already seen.") }
+        else if word == "async" { p.error(1042, "'async' modifier cannot be used here.") }
+        else { p.error(1044, "'$word' modifier cannot appear on a module or namespace element.") }
+        p.skip_type_token()
+    }
+}
+
+fn Parser.read_decorators(mut p: Parser) {
+    if !p.at("@") { return }
+    // Collected apart: a decorator's own expression may contain a decorated class.
+    let found = std.mem.take(mut p.decorators)
+    while p.at("@") {
+        let n = p.start(.Decorator)
+        p.bump()
+        let saved = p.enter()
+        p.in_decorator = true
+        n.add(p.expr(15))
+        p.leave(saved)
+        found.push(p.finish(move n))
+    }
+    p.decorators = move found
 }
 
 fn Parser.parens(mut p: Parser) -> Node {
@@ -266,7 +386,7 @@ fn Parser.control(mut p: Parser) -> Node {
         if p.at(";") { p.bump() }
         return p.finish(move n)
     }
-    let kind: Kind = if p.at("if") { .If } else if p.at("switch") { .Switch } else { .While }
+    let kind: Kind = if p.at("if") { .If } else if p.at("switch") { .Switch } else if p.at("with") { .With } else { .While }
     let n = p.leaf(kind)
     n.add(p.parens())
     if kind == .Switch {
@@ -297,14 +417,14 @@ fn Parser.for_statement(mut p: Parser) -> Node {
     p.expect("(")
     let old = p.no_in
     p.no_in = true
-    if p.at("const") || p.at("let") || p.at("var") { n.add(p.variable_list(Modifiers {})) }
+    if p.starts_variables() { n.add(p.variable_list(Modifiers {})) }
     else if p.at(";") { n.add(p.start(.Empty)) }
     else { n.add(p.expr(1)) }
     p.no_in = old
     if p.at("of") || p.at("in") {
         n.kind = if p.at("of") { .ForOf } else { .ForIn }
         p.bump()
-        n.add(p.expr(1))
+        n.add(p.expr(if n.kind == .ForOf { 2 } else { 1 }))
     } else {
         p.expect(";")
         if p.at(";") { n.add(p.start(.Empty)) } else { n.add(p.expr(1)) }
@@ -317,17 +437,48 @@ fn Parser.for_statement(mut p: Parser) -> Node {
 }
 
 pub fn parse(move path: str, move source: str, move scanned: Scan, mut errors: Vec<Diagnostic>) -> SourceFile {
-    let declaration = path.ends_with(".d.ts") || path.ends_with(".d.mts") || path.ends_with(".d.cts")
+    let declaration = is_declaration(path)
     let p = Parser {
-        file: path.clone(), source: move source, tokens: move scanned.tokens, errors: move scanned.errors, tsx: path.ends_with(".tsx"),
+        file: path.clone(), source: move source, tokens: move scanned.tokens, errors: move scanned.errors, tsx: jsx_file(path),
+        ambient: declaration, declaration,
+        is_module: !declaration && (path.ends_with(".mts") || path.ends_with(".cts") || path.ends_with(".mjs") || path.ends_with(".cjs")),
     }
     let tree = Node { kind: .SourceFile, pos: Position {}, end: p.source.len() }
     tree.children.reserve(p.tokens.len() / 64 + 4)
     if !declaration { p.edits.reserve(p.tokens.len() / 8) }
     p.statements(mut tree, false)
+    let references = read_references(p.source, if p.tokens.len() > 0 { p.tokens[0].pos.offset } else { 0 })
     errors.append_move(move p.errors)
     SourceFile {
         path: move path, source: move p.source, tree: move tree, edits: move p.edits,
-        lines: scanned.lines, is_module: p.is_module, declaration,
+        lines: scanned.lines, is_module: p.is_module, declaration, requests: move p.requests,
+        references: move references,
     }
+}
+
+// Only comments above the first token can hold references.
+priv fn read_references(source: str, end: u64) -> Vec<Reference> {
+    let found: Vec<Reference> = []
+    let head: view str = source[0..end]
+    if !head.contains("///") { return move found }
+    let in_block = false
+    for line in head.to_owned().split("\n") {
+        let text = line.trim()
+        if in_block || text.starts_with("/*") {
+            in_block = !text.contains("*/")
+            continue
+        }
+        if !text.starts_with("///") || !text.contains("<reference") { continue }
+        for key in ["path", "types"] {
+            let at = text.find("$key=") ?? text.len()
+            let open = at + key.len() + 1
+            if open >= text.len() { continue }
+            let quote = text.byte(open)
+            if quote != 34 && quote != 39 { continue }
+            let close = open + 1
+            while close < text.len() && text.byte(close) != quote { close = close + 1 }
+            if close < text.len() { found.push(Reference { path: key == "path", name: copy_range(text, open + 1, close) }) }
+        }
+    }
+    move found
 }

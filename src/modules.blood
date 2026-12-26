@@ -19,7 +19,9 @@ fn Parser.specifiers(mut p: Parser, mut n: Node, importing: bool) {
     while !p.at("}") && !p.eof() {
         let before = p.index
         let start = p.pos().offset
-        let inline_type = p.at("type") && !p.next_is(",") && !p.next_is("}") && !p.next_is("as")
+        // `type as` is a name called type being renamed, `type as as x` is not.
+        let inline_type = p.at("type") && !p.next_is(",") && !p.next_is("}") &&
+            (!p.next_is("as") || p.look(2).text is "," | "}" || (p.look(2).text == "as" && p.look(3).text == "as"))
         if inline_type { p.bump() }
         let orig = p.name(.Identifier)
         let spec = if p.take("as") { p.name(kind) } else {
@@ -40,20 +42,25 @@ fn Parser.module_name(mut p: Parser, mut n: Node) {
     if p.look(0).kind != .String { p.error(1141, "String literal expected."); return }
     let spec = p.name(.ModuleName)
     n.text = spec.text.clone()
+    p.request(spec.text.clone())
     n.add(move spec)
-    if p.take("with") || p.take("assert") {
+    if p.at("with") || (p.at("assert") && !p.line_before()) {
+        p.bump()
         if p.at("{") { p.index = p.after_balanced(p.index, "{", "}") }
         else { p.error(1005, "'{' expected.") }
     }
 }
 
-fn Parser.import_decl(mut p: Parser) -> Node {
+fn Parser.import_decl(mut p: Parser, start: Position, exported: bool) -> Node {
     let n = p.start(.Import)
-    if p.depth == 1 { p.is_module = true }
+    n.pos = start
     p.bump()
     if p.look(0).kind != .String {
-        n.flags.type_only = p.at("type") && !p.next_is("from") && !p.next_is(",")
-        if n.flags.type_only { p.bump() }
+        if p.at("type") && !p.next_is(",") && !p.next_is("=") && (!p.next_is("from") || p.look(2).text is "from" | "=") {
+            n.flags.type_only = true
+            p.bump()
+        } else if (p.at("defer") && p.next_is("*")) || (p.at("source") && p.look(1).kind is .Identifier | .Keyword && (!p.next_is("from") || p.look(2).text == "from")) { p.bump() }
+        if p.is_name() && p.next_is("=") { return p.import_equals(start, n.flags.type_only, exported) }
         if p.is_name() {
             let item = p.name(.ImportSpecifier)
             item.flags.type_only = n.flags.type_only
@@ -64,9 +71,48 @@ fn Parser.import_decl(mut p: Parser) -> Node {
         if p.at("{") || p.at("*") { p.specifiers(mut n, true) }
         p.expect("from")
     }
+    if p.depth == 1 { p.is_module = true }
     p.module_name(mut n)
     p.semi()
     if n.flags.type_only { p.erase(n.pos.offset) }
+    p.finish(move n)
+}
+
+// `import a = require("m")` keeps the module in `text` of a ModuleName child,
+// `import a = b.c` the entity name in a Reference child.
+priv fn Parser.import_equals(mut p: Parser, start: Position, type_only: bool, exported: bool) -> Node {
+    let begin = p.pos().offset
+    let n = p.name(.ImportEquals)
+    n.flags.type_only = type_only
+    n.flags.exported = exported
+    p.expect("=")
+    let external = p.at("require") && p.next_is("(")
+    if external {
+        p.bump()
+        p.bump()
+        if p.look(0).kind != .String { p.error(1141, "String literal expected.") }
+        let spec = p.name(.ModuleName)
+        p.request(spec.text.clone())
+        n.add(move spec)
+        p.expect(")")
+        if p.depth == 1 { p.is_module = true }
+    } else { n.add(p.qualified(.Reference)) }
+    p.semi()
+    if type_only || p.ambient { p.erase(start.offset) }
+    else {
+        let keyword = if external { "const " } else { "var " }
+        p.edits.push(Edit { start: start.offset, end: begin, replacement: if exported && p.depth == 1 { "export $keyword" } else { keyword.clone() } })
+    }
+    p.finish(move n)
+}
+
+fn Parser.export_assignment(mut p: Parser, start: Position) -> Node {
+    let n = Node { kind: .ExportAssignment, pos: start, text: "export=" }
+    n.flags.exported = true
+    p.expect("=")
+    p.edits.push(Edit { start: start.offset, end: p.pos().offset, replacement: "module.exports = " })
+    n.add(p.expr(2))
+    p.semi()
     p.finish(move n)
 }
 

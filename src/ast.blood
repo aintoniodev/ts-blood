@@ -21,6 +21,7 @@ pub enum Kind {
     FunctionType, ConstructorType, Union, Intersection, KeyOf, IndexedAccess,
     ConditionalType, MappedType, ReadonlyType, TypeQuery, Infer, Predicate,
     TemplateType, ImportType, Constraint, DefaultType, Remap,
+    Decorator, ImportEquals, ExportAssignment, Instantiation, MetaProperty, With,
 }
 
 @derive(Copy, Eq)
@@ -45,6 +46,9 @@ pub struct Modifiers {
     definite: bool = false,
     getter: bool = false,
     setter: bool = false,
+    generator: bool = false,
+    // The name is a computed key that is not a literal; its expression is the first child.
+    computed: bool = false,
     visibility: Visibility = .Public,
 }
 
@@ -81,7 +85,8 @@ priv fn Kind.fanout(k: Kind) -> u64 {
         .Property | .Return | .Throw | .Variable | .VariableList | .Field | .Alias | .ExpressionStatement |
         .ArrayType | .Update | .Unary | .Spread | .ImportSpecifier | .ExportSpecifier | .Heritage | .Implements |
         .KeyOf | .ReadonlyType | .Constraint | .DefaultType | .Remap | .Group | .NonNull | .Namespace |
-        .EnumMember | .TupleElement | .BindingElement | .JsxAttribute | .Finally | .Label => 1,
+        .EnumMember | .TupleElement | .BindingElement | .JsxAttribute | .Finally | .Label | .Decorator |
+        .ImportEquals | .ExportAssignment => 1,
         .Binary | .Call | .New | .Element | .If | .While | .DoWhile | .Case | .Parameters | .Constructor |
         .Arrow | .FunctionType | .ConstructorType | .Union | .Intersection | .IndexedAccess | .MappedType |
         .AssertType | .Satisfies | .TaggedTemplate | .Catch | .Import | .Export => 2,
@@ -109,9 +114,17 @@ pub struct SourceFile {
     lines: u64,
     is_module: bool,
     declaration: bool,
+    // Every module specifier the file mentions, and its triple-slash references.
+    requests: Vec<str> = [],
+    references: Vec<Reference> = [],
     // Module specifier -> index of the file it resolved to.
     dependencies: std.Map<str, u64> = std.Map.new<str, u64>(),
+    // Specifiers that resolved to a JavaScript or JSON file, with its path.
+    untyped: std.Map<str, str> = std.Map.new<str, str>(),
 }
+
+// `/// <reference path="..." />` or `types="..."`.
+pub struct Reference { path: bool, name: str }
 
 fn quote_mark(text: str) -> bool {
     if text.is_empty() { return false }

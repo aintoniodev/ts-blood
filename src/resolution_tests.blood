@@ -1,0 +1,137 @@
+namespace tsblood
+
+fn write_all(files: Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in files {
+        std.sys.Fs.make_dir_all(parent_dir(entry.0))?
+        std.sys.write_text(entry.0, entry.1)?
+    }
+}
+
+fn resolved(opt: Options, importer: str, spec: str) -> str needs { std.sys.Fs } {
+    let resolver = Resolver {}
+    resolver.resolve(opt, importer, spec) ?? "-"
+}
+
+test "extends merges a chain and an array, each path relative to the file it is in" {
+    provide { std.sys.MemFs } {
+        write_all([
+            ("root/base/tsconfig.json", r#"{"compilerOptions":{"strict":false,"target":"ES2020","paths":{"~/*":["./src/*"]},"types":["node"],"outDir":"out"},"exclude":["gen"]}"#),
+            ("root/extra.json", r#"{"extends":"./base/tsconfig","compilerOptions":{"customConditions":["source"],"jsx":"react-jsx","lib":["es2022"]}}"#),
+            ("root/app/last.json", r#"{"compilerOptions":{"target":"ES2022","typeRoots":["./typings"],"rootDir":"${configDir}/code"}}"#),
+            ("root/app/tsconfig.json", r#"{"extends":["../extra.json","./last"],"compilerOptions":{"strict":true},"include":["src"]}"#),
+        ])?
+        let errors: Vec<Diagnostic> = []
+        let config = load_config("root/app", mut errors)
+        assert errors.is_empty()
+        assert config.strict
+        assert config.target == "es2022"
+        assert config.jsx == "react-jsx"
+        assert config.lib == ["es2022"]
+        assert config.types == ["node"]
+        assert config.conditions == ["source"]
+        assert config.type_roots == ["root/app/typings"]
+        assert config.paths_base == "root/base"
+        assert config.out_dir == "root/base/out"
+        assert config.root_dir == "root/app/code"
+        assert config.include == ["src"]
+        assert config.exclude == ["../base/gen"]
+    }
+}
+
+test "extends finds packages in node_modules and reports cycles and missing files" {
+    provide { std.sys.MemFs } {
+        write_all([
+            ("node_modules/@org/config/package.json", r#"{"name":"@org/config","exports":{"./strict":"./configs/strict.json"}}"#),
+            ("node_modules/@org/config/configs/strict.json", r#"{"compilerOptions":{"skipLibCheck":true}}"#),
+            ("node_modules/plain/tsconfig.json", r#"{"compilerOptions":{"module":"NodeNext"}}"#),
+            ("app/tsconfig.json", r#"{"extends":["@org/config/strict","plain"]}"#),
+            ("loop/tsconfig.json", r#"{"extends":"./other.json"}"#),
+            ("loop/other.json", r#"{"extends":"./tsconfig.json"}"#),
+            ("gone/tsconfig.json", r#"{"extends":"./nowhere.json"}"#),
+        ])?
+        let errors: Vec<Diagnostic> = []
+        let config = load_config("app", mut errors)
+        assert errors.is_empty()
+        assert config.skip_lib_check
+        assert config.module_kind == "nodenext"
+        let _ = load_config("loop", mut errors)
+        assert errors.len() == 1
+        assert errors[0].code == 18000
+        let _ = load_config("gone", mut errors)
+        assert errors.len() == 2
+        assert errors[1].code == 6053
+    }
+}
+
+test "packages resolve through exports conditions, patterns, main fields and @types" {
+    provide { std.sys.MemFs } {
+        write_all([
+            ("node_modules/dual/package.json", r#"{"exports":{".":{"source":"./src/index.ts","import":{"types":"./esm.d.mts"},"require":{"types":"./cjs.d.cts"}},"./feature/*":"./lib/*.js","./hidden":null}}"#),
+            ("node_modules/dual/src/index.ts", "export {};"),
+            ("node_modules/dual/esm.d.mts", "export {};"),
+            ("node_modules/dual/cjs.d.cts", "export {};"),
+            ("node_modules/dual/lib/one.d.ts", "export {};"),
+            ("node_modules/dual/private.d.ts", "export {};"),
+            ("node_modules/old/package.json", r#"{"main":"./lib/main.js"}"#),
+            ("node_modules/old/lib/main.d.ts", "export {};"),
+            ("node_modules/typed/package.json", r#"{"main":"x.js","typings":"types/api"}"#),
+            ("node_modules/typed/types/api.d.ts", "export {};"),
+            ("node_modules/bare/package.json", r#"{"main":"index.js"}"#),
+            ("node_modules/bare/index.js", ""),
+            ("node_modules/@types/bare/index.d.ts", "export {};"),
+            ("node_modules/@types/scope__pkg/index.d.ts", "export {};"),
+            ("node_modules/lone.d.ts", "export {};"),
+            ("node_modules/plain/index.js", ""),
+            ("node_modules/pair/types.d.cts", "export {};"),
+            ("app/package.json", r##"{"name":"app","type":"module","imports":{"#util":"./src/util.ts"},"exports":"./src/util.ts"}"##),
+            ("app/src/util.ts", "export {};"),
+            ("app/src/page.d.html.ts", "export {};"),
+            ("app/src/dir/index.ts", "export {};"),
+        ])?
+        let bundler = Options { module_resolution: "bundler" }
+        let node = Options { module_resolution: "nodenext" }
+        let custom = Options { module_resolution: "bundler", conditions: ["source"] }
+        let from = "app/src/main.ts"
+        assert resolved(bundler, from, "dual") == "node_modules/dual/esm.d.mts"
+        assert resolved(node, from, "dual") == "node_modules/dual/esm.d.mts"
+        assert resolved(node, "app/src/main.cts", "dual") == "node_modules/dual/cjs.d.cts"
+        assert resolved(custom, from, "dual") == "node_modules/dual/src/index.ts"
+        assert resolved(bundler, from, "dual/feature/one") == "node_modules/dual/lib/one.d.ts"
+        assert resolved(bundler, from, "dual/private") == "-"
+        assert resolved(bundler, from, "dual/hidden") == "-"
+        assert resolved(bundler, from, "old") == "node_modules/old/lib/main.d.ts"
+        assert resolved(bundler, from, "typed") == "node_modules/typed/types/api.d.ts"
+        assert resolved(bundler, from, "bare") == "node_modules/@types/bare/index.d.ts"
+        assert resolved(bundler, from, "@scope/pkg") == "node_modules/@types/scope__pkg/index.d.ts"
+        assert resolved(bundler, from, "lone") == "node_modules/lone.d.ts"
+        assert resolved(bundler, from, "plain") == "node_modules/plain/index.js"
+        assert resolved(bundler, "node_modules/pair/index.d.cts", "./types.cts") == "node_modules/pair/types.d.cts"
+        assert resolved(bundler, from, "#util") == "app/src/util.ts"
+        assert resolved(bundler, from, "app") == "app/src/util.ts"
+        assert resolved(bundler, from, "./util.js") == "app/src/util.ts"
+        assert resolved(bundler, from, "./page.html") == "app/src/page.d.html.ts"
+        assert resolved(bundler, from, "./dir") == "app/src/dir/index.ts"
+        assert resolved(bundler, from, "missing") == "-"
+    }
+}
+
+test "types packages and triple-slash references join the program" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        write_all([
+            ("node_modules/@types/env/index.d.ts", "declare const fromTypes: number;"),
+            ("node_modules/@types/idle/index.d.ts", "declare const unused: number;"),
+            ("src/globals.d.ts", "declare const fromPath: string;"),
+            ("src/main.ts", "/// <reference path=\"./globals.d.ts\" />\nexport const a: number = fromTypes;\nexport const b: number = fromPath;\nunused;"),
+            ("tsconfig.json", r#"{"compilerOptions":{"types":["env"]},"files":["src/main.ts"]}"#),
+        ])?
+        let errors: Vec<Diagnostic> = []
+        let stats = Stats {}
+        let config = load_config(".", mut errors)
+        let p = load_program(move config, mut stats, mut errors)
+        assert p.files.len() == 3
+        check_program(p, mut stats, mut errors)
+        assert errors.len() == 2
+        assert errors[0].code == 2322
+        assert errors[1].code == 2304
+    }
+}

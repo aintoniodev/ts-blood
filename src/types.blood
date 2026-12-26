@@ -65,6 +65,10 @@ fn TyData.put(mut t: TyData, field: FieldData) {
 fn TyData.with_field(mut t: TyData, name: Name, value: TyId) { t.put(FieldData { name, ty: value }) }
 
 fn TyData.merge(mut result: TyData, other: TyData) {
+    if result.fields.is_empty() {
+        result.fields = other.fields.clone()
+        return
+    }
     for field in other.fields { result.put(field) }
 }
 
@@ -230,6 +234,10 @@ fn TyPool.intersect(mut pool: TyPool, a: TyId, b: TyId) -> TyId {
     if left.is_literal() && right == pool.base(a) { return a }
     if right.is_literal() && left == pool.base(b) { return b }
     if left.primitive() && right.primitive() { return TY_NEVER }
+    // Shared members intersect in turn, and in a dense declaration graph the
+    // same pairs come back through every path.
+    let pair = TypePair { left: a, right: b }
+    if pool.meets.get_cloned(pair) is .Some(known) { return known }
     let result = ty(.Intersection)
     result.merge(pool.get(a))
     for i in 0..pool.get(b).fields.len() {
@@ -242,7 +250,9 @@ fn TyPool.intersect(mut pool: TyPool, a: TyId, b: TyId) -> TyId {
     }
     result.parts.push(a)
     result.parts.push(b)
-    pool.alloc(move result)
+    let id = pool.alloc(move result)
+    pool.meets.insert(pair, id)
+    id
 }
 
 fn TyPool.result(pool: TyPool, t: TyId) -> TyId {

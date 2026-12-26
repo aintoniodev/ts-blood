@@ -17,6 +17,24 @@ pub struct Options {
     base_url: str = "",
     root_dir: str = "",
     out_dir: str = "",
+    // Directory the targets of `paths` are relative to.
+    paths_base: str = ".",
+    module_resolution: str = "",
+    jsx: str = "",
+    lib: Vec<str> = [],
+    no_lib: bool = false,
+    // Packages of global declarations to load; "*" stands for every @types one.
+    types: Vec<str> = [],
+    type_roots: Vec<str> = [],
+    conditions: Vec<str> = [],
+    resolve_json: bool = true,
+    allow_js: bool = false,
+    check_js: bool = false,
+    list_files: bool = false,
+    // Has project references, so an empty file list is not a mistake.
+    references: bool = false,
+    default_include: bool = true,
+    default_exclude: bool = true,
     aliases: Vec<PathAlias> = [],
     include: Vec<str> = [],
     exclude: Vec<str> = [],
@@ -38,6 +56,12 @@ fn is_dir(path: str) -> bool needs { std.sys.Fs } {
 
 fn is_source(name: str) -> bool {
     name.ends_with(".ts") || name.ends_with(".tsx") || name.ends_with(".mts") || name.ends_with(".cts")
+}
+
+// `a.d.ts`, `a.d.mts`, and `page.d.html.ts`, which describes `page.html`.
+fn is_declaration(name: str) -> bool {
+    if name.ends_with(".d.ts") || name.ends_with(".d.mts") || name.ends_with(".d.cts") { return true }
+    name.ends_with(".ts") && std.path.relative(parent_dir(name), name).contains(".d.")
 }
 
 // Strip comments and trailing commas only outside JSON strings. In particular
@@ -79,7 +103,7 @@ fn jsonc(s: str) -> str {
     result.to_str() ?? "invalid json"
 }
 
-priv fn config_strings(v: std.json.Value) -> Vec<str> {
+fn config_strings(v: std.json.Value) -> Vec<str> {
     let out: Vec<str> = []
     if v is .List { items } {
         for i in 0..items.len() {
@@ -89,7 +113,7 @@ priv fn config_strings(v: std.json.Value) -> Vec<str> {
     move out
 }
 
-priv fn config_field(v: std.json.Value, key: str) -> str {
+fn config_field(v: std.json.Value, key: str) -> str {
     let item = v.get(key) ?? std.json.Value.Null
     item.as_str() ?? ""
 }
@@ -99,53 +123,134 @@ priv fn config_bool(v: std.json.Value, key: str, fallback: bool) -> bool {
     item.as_bool() ?? fallback
 }
 
-pub fn parse_config(path: str, src: str, mut errors: Vec<Diagnostic>) -> Options {
-    let opt = Options { base: parent_dir(path) }
-    let root = std.json.Value.parse(jsonc(src)) ?? std.json.Value.Null
-    if !root.is_object() {
-        report(mut errors, path, Position {}, 1005, "Invalid JSON in configuration file.")
-        return move opt
+// `${configDir}` is the directory of the config being compiled, even when an
+// inherited file mentions it. Other paths are relative to the file they are in.
+priv fn config_path(opt: Options, dir: str, value: str) -> str {
+    if value.starts_with(CONFIG_DIR) { return join_path(opt.base, ".${copy_range(value, CONFIG_DIR.len(), value.len())}") }
+    join_path(dir, value)
+}
+
+priv const CONFIG_DIR: str = "$${configDir}"
+
+priv fn config_paths(opt: Options, dir: str, value: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in config_strings(value) { out.push(config_path(opt, dir, item)) }
+    move out
+}
+
+// Globs are matched relative to the compiled config's directory.
+priv fn config_globs(opt: Options, dir: str, value: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in config_strings(value) {
+        let own = dir == opt.base && !item.starts_with(CONFIG_DIR) && !item.starts_with("/")
+        out.push(if own { std.path.normalize(item) } else { std.path.relative(opt.base, config_path(opt, dir, item)) })
     }
+    move out
+}
+
+priv fn set_field(value: std.json.Value, key: str, mut out: str) {
+    let text = config_field(value, key)
+    if !text.is_empty() { out = case_name("Lowercase", text) }
+}
+
+// Add what one config file says to what the files it extends said. Every option
+// present replaces the inherited one, lists included.
+priv fn apply_config(mut opt: Options, path: str, root: std.json.Value) {
+    let dir = parent_dir(path)
     let co = root.get("compilerOptions") ?? std.json.Value.Null
-    opt.strict = config_bool(co, "strict", true)
-    opt.no_emit = config_bool(co, "noEmit", false)
-    opt.skip_lib_check = config_bool(co, "skipLibCheck", false)
-    let target = config_field(co, "target")
-    let module_kind = config_field(co, "module")
-    if !target.is_empty() { opt.target = move target }
-    if !module_kind.is_empty() { opt.module_kind = move module_kind }
+    opt.strict = config_bool(co, "strict", opt.strict)
+    opt.no_emit = config_bool(co, "noEmit", opt.no_emit)
+    opt.skip_lib_check = config_bool(co, "skipLibCheck", opt.skip_lib_check)
+    opt.no_lib = config_bool(co, "noLib", opt.no_lib)
+    opt.resolve_json = config_bool(co, "resolveJsonModule", opt.resolve_json)
+    opt.check_js = config_bool(co, "checkJs", opt.check_js)
+    opt.allow_js = config_bool(co, "allowJs", opt.allow_js || opt.check_js)
+    set_field(co, "target", mut opt.target)
+    set_field(co, "module", mut opt.module_kind)
+    set_field(co, "moduleResolution", mut opt.module_resolution)
+    set_field(co, "jsx", mut opt.jsx)
     let base_url = config_field(co, "baseUrl")
     let root_dir = config_field(co, "rootDir")
     let out_dir = config_field(co, "outDir")
-    if !base_url.is_empty() { opt.base_url = join_path(opt.base, base_url) }
-    if !root_dir.is_empty() { opt.root_dir = join_path(opt.base, root_dir) }
-    if !out_dir.is_empty() { opt.out_dir = join_path(opt.base, out_dir) }
+    if !base_url.is_empty() { opt.base_url = config_path(opt, dir, base_url) }
+    if !root_dir.is_empty() { opt.root_dir = config_path(opt, dir, root_dir) }
+    if !out_dir.is_empty() { opt.out_dir = config_path(opt, dir, out_dir) }
+    if co.get_view("lib") is .Some(items) { opt.lib = config_strings(items) }
+    if co.get_view("types") is .Some(items) { opt.types = config_strings(items) }
+    if co.get_view("customConditions") is .Some(items) { opt.conditions = config_strings(items) }
+    if co.get_view("typeRoots") is .Some(items) { opt.type_roots = config_paths(opt, dir, items) }
     let paths = co.get("paths") ?? std.json.Value.Null
     if paths is .Object { keys, values } {
+        opt.aliases.clear()
         for i in 0..keys.len() {
             let targets = config_strings(values.get(i))
+            for target in mut targets { if target.starts_with(CONFIG_DIR) { target = config_path(opt, dir, target) } }
             opt.aliases.push(PathAlias { pattern: keys.get(i).clone(), targets: move targets })
         }
+        opt.paths_base = dir.clone()
     }
-    if root.get_view("include") is .Some(includes) { opt.include = config_strings(includes) }
-    else if root.get_view("files").is_none() { opt.include.push("**/*") }
-    if root.get_view("exclude") is .Some(excludes) { opt.exclude = config_strings(excludes) }
-    else { opt.exclude = ["**/node_modules", "**/bower_components", "**/jspm_packages"] }
-    if root.get_view("files") is .Some(files) {
-        for name in config_strings(files) { opt.files.push(join_path(opt.base, name)) }
+    if !opt.base_url.is_empty() { opt.paths_base = opt.base_url.clone() }
+    if root.get_view("include") is .Some(items) { opt.include = config_globs(opt, dir, items); opt.default_include = false }
+    if root.get_view("exclude") is .Some(items) { opt.exclude = config_globs(opt, dir, items); opt.default_exclude = false }
+    if root.get_view("files") is .Some(items) { opt.files = config_paths(opt, dir, items); opt.default_include = false }
+    opt.references = root.get_view("references").is_some()
+}
+
+priv fn finish_config(mut opt: Options) {
+    if opt.default_include { opt.include = ["**/*"] }
+    if opt.default_exclude { opt.exclude = ["**/node_modules", "**/bower_components", "**/jspm_packages"] }
+}
+
+priv fn config_value(path: str, src: str, mut errors: Vec<Diagnostic>) -> std.json.Value {
+    let root = std.json.Value.parse(jsonc(src)) ?? std.json.Value.Null
+    if !root.is_object() { report(mut errors, path, Position {}, 1005, "Invalid JSON in configuration file.") }
+    move root
+}
+
+// `extends` names a file, with or without ".json", or one inside a package.
+priv fn extended_config(mut r: Resolver, from: str, spec: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = parent_dir(from)
+    if spec.starts_with(".") || spec.starts_with("/") {
+        let path = join_path(dir, spec)
+        if file_exists(path) { return .Some(move path) }
+        return if file_exists("$path.json") { .Some("$path.json") } else { .None }
     }
-    move opt
+    r.config_package(dir, spec)
+}
+
+// A cycle is reported once and cut; the rest of the chain still applies.
+priv fn extend_config(mut r: Resolver, mut opt: Options, file: str, trail: Vec<str>, mut errors: Vec<Diagnostic>) needs { std.sys.Fs } {
+    if trail.contains(file) {
+        report(mut errors, "", Position {}, 18000, "Circularity detected while resolving configuration: ${std.text.join(trail, " -> ")} -> $file")
+        return
+    }
+    let source = try { std.sys.Fs.read_text(file)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            report(mut errors, "", Position {}, if trail.is_empty() { 5058 } else { 6053 },
+                if trail.is_empty() { "The specified path does not exist: '$file'." } else { "File '$file' not found." })
+            return
+        },
+    }
+    let root = config_value(file, source, mut errors)
+    let parents = config_strings(root.get("extends") ?? std.json.Value.Null)
+    let single = config_field(root, "extends")
+    if !single.is_empty() { parents.push(move single) }
+    let deeper = trail.clone()
+    deeper.push(file.clone())
+    for parent in parents {
+        if extended_config(mut r, file, parent) is .Some(path) { extend_config(mut r, mut opt, path, deeper, mut errors) }
+        else { report(mut errors, "", Position {}, 6053, "File '$parent' not found.") }
+    }
+    apply_config(mut opt, file, root)
 }
 
 pub fn load_config(project: str, mut errors: Vec<Diagnostic>) -> Options needs { std.sys.Fs } {
     let file = if is_dir(project) { join_path(project, "tsconfig.json") } else { std.path.normalize(project) }
-    let source = try { std.sys.Fs.read_text(file)? } catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => {
-            report(mut errors, "", Position {}, 5058, "The specified path does not exist: '$file'.")
-            return Options {}
-        },
-    }
-    parse_config(file, source, mut errors)
+    let opt = Options { base: parent_dir(file), paths_base: parent_dir(file) }
+    let resolver = Resolver {}
+    extend_config(mut resolver, mut opt, file, [], mut errors)
+    if errors.is_empty() { finish_config(mut opt) }
+    move opt
 }
 
 // '*' matches one path segment, '**' may cross directories, '?' one code point.
@@ -188,25 +293,53 @@ fn matches_path(patterns: Vec<str>, path: str) -> bool {
     false
 }
 
-priv fn walk_sources(opt: Options, dir: str, mut files: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn Options.accepts(opt: Options, name: str) -> bool { is_source(name) || (opt.allow_js && javascript(name)) }
+
+priv fn walk_sources(opt: Options, dir: str, mut files: std.Set<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
     let entries = std.sys.Fs.list(dir)?
     for entry in entries {
         let full = join_path(dir, entry.name)
         let rel = std.path.relative(opt.base, full)
         if full == opt.out_dir || matches_path(opt.exclude, rel) { continue }
         if entry.kind == .Dir {
-            if !entry.name.starts_with(".") || matches_path(opt.include, rel) && opt.include.contains(rel) {
-                walk_sources(opt, full, mut files)?
-            }
-        } else if entry.kind == .File && is_source(entry.name) && matches_path(opt.include, rel) && !files.contains(full) {
-            files.push(move full)
-        }
+            // Wildcards never reach these; an include has to name them.
+            let hidden = entry.name.starts_with(".") || entry.name is "node_modules" | "bower_components" | "jspm_packages"
+            if !hidden { walk_sources(opt, full, mut files)? }
+        } else if entry.kind == .File && opt.accepts(entry.name) && matches_path(opt.include, rel) { let _ = files.insert(move full) }
     }
 }
 
+// The part of a glob before its first wildcard, as a directory or file.
+priv fn glob_root(pattern: str) -> str {
+    let fixed: Vec<str> = []
+    for part in pattern.split("/") {
+        if part.contains("*") || part.contains("?") { break }
+        fixed.push(part.clone())
+    }
+    if fixed.is_empty() { "." } else { std.text.join(fixed, "/") }
+}
+
 pub fn discover(opt: Options) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let paths = opt.files.clone()
-    if !opt.include.is_empty() { walk_sources(opt, opt.base, mut paths)? }
+    let found = std.Set.new<str>()
+    for name in opt.files { let _ = found.insert(name.clone()) }
+    let roots: Vec<str> = []
+    for pattern in opt.include {
+        let root = join_path(opt.base, glob_root(pattern))
+        if !roots.contains(root) { roots.push(move root) }
+    }
+    for root in roots {
+        if is_dir(root) { walk_sources(opt, root, mut found)? }
+        else if opt.accepts(root) && file_exists(root) { let _ = found.insert(root.clone()) }
+    }
+    let paths: Vec<str> = []
+    for path in found.items_view() {
+        // `a.d.ts` next to `a.ts` is that file's output.
+        if path.ends_with(".d.ts") && !opt.files.contains(path) {
+            let stem = copy_range(path, 0, path.len() - 5)
+            if found.contains("$stem.ts") || found.contains("$stem.tsx") { continue }
+        }
+        paths.push(path.clone())
+    }
     paths.sort()
     move paths
 }
@@ -217,53 +350,4 @@ fn alias_capture(pattern: str, spec: str) -> Option<str> {
     let suffix: view str = pattern[star + 1..pattern.len()]
     if spec.len() < star + suffix.len() || !spec.starts_with(pattern[0..star]) || !spec.ends_with(suffix) { return .None }
     .Some(copy_range(spec, star, spec.len() - suffix.len()))
-}
-
-priv fn existing_module(base: str) -> Option<str> needs { std.sys.Fs } {
-    if is_source(base) && (std.sys.Fs.exists(base) ?? false) { return .Some(base.clone()) }
-    let stem = if base.ends_with(".js") || base.ends_with(".jsx") || base.ends_with(".mjs") || base.ends_with(".cjs") {
-        std.path.with_extension(base, "") ?? base.clone()
-    } else { base.clone() }
-    let extensions: Vec<str> = [".ts", ".tsx", ".d.ts", ".mts", ".cts", "/index.ts", "/index.tsx", "/index.d.ts"]
-    for ext in extensions {
-        let filename = "$stem$ext"
-        if std.sys.Fs.exists(filename) ?? false { return .Some(move filename) }
-    }
-    let manifest = join_path(base, "package.json")
-    if std.sys.Fs.exists(manifest) ?? false {
-        let json = std.json.Value.parse(std.sys.Fs.read_text(manifest) ?? "{}") ?? std.json.Value.Null
-        let types = config_field(json, "types")
-        if types.is_empty() { types = config_field(json, "typings") }
-        if !types.is_empty() {
-            let candidate = join_path(base, types)
-            if std.sys.Fs.exists(candidate) ?? false { return .Some(move candidate) }
-        }
-    }
-    .None
-}
-
-pub fn resolve_module(opt: Options, importer: str, spec: str) -> Option<str> needs { std.sys.Fs } {
-    let dir = parent_dir(importer)
-    if spec.starts_with(".") || spec.starts_with("/") { return existing_module(join_path(dir, spec)) }
-    let base = if opt.base_url.is_empty() { opt.base.clone() } else { opt.base_url.clone() }
-    for alias in opt.aliases {
-        if alias_capture(alias.pattern, spec) is .Some(capture) {
-            for target in alias.targets {
-                let found = existing_module(join_path(base, target.replace("*", capture)))
-                if found.is_some() { return move found }
-            }
-        }
-    }
-    if !opt.base_url.is_empty() {
-        let found = existing_module(join_path(base, spec))
-        if found.is_some() { return move found }
-    }
-    while true {
-        let found = existing_module(join_path(dir, "node_modules/$spec"))
-        if found.is_some() { return move found }
-        let parent = parent_dir(dir)
-        if parent == dir || dir == "." || dir == "/" { break }
-        dir = move parent
-    }
-    .None
 }

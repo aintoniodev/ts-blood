@@ -27,6 +27,7 @@ struct Checker {
     returns: Vec<ReturnFrame> = [],
     resolving: Vec<SymbolRef> = [],
     expansion_start: u64 = 0,
+    expansion_work: u64 = 0,
     evaluating: Vec<SymbolRef> = [],
     depth: u64 = 0,
     in_constructor: bool = false,
@@ -140,19 +141,43 @@ fn Checker.compare(mut c: Checker, p: Program, n: Node, source: TyId, target: Ty
     c.mismatch(p, n, source, target, code)
 }
 
+fn Checker.missing_module(mut c: Checker, p: Program, at: Node, spec: str) {
+    if p.files[p.file_of(at)].untyped.get_cloned_str(spec) is .Some(path) {
+        if path.ends_with(".json") {
+            if !p.options.resolve_json { c.error(p, at, 2732, "Cannot find module '$spec'. Consider using '--resolveJsonModule' to import module with '.json' extension.") }
+        } else if c.strict { c.error(p, at, 7016, "Could not find a declaration file for module '$spec'. '$path' implicitly has an 'any' type.") }
+        return
+    }
+    c.error(p, at, 2307, "Cannot find module '$spec' or its corresponding type declarations.")
+}
+
+fn Checker.import_equals(mut c: Checker, p: Program, n: Node) {
+    if n.child(.ModuleName) is .Some(spec) {
+        if p.dependency(p.file_of(n), spec.text) is .Some(target) {
+            if !p.files[target].is_module { c.error(p, spec, 2306, "File '${p.files[target].path}' is not a module.") }
+        } else if p.bindings.ambient_module(spec.text).is_none() { c.missing_module(p, spec, spec.text) }
+        return
+    }
+    let entity = n.children[0]
+    if p.entity(entity, entity.text).is_none() {
+        // Without a qualifier the name itself is looked up as a namespace.
+        c.unresolved_type(p, entity)
+    }
+}
+
 fn Checker.imports(mut c: Checker, p: Program, n: Node) {
     let file = p.file_of(n)
     if n.text.is_empty() {
         for item in n.children {
-            if item.kind == .ExportSpecifier && p.bindings.lookup(n.scope_id, item.children[0].text).is_none() {
+            if item.kind == .ExportSpecifier && item.children[0].text != "*" && p.bindings.lookup(n.scope_id, item.children[0].text).is_none() {
                 c.error(p, item.children[0], 2304, "Cannot find name '${item.children[0].text}'.")
             }
         }
         return
     }
     let .Some(target) = p.dependency(file, n.text) else {
-        if p.bindings.local(0, n.text).is_none() && n.child(.ModuleName) is .Some(spec) {
-            c.error(p, spec, 2307, "Cannot find module '${n.text}' or its corresponding type declarations.")
+        if p.bindings.ambient_module(n.text).is_none() && n.child(.ModuleName) is .Some(spec) {
+            c.missing_module(p, spec, n.text)
         }
         return
     }
@@ -164,8 +189,13 @@ fn Checker.imports(mut c: Checker, p: Program, n: Node) {
         if !(item.kind is .ImportSpecifier | .ExportSpecifier) { continue }
         let name = item.children[0].text
         if name == "*" { continue }
-        if p.exported(target, name).is_none() {
-            if name == "default" { c.error(p, item, 1192, "Module '${n.text}' has no default export.") }
+        if p.exported(target, name).is_none() && p.exported(target, EXPORT_EQUALS).is_none() {
+            let source = p.files[target]
+            if name == "default" && item.kind == .ImportSpecifier {
+                // A CommonJS module without a default export is itself the default.
+                if (source.declaration || source.path.ends_with(".cts") || javascript(source.path)) && p.exported(target, "__esModule").is_none() { continue }
+                c.error(p, item, 1192, "Module '${n.text}' has no default export.")
+            }
             else if p.bindings.local(p.files[target].tree.scope_id, name).is_some() {
                 c.error(p, item.children[0], 2459, "Module '\"${n.text}\"' declares '$name' locally, but it is not exported.")
             } else { c.error(p, item.children[0], 2305, "Module '\"${n.text}\"' has no exported member '$name'.") }
