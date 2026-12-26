@@ -1,6 +1,6 @@
 # ts-blood
 
-A single-threaded TypeScript compiler and structural type checker written in
+A TypeScript compiler and structural type checker written in
 [Blood](https://github.com/anomalyco/blood). Its phase boundaries follow
 [tsrs](https://github.com/oxc-project/tsrs); [ts-rattle](https://github.com/pingdotgg/ts-rattle)
 is a second architectural reference. The compiler does not start Node, call
@@ -47,8 +47,9 @@ directory. Project mode understands JSON with comments and trailing commas,
 extension substitution, path aliases, declaration entry points and re-exports
 are resolved transitively. `target` and `module` are read as project metadata;
 the emitter preserves modern JS and ES modules rather than downlevelling them.
-Worker flags are accepted for benchmark compatibility but **all modes use one
-thread and one checker**.
+Files are read, scanned and parsed on one thread per core. `--checkers N` caps
+that at N threads and `--singleThreaded` loads files one at a time. **Binding,
+checking and emitting always use one thread**, and `--fast` has no effect.
 
 Diagnostics use one-based line and UTF-16 column numbers. An error produces a
 nonzero exit status, for example:
@@ -63,7 +64,7 @@ tests/conformance/assignment.ts(1,14): error TS2322: Type 'string' is not assign
 | --- | --- |
 | Scan | `src/scanner.blood` owns token text, tracks byte spans and UTF-16 positions, and resumes templates or JSX after embedded expressions. |
 | Parse | `src/ast.blood`, `src/parser.blood`, `src/declarations.blood`, `src/modules.blood`, `src/expression_parser.blood` and `src/type_parser.blood` build an ordered tree with recursive descent, expression precedence and recovery. |
-| Load and resolve | `src/project.blood` and `src/driver.blood` enumerate project inputs, load imports outside the root set, and record file-to-file dependency edges. |
+| Load and resolve | `src/project.blood` and `src/driver.blood` enumerate project inputs, load imports outside the root set, and record file-to-file dependency edges. Each wave of newly found files loads in parallel and is linked in path order, so file order and diagnostics match a serial load. |
 | Bind | `src/binder.blood` records lexical scopes, declaration paths, merged interfaces/namespaces, imported names, exports and flow markers. |
 | Check | `src/checker.blood`, `src/statements.blood`, `src/expressions.blood`, `src/values.blood`, `src/functions.blood`, `src/flow.blood` and `src/jsx.blood` check declarations, calls, contextual expressions and narrowed branches. |
 | Types | `src/type_pool.blood`, `src/type_cache.blood`, `src/types.blood`, `src/relations.blood`, `src/type_resolution.blood` and `src/type_operators.blood` implement structural relations, generic substitutions, literal/union/intersection types, tuples, mapped and conditional types, indexed access and utility types. |
@@ -132,7 +133,9 @@ corpus digests, revision, and per-phase medians. A failed compilation aborts
 the run. Each phase is measured independently, so the medians need not sum to
 the median total. `lines` in compiler diagnostics counts the final empty line
 after a trailing newline; the generator counts physical LOC. `types` counts
-type/expression evaluations, **not** distinct interned types.
+type/expression evaluations, **not** distinct interned types. `io_ms`, `scan_ms`
+and `parse_ms` split the wall time of parallel loading in proportion to the time
+spent in each phase across all threads.
 
 ## Compatibility boundaries
 

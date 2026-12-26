@@ -22,7 +22,7 @@ test "JSONC options keep globs, trailing commas, and literal slashes" {
 }
 
 test "resolver loads aliased imports and reexports outside the include set once, even in cycles" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         std.sys.Fs.make_dir_all("app/src")?
         std.sys.Fs.make_dir_all("app/lib")?
         std.sys.write_text("app/tsconfig.json", r#"{"include":["src"], "compilerOptions":{"paths":{"@lib/*":["./lib/*"]}}}"#)?
@@ -79,7 +79,7 @@ test "merged namespace declarations share exported members only" {
 }
 
 test "star-reexport cycles terminate without masking later exports" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         std.sys.write_text("a.ts", r#"export * from "./b"; export * from "./leaf";"#)?
         std.sys.write_text("b.ts", r#"export * from "./a";"#)?
         std.sys.write_text("leaf.ts", r#"export const answer = 42;"#)?
