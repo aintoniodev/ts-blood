@@ -144,7 +144,7 @@ pub fn load_program(move options: Options, mut stats: Stats, mut errors: Vec<Dia
         stats.resolve = stats.resolve + std.perf.now_ns() - start
     }
     start = std.perf.now_ns()
-    let bindings = bind(mut files, mut errors, options.skip_lib_check)
+    let bindings = bind_parallel(mut files, mut errors, options.checkers, options.skip_lib_check)
     stats.bind = std.perf.now_ns() - start
     Program { options: move options, files: move files, bindings: move bindings }
 }
