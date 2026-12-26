@@ -1,6 +1,6 @@
 # ts-blood
 
-A TypeScript compiler and structural type checker written in
+A TypeScript compiler and parallel structural type checker written in
 [Blood](https://github.com/anomalyco/blood). Its phase boundaries follow
 [tsrs](https://github.com/oxc-project/tsrs); [ts-rattle](https://github.com/pingdotgg/ts-rattle)
 is a second architectural reference. The compiler does not start Node, call
@@ -47,9 +47,13 @@ directory. Project mode understands JSON with comments and trailing commas,
 extension substitution, path aliases, declaration entry points and re-exports
 are resolved transitively. `target` and `module` are read as project metadata;
 the emitter preserves modern JS and ES modules rather than downlevelling them.
-Files are read, scanned and parsed on one thread per core. `--checkers N` caps
-that at N threads and `--singleThreaded` loads files one at a time. **Binding,
-checking and emitting always use one thread**, and `--fast` has no effect.
+
+Files are read, scanned and parsed in parallel on every core, and **checked in
+parallel** by independent checkers. Binding and emission use one thread. By
+default checking uses one worker per four files, up to the available cores.
+`--fast` drops the per-file limit, `--checkers N` caps loading and checking at `N`
+threads, and `--singleThreaded` (or `--checkers 1`) uses one thread throughout and
+wins over the other two. Diagnostics and exit status are the same in every mode.
 
 Diagnostics use one-based line and UTF-16 column numbers. An error produces a
 nonzero exit status, for example:
@@ -65,17 +69,18 @@ tests/conformance/assignment.ts(1,14): error TS2322: Type 'string' is not assign
 | Scan | `src/scanner.blood` owns token text, tracks byte spans and UTF-16 positions, and resumes templates or JSX after embedded expressions. |
 | Parse | `src/ast.blood`, `src/parser.blood`, `src/declarations.blood`, `src/modules.blood`, `src/expression_parser.blood` and `src/type_parser.blood` build an ordered tree with recursive descent, expression precedence and recovery. |
 | Load and resolve | `src/project.blood` and `src/driver.blood` enumerate project inputs, load imports outside the root set, and record file-to-file dependency edges. Each wave of newly found files loads in parallel and is linked in path order, so file order and diagnostics match a serial load. |
-| Bind | `src/binder.blood` records lexical scopes, declaration paths, merged interfaces/namespaces, imported names, exports and flow markers. |
-| Check | `src/checker.blood`, `src/statements.blood`, `src/expressions.blood`, `src/values.blood`, `src/functions.blood`, `src/flow.blood` and `src/jsx.blood` check declarations, calls, contextual expressions and narrowed branches. |
+| Bind | `src/binder.blood` records lexical scopes, declaration paths, merged interfaces/namespaces, imported names, exports and flow markers. Scopes with more than 16 names get a hash index; export tables and import origins are resolved once, before checking. |
+| Check | `src/sharding.blood` splits the files by directory and size among independent checkers and merges their diagnostics in file order. `src/checker.blood`, `src/statements.blood`, `src/expressions.blood`, `src/values.blood`, `src/functions.blood`, `src/flow.blood` and `src/jsx.blood` check declarations, calls, contextual expressions and narrowed branches. |
 | Types | `src/type_pool.blood`, `src/type_cache.blood`, `src/types.blood`, `src/relations.blood`, `src/type_resolution.blood` and `src/type_operators.blood` implement structural relations, generic substitutions, literal/union/intersection types, tuples, mapped and conditional types, indexed access and utility types. |
 | Report and emit | `src/diagnostics.blood` formats diagnostics. `src/emitter.blood` applies source edits, removes type-only bindings, and lowers runtime enums, namespaces and constructor parameter properties. |
 
-Types live in a flat, append-only pool owned by the checker. They refer to each
+Types live in a flat, append-only pool owned by each checker. They refer to each
 other through 4-byte `TyId` handles and share interned names, and identical types
 get one handle. Structural relations, module-level symbol types and generic
 instantiations are cached by handle; a type whose resolution depended on an
 active cycle, flow state, a receiver or an error is resolved again. Named edges
-bound recursive expansion.
+bound recursive expansion. Checkers share only the read-only program, so nothing
+in a pool needs a lock and each shard resolves the types it needs itself.
 
 Declaration files are always scanned, parsed and bound. With `--skipLibCheck` the
 checker does not visit them: it resolves a declaration when source code refers to

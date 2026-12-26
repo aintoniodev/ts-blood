@@ -18,8 +18,9 @@ fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks 
     let no_emit: Option<bool> = .None
     let skip_lib: Option<bool> = .None
     let diagnostics = false
-    let workers = 0u64
+    let checkers = 0u64
     let single_threaded = false
+    let fast = false
     let ignore_config = false
     let out_dir = ""
     let root_dir = ""
@@ -30,14 +31,14 @@ fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks 
         if arg == "--version" || arg == "-v" { print_line("ts-blood 0.1.0")?; return 0 }
         if arg == "--help" || arg == "-h" {
             print_line("ts-blood [files ... | -p <tsconfig.json>] [--noEmit] [--strict] [--skipLibCheck] [--diagnostics]")?
-            print_line("  --checkers N loads files on up to N threads (default: one per core); --singleThreaded uses one. Checking always uses one.")?
+            print_line("  --singleThreaded uses one thread, --checkers N caps the workers, --fast checks on every core.")?
             return 0
         }
         if arg == "-p" || arg == "--project" || arg == "--checkers" || arg == "--outDir" || arg == "--rootDir" {
             if i == args.len() { return cli_error(6044, "Compiler option '$arg' expects an argument.") }
             if arg == "--checkers" {
-                workers = std.num.parse_u64(args[i]) ?? 0
-                if workers == 0 { return cli_error(5024, "Compiler option 'checkers' requires a positive integer.") }
+                checkers = std.num.parse_u64(args[i]) ?? 0
+                if checkers == 0 { return cli_error(5024, "Compiler option 'checkers' requires a positive integer.") }
             } else if arg == "--outDir" { out_dir = args[i].clone() }
             else if arg == "--rootDir" { root_dir = args[i].clone() }
             else { project = args[i].clone() }
@@ -53,8 +54,9 @@ fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks 
             else if arg == "--noEmit" { no_emit = .Some(enabled) }
             else if arg == "--skipLibCheck" { skip_lib = .Some(enabled) }
             else if arg == "--diagnostics" { diagnostics = enabled }
-            else if arg == "--singleThreaded" { single_threaded = enabled }
             else if arg == "--ignoreConfig" { ignore_config = enabled }
+            else if arg == "--singleThreaded" { single_threaded = enabled }
+            else if arg == "--fast" { fast = enabled }
         } else if arg.starts_with("-") { return cli_error(5023, "Unknown compiler option '$arg'.") }
         else { inputs.push(std.path.normalize(arg)) }
     }
@@ -68,7 +70,8 @@ fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks 
     if !out_dir.is_empty() { options.out_dir = move out_dir }
     if !root_dir.is_empty() { options.root_dir = move root_dir }
     options.diagnostics = diagnostics
-    options.workers = if single_threaded { 1 } else { workers }
+    options.checkers = if single_threaded { 1 } else { checkers }
+    options.fast = fast
     let stats = Stats { io: std.perf.now_ns() - start }
     let p = load_program(move options, mut stats, mut errors)
     let parse_ok = errors.is_empty()

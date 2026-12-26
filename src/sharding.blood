@@ -1,0 +1,143 @@
+namespace tsblood
+
+// Checking only reads Program, so shards share it without locks. Each shard
+// owns its Checker; only diagnostics and counters travel back to the caller.
+struct Shard { files: Vec<u64>, bytes: u64 = 0 }
+
+struct FileDiagnostics { file: u64, errors: Vec<Diagnostic> }
+
+struct ShardResult { files: Vec<FileDiagnostics>, stats: Stats }
+
+// More shards than workers lets fast cores take extra work after the large
+// shards, without giving up directory affinity inside a shard.
+const SHARDS_PER_WORKER: u64 = 4
+const FILES_PER_WORKER: u64 = 4
+
+// An explicit --checkers is a cap, never a request to oversubscribe the pool.
+fn checker_workers(options: Options, files: u64, width: u64) -> u64 {
+    let wanted = if options.checkers > 0 { options.checkers }
+        else if options.fast { width }
+        else { files / FILES_PER_WORKER }
+    std.num.max(1, std.num.min(wanted, std.num.min(files, width)))
+}
+
+// Every file is scanned, parsed and bound. Under skipLibCheck, declaration
+// files are not visited here: a reference from source code resolves the bound
+// declaration on demand. `error` still drops diagnostics located inside them.
+fn checked_files(files: Vec<SourceFile>, skip_lib_check: bool) -> Vec<u64> {
+    let checked: Vec<u64> = []
+    for i in 0..files.len() {
+        if !(files[i].declaration && skip_lib_check) { checked.push(i) }
+    }
+    move checked
+}
+
+// Files sharing a directory stay together until the shard reaches its byte
+// target. Shards run largest first; every tie falls back to the file index.
+fn plan_shards(files: Vec<SourceFile>, move order: Vec<u64>, workers: u64) -> Vec<Shard> {
+    if workers <= 1 { return [Shard { files: move order }] }
+    let total = 0u64
+    let dirs: Vec<str> = []
+    for file in files { dirs.push(parent_dir(file.path)) }
+    for i in order { total = total + files[i].source.len() }
+    order.sort_by { (a: u64, b: u64) -> std.Ordering =>
+        if dirs[a] != dirs[b] { dirs[a].cmp(dirs[b]) }
+        else if files[a].source.len() != files[b].source.len() { files[b].source.len().cmp(files[a].source.len()) }
+        else { a.cmp(b) }
+    }
+    let target = total / (workers * SHARDS_PER_WORKER) + 1
+    let shards: Vec<Shard> = []
+    let current = Shard { files: [] }
+    for i in 0..order.len() {
+        let file = order[i]
+        let size = files[file].source.len()
+        let new_directory = i > 0 && dirs[file] != dirs[order[i - 1]]
+        if !current.files.is_empty() && (current.bytes + size > target || (new_directory && current.bytes * 2 >= target)) {
+            shards.push(move current)
+            current = Shard { files: [] }
+        }
+        current.files.push(file)
+        current.bytes = current.bytes + size
+    }
+    if !current.files.is_empty() { shards.push(move current) }
+    shards.sort_by { (a: Shard, b: Shard) -> std.Ordering =>
+        if a.bytes != b.bytes { b.bytes.cmp(a.bytes) } else { a.files[0].cmp(b.files[0]) }
+    }
+    move shards
+}
+
+// Heap counters are per thread, so each shard measures its own work.
+fn check_shard(p: Program, shard: Shard) -> ShardResult {
+    let allocs = std.perf.heap_allocs()
+    let bytes = std.perf.heap_bytes()
+    let copies = std.perf.buffer_copies()
+    let c = Checker { strict: p.options.strict, pool: TyPool.new() }
+    let files: Vec<FileDiagnostics> = []
+    for file in shard.files {
+        for statement in p.files[file].tree.children { c.check_statement(p, statement) }
+        c.locals.clear()
+        c.facts.clear()
+        if !c.errors.is_empty() {
+            let errors: Vec<Diagnostic> = []
+            errors.append_move(move c.errors)
+            c.errors = []
+            files.push(FileDiagnostics { file, errors: move errors })
+        }
+    }
+    let stats = Stats {
+        types: c.type_count,
+        instantiations: c.instantiations,
+        mapped_types: c.mapped_types,
+        indexed_accesses: c.indexed_accesses,
+        key_queries: c.key_queries,
+        check_allocations: std.perf.heap_allocs() - allocs,
+        check_allocated_bytes: std.perf.heap_bytes() - bytes,
+        check_copies: std.perf.buffer_copies() - copies,
+    }
+    ShardResult { files: move files, stats: move stats }
+}
+
+fn Stats.reset_check(mut s: Stats) {
+    s.types = 0
+    s.instantiations = 0
+    s.mapped_types = 0
+    s.indexed_accesses = 0
+    s.key_queries = 0
+    s.check_allocations = 0
+    s.check_allocated_bytes = 0
+    s.check_copies = 0
+}
+
+fn Stats.add_check(mut s: Stats, part: Stats) {
+    s.types = s.types + part.types
+    s.instantiations = s.instantiations + part.instantiations
+    s.mapped_types = s.mapped_types + part.mapped_types
+    s.indexed_accesses = s.indexed_accesses + part.indexed_accesses
+    s.key_queries = s.key_queries + part.key_queries
+    s.check_allocations = s.check_allocations + part.check_allocations
+    s.check_allocated_bytes = s.check_allocated_bytes + part.check_allocated_bytes
+    s.check_copies = s.check_copies + part.check_copies
+}
+
+pub fn check_program(p: Program, mut stats: Stats, mut errors: Vec<Diagnostic>) needs { std.tasks.Tasks } {
+    let checked = checked_files(p.files, p.options.skip_lib_check).len()
+    check_with(p, checker_workers(p.options, checked, std.tasks.Tasks.width()), mut stats, mut errors)
+}
+
+fn check_with(p: Program, workers: u64, mut stats: Stats, mut errors: Vec<Diagnostic>) needs { std.tasks.Tasks } {
+    let shards = plan_shards(p.files, checked_files(p.files, p.options.skip_lib_check), workers)
+    let results = std.tasks.for_n_bounded(shards.len(), workers) { i => check_shard(p, shards[i]) }
+    merge_shards(move results, mut stats, mut errors)
+}
+
+// Diagnostics are appended in file order, whichever shard finished first.
+fn merge_shards(move results: Vec<ShardResult>, mut stats: Stats, mut errors: Vec<Diagnostic>) {
+    stats.reset_check()
+    let found: Vec<FileDiagnostics> = []
+    for result in move results {
+        stats.add_check(result.stats)
+        found.append_move(move result.files)
+    }
+    found.sort_by { (a: FileDiagnostics, b: FileDiagnostics) -> std.Ordering => a.file.cmp(b.file) }
+    for entry in move found { errors.append_move(move entry.errors) }
+}

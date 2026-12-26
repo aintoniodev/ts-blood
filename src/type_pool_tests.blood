@@ -83,7 +83,7 @@ fn work(source: str) -> Stats {
     let bindings = bind(mut files, mut errors)
     let p = Program { files: move files, bindings: move bindings, options: Options {} }
     let stats = Stats {}
-    check_program(p, mut stats, mut errors)
+    merge_shards([check_shard(p, plan_shards(p.files, [0], 1)[0])], mut stats, mut errors)
     assert errors.is_empty()
     move stats
 }
