@@ -128,7 +128,7 @@ test "types packages and triple-slash references join the program" {
         let stats = Stats {}
         let config = load_config(".", mut errors)
         let p = load_program(move config, mut stats, mut errors)
-        assert p.files.len() == 3
+        assert p.files.len() == 4
         check_program(p, mut stats, mut errors)
         assert errors.len() == 2
         assert errors[0].code == 2322

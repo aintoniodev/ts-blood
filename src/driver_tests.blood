@@ -18,7 +18,7 @@ test "driver loads dependencies, writes erased JS under outDir and skips .d.ts" 
         assert errors.is_empty()
         assert std.sys.Fs.read_text("demo/dist/view.js")? == "\nexport const label = {text: String(version)};"
         assert !std.sys.Fs.exists("demo/dist/api.d.js")?
-        assert stats.format(program).contains("files: 2")
+        assert stats.format(program).contains("files: 3")
         assert stats.format(program).contains("check_ms:")
     }
 }
@@ -70,10 +70,11 @@ test "parallel loading matches --singleThreaded in file order, nodes and diagnos
         let serial_errors: Vec<Diagnostic> = []
         let serial_stats = Stats {}
         let serial = load_program(Options { files: roots.clone(), checkers: 1 }, mut serial_stats, mut serial_errors)
-        assert serial.files.len() == 51
-        assert serial.files[25].path == "leaf0.ts"
-        assert serial.files[26].path == "shared.ts"
-        assert serial.files[50].path == "deep.ts"
+        // The built-in library comes first.
+        assert serial.files.len() == 52
+        assert serial.files[26].path == "leaf0.ts"
+        assert serial.files[27].path == "shared.ts"
+        assert serial.files[51].path == "deep.ts"
         assert serial_errors.len() > 13
 
         let worker_counts: Vec<u64> = [0, 2, 8]

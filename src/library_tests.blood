@@ -1,0 +1,152 @@
+namespace tsblood
+
+// A TypeScript installation cut down to what these tests ask of it.
+fn install(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lib = "$root/node_modules/typescript/lib"
+    let base = r#"
+        interface Array<T> { length: number; [n: number]: T; push(...items: T[]): number }
+        interface ReadonlyArray<T> { readonly length: number; readonly [n: number]: T }
+        interface Boolean {} interface Function {} interface IArguments {} interface Number {} interface Object {} interface RegExp {} interface String { readonly length: number }
+        type Partial<T> = { [K in keyof T]?: T[K] };
+        interface CallableFunction extends Function {} interface NewableFunction extends Function {}
+    "#
+    write_all([
+        ("$lib/lib.es5.d.ts", base),
+        ("$lib/lib.dom.d.ts", "interface Page { title: string } declare var page: Page;"),
+        ("$lib/lib.es2015.collection.d.ts", "interface Map<K, V> { get(key: K): V | undefined; readonly size: number } interface MapConstructor { new <K, V>(): Map<K, V> } declare var Map: MapConstructor;\ninterface Array<T> { find(test: (value: T) => boolean): T | undefined }"),
+        ("$lib/lib.es2015.d.ts", "/// <reference lib=\"es5\" />\n/// <reference lib=\"es2015.collection\" />\n"),
+        ("$lib/lib.es2022.d.ts", "/// <reference no-default-lib=\"true\"/>\n/// <reference lib=\"es2015\" />\ninterface Array<T> { at(index: number): T | undefined }"),
+        ("$lib/lib.d.ts", "/// <reference lib=\"es5\" />\n/// <reference lib=\"dom\" />\n"),
+        ("$lib/lib.es2022.full.d.ts", "/// <reference lib=\"es2022\" />\n/// <reference lib=\"dom\" />\n"),
+        ("$lib/lib.esnext.full.d.ts", "/// <reference lib=\"es2022\" />\n/// <reference lib=\"dom\" />\n"),
+    ])?
+}
+
+fn base_name(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+struct Outcome { codes: Vec<u64>, libraries: Vec<str> }
+
+fn outcome(move options: Options) -> Outcome needs { std.sys.Fs, std.tasks.Tasks } {
+    let errors: Vec<Diagnostic> = []
+    let stats = Stats {}
+    let p = load_program(move options, mut stats, mut errors)
+    check_program(p, mut stats, mut errors)
+    let result = Outcome { codes: [], libraries: [] }
+    for e in errors { result.codes.push(e.code) }
+    for file in p.files { if file.library { result.libraries.push(base_name(file.path)) } }
+    move result
+}
+
+test "the target picks the library and its references are followed once" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        install("work")?
+        write_all([("work/app/main.ts", "const m = new Map<string, number>(); const n: number = m.size; const s: string = page.title; [1].at(0); [1].find((x) => x > 0);")])?
+        let modern = outcome(Options { base: "work/app", files: ["work/app/main.ts"], target: "es2022" })
+        assert modern.codes.is_empty()
+        assert modern.libraries == ["lib.dom.d.ts", "lib.es5.d.ts", "lib.es2015.collection.d.ts", "lib.es2015.d.ts", "lib.es2022.d.ts", "lib.es2022.full.d.ts"]
+        let old = outcome(Options { base: "work/app", files: ["work/app/main.ts"], target: "es5" })
+        assert old.libraries == ["lib.dom.d.ts", "lib.es5.d.ts", "lib.d.ts"]
+        assert !old.codes.is_empty()
+    }
+}
+
+test "lib entries replace the default whatever their case and unknown ones are reported" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        install("work")?
+        write_all([("work/tsconfig.json", r#"{"compilerOptions":{"lib":["ES6"],"noEmit":true},"files":["main.ts"]}"#)])?
+        write_all([("work/main.ts", "new Map<string, number>().size; page.title;")])?
+        let errors: Vec<Diagnostic> = []
+        let chosen = outcome(load_config("work", mut errors))
+        assert errors.is_empty()
+        assert chosen.libraries == ["lib.es5.d.ts", "lib.es2015.collection.d.ts", "lib.es2015.d.ts"]
+        assert chosen.codes == [2304]
+        let wrong = outcome(Options { base: "work", files: ["work/main.ts"], lib: ["es5", "es1066"], lib_given: true })
+        assert wrong.codes.contains(6046)
+    }
+}
+
+test "a file can refer to a library and an explicit directory wins over the project's" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        install("work")?
+        install("other")?
+        write_all([("other/node_modules/typescript/lib/lib.dom.d.ts", "interface Page { title: number } declare var page: Page;")])?
+        write_all([("work/main.ts", "/// <reference lib=\"dom\" />\nconst title: string = page.title;")])?
+        let own = outcome(Options { base: "work", files: ["work/main.ts"], lib: ["es5"], lib_given: true })
+        assert own.libraries == ["lib.es5.d.ts", "lib.dom.d.ts"]
+        assert own.codes.is_empty()
+        let given = outcome(Options { base: "work", files: ["work/main.ts"], lib: ["es5"], lib_given: true, lib_dir: "other/node_modules/typescript/lib" })
+        assert given.codes == [2322]
+    }
+}
+
+test "the installation around the compiler is used when the project has none" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        install("tool")?
+        write_all([("work/main.ts", "page.title;")])?
+        assert outcome(Options { base: "work", home: "tool/target", files: ["work/main.ts"] }).libraries.contains("lib.dom.d.ts")
+        assert outcome(Options { base: "work", files: ["work/main.ts"] }).libraries == ["lib.prelude.d.ts"]
+    }
+}
+
+test "noLib leaves only what the project declares" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        install("work")?
+        write_all([("main.ts", "const a = 1;")])?
+        let bare = outcome(Options { base: "work", files: ["main.ts"], no_lib: true })
+        assert bare.libraries.is_empty()
+        assert bare.codes == [2318, 2318, 2318, 2318, 2318, 2318, 2318, 2318]
+        write_all([("base.d.ts", "interface Array<T> { length: number } interface Boolean {} interface Function {} interface IArguments {} interface Number {} interface Object {} interface RegExp {} interface String { own: number }")])?
+        let kept: Option<Program> = .None
+        write_all([("main.ts", "const n: number = 'a'.own;")])?
+        assert cli(["--noEmit", "--noLib", "base.d.ts", "main.ts"], mut kept)? == 0
+        write_all([("main.ts", "'a'.length;")])?
+        assert cli(["--noEmit", "--noLib", "base.d.ts", "main.ts"], mut kept)? == 1
+    }
+}
+
+test "errors inside library files are never looked for" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        install("work")?
+        write_all([("work/node_modules/typescript/lib/lib.dom.d.ts", "declare var broken: Missing; interface Page { title: Absent }")])?
+        write_all([("work/main.ts", "export const a = 1;")])?
+        let result = outcome(Options { base: "work", files: ["work/main.ts"], skip_lib_check: false })
+        assert result.libraries.contains("lib.dom.d.ts")
+        assert result.codes.is_empty()
+    }
+}
+
+// Uses the TypeScript this repository depends on; there is nothing to check
+// where it is not installed.
+test "globals come from the installed library" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if library_dir(Options { base: "." }).is_none() { return }
+        let dir = std.sys.Fs.resolve("target") ?? return
+        let made = "$dir/library-globals-test"
+        std.sys.Fs.make_dir_all(made)?
+        let path = "$made/main.ts"
+        std.sys.write_text(path, r#"
+            const counts = new Map<string, number>([["a", 1]]);
+            const one: number | undefined = counts.get("a");
+            const later: Promise<string> = Promise.resolve(1).then((n) => n.toFixed(2));
+            const size: number = new Uint8Array(4).byteLength;
+            const host: string = new URL("https://example.com").hostname;
+            const money: string = new Intl.NumberFormat("en").format(1);
+            const last: number | undefined = [1, 2].flatMap((n) => [n]).at(-1);
+            const found: boolean = ["a"].includes("a");
+            type Settled = Awaited<ReturnType<typeof fetch>>;
+            declare const reply: Settled;
+            const code: number = reply.status;
+            export {};
+            const wrong: string = counts.size;
+            new Uint8Array(4).nothing;
+        "#)?
+        let result = outcome(Options { base: ".", files: [path.clone()], target: "es2022", no_emit: true })
+        std.sys.Fs.remove_tree(made)?
+        assert result.libraries.contains("lib.es2015.collection.d.ts")
+        assert result.libraries.contains("lib.dom.d.ts")
+        assert result.codes == [2322, 2339]
+    }
+}

@@ -1,0 +1,516 @@
+namespace tsblood
+
+// What is known about each type parameter while arguments are matched against
+// parameters. A smaller `priority` is better evidence and replaces the rest.
+struct Slot { key: SymbolRef, candidates: Vec<TyId> = [], contra: Vec<TyId> = [], priority: u64 = 1000, fixed: Option<TyId> = .None, top_level: bool = true }
+
+struct Inference { slots: Vec<Slot> = [], visited: Vec<TypePair> = [], contra: bool = false, depth: u64 = 0 }
+
+// Pairs of types one inference looks into. Recursive types never run out.
+priv const MAX_VISITED: u64 = 1500
+priv const MAX_REVERSED: u64 = 8
+
+const FROM_RETURN: u64 = 128
+priv const FROM_NAKED: u64 = 1
+priv const FROM_MAPPED: u64 = 8
+
+priv fn Inference.slot_of(run: Inference, key: Option<SymbolRef>) -> Option<u64> {
+    let .Some(wanted) = key else { return .None }
+    for i in 0..run.slots.len() { if run.slots[i].key == wanted { return .Some(i) } }
+    .None
+}
+
+priv fn Inference.add(mut run: Inference, i: u64, value: TyId, priority: u64, top: bool) {
+    if run.slots[i].fixed.is_some() { return }
+    if priority < run.slots[i].priority {
+        run.slots[i].candidates.clear()
+        run.slots[i].contra.clear()
+        run.slots[i].priority = priority
+        run.slots[i].top_level = true
+    }
+    if priority > run.slots[i].priority { return }
+    if !top { run.slots[i].top_level = false }
+    if run.contra {
+        if !run.slots[i].contra.contains(value) { run.slots[i].contra.push(value) }
+    } else if !run.slots[i].candidates.contains(value) { run.slots[i].candidates.push(value) }
+}
+
+// Match `target`, which mentions type parameters, against `source`.
+fn Checker.infer(mut c: Checker, p: Program, mut run: Inference, source: TyId, target: TyId, priority: u64) {
+    // Every piece of evidence is looked at in full, whatever came before it.
+    if run.depth == 0 { run.visited.clear() }
+    c.infer_from(p, mut run, source, target, priority, true)
+}
+
+priv fn Checker.infer_from(mut c: Checker, p: Program, mut run: Inference, source: TyId, target: TyId, priority: u64, top: bool) {
+    if !c.pool.get(target).generic || c.overflowed() { return }
+    let t = c.force(p, target)
+    let s = c.force(p, source)
+    if !c.pool.get(t).generic { return }
+    let to = c.pool.kind(t)
+    if to == .Variable {
+        if run.slot_of(c.pool.get(t).target) is .Some(i) {
+            run.add(i, s, priority, top)
+            return
+        }
+        return
+    }
+    if s == TY_ANY || s == TY_UNKNOWN && to != .Union {
+        if s == TY_UNKNOWN { return }
+        c.infer_any(p, mut run, t, priority)
+        return
+    }
+    let from = c.pool.kind(s)
+    if to is .Union | .Intersection {
+        let pair = TypePair { left: s, right: t }
+        if run.visited.len() > MAX_VISITED || (run.depth > 4 && run.visited.contains(pair)) { return }
+        run.visited.push(pair)
+        c.infer_to_many(p, mut run, s, t, priority, top)
+        return
+    }
+    if to == .KeyOf {
+        if from == .KeyOf {
+            run.contra = !run.contra
+            c.infer_from(p, mut run, c.pool.part(s, 0), c.pool.part(t, 0), priority, false)
+            run.contra = !run.contra
+        }
+        return
+    }
+    if to == .Indexed {
+        if from == .Indexed { for i in 0..2 { c.infer_from(p, mut run, c.pool.part(s, i), c.pool.part(t, i), priority, false) } }
+        return
+    }
+    let pair = TypePair { left: s, right: t }
+    if run.visited.contains(pair) || run.depth > 32 || run.visited.len() > MAX_VISITED { return }
+    if to == .Conditional {
+        run.visited.push(pair)
+        run.depth = run.depth + 1
+        let n = p.node_at(c.pool.get(t).node)
+        if !p.bindings.scopes[c.pool.get(t).node].symbols.is_empty() { run.depth = run.depth - 1; return }
+        let frame = c.enter_env(t)
+        let yes = c.type_of(p, n.children[2])
+        let no = c.type_of(p, n.children[3])
+        c.close_env(frame)
+        c.infer_from(p, mut run, s, yes, priority + 64, false)
+        c.infer_from(p, mut run, s, no, priority + 64, false)
+        run.depth = run.depth - 1
+        return
+    }
+    if to is .Template | .Casing { c.infer_template(p, mut run, s, t, priority); return }
+    if from == .Union {
+        for i in 0..c.pool.arity(s) { c.infer_from(p, mut run, c.pool.part(s, i), t, priority, top) }
+        return
+    }
+    run.visited.push(pair)
+    run.depth = run.depth + 1
+    c.infer_structure(p, mut run, s, t, priority)
+    run.depth = run.depth - 1
+}
+
+// `any` says any of everything mentioned below the target.
+priv fn Checker.infer_any(mut c: Checker, p: Program, mut run: Inference, t: TyId, priority: u64) {
+    if !c.pool.get(t).generic || run.depth > 16 { return }
+    if c.pool.kind(t) == .Variable {
+        if run.slot_of(c.pool.get(t).target) is .Some(i) { run.add(i, TY_ANY, priority, false) }
+        return
+    }
+    run.depth = run.depth + 1
+    for i in 0..c.pool.arity(t) { c.infer_any(p, mut run, c.pool.part(t, i), priority) }
+    if c.pool.kind(t) is .Template { for i in 0..c.pool.get(t).fields.len() { c.infer_any(p, mut run, c.pool.get(t).fields[i].ty, priority) } }
+    if c.pool.kind(t) is .Function | .Construct && c.pool.get(t).lazy { c.infer_any(p, mut run, c.signature(p, t), priority) }
+    else if c.pool.get(t).lazy {
+        for i in 0..c.pool.get(t).env.len() { c.infer_any(p, mut run, c.pool.get(t).env[i].value, priority) }
+    }
+    run.depth = run.depth - 1
+}
+
+priv fn Checker.infer_to_many(mut c: Checker, p: Program, mut run: Inference, s: TyId, t: TyId, priority: u64, top: bool) {
+    let source: Vec<TyId> = if c.pool.kind(s) == .Union { c.pool.get(s).parts.clone() } else { [s] }
+    if c.pool.kind(t) == .Intersection {
+        for i in 0..c.pool.arity(t) { c.infer_from(p, mut run, s, c.pool.part(t, i), priority, false) }
+        return
+    }
+    // Members found on both sides say nothing about the parameters.
+    let left = ty(.Union)
+    for part in source {
+        if c.pool.contains(t, part) { continue }
+        let matched = false
+        for i in 0..c.pool.arity(t) {
+            let wanted = c.pool.part(t, i)
+            if c.pool.get(wanted).generic && c.pool.kind(wanted) != .Variable && c.pool.get(wanted).target.is_some() &&
+                c.pool.get(wanted).target == c.pool.get(part).target { c.infer_from(p, mut run, part, wanted, priority, false); matched = true }
+        }
+        if !matched { left.parts.push(part) }
+    }
+    if left.parts.is_empty() { return }
+    let rest = c.pool.collapse(move left)
+    let naked: Option<TyId> = .None
+    let before = c.evidence(run)
+    for i in 0..c.pool.arity(t) {
+        let wanted = c.pool.part(t, i)
+        if !c.pool.get(wanted).generic { continue }
+        if c.pool.kind(wanted) == .Variable && run.slot_of(c.pool.get(wanted).target).is_some() { naked = .Some(wanted) }
+        else { c.infer_from(p, mut run, rest, wanted, priority, false) }
+    }
+    if naked is .Some(variable) {
+        let weaker = if c.evidence(run) > before { priority + FROM_NAKED } else { priority }
+        c.infer_from(p, mut run, rest, variable, weaker, top)
+    }
+}
+
+priv fn Checker.evidence(c: Checker, run: Inference) -> u64 {
+    let count = 0u64
+    for slot in run.slots { count = count + slot.candidates.len() + slot.contra.len() }
+    count
+}
+
+priv fn Checker.infer_template(mut c: Checker, p: Program, mut run: Inference, s: TyId, t: TyId, priority: u64) {
+    if c.pool.kind(s) == .Union {
+        for i in 0..c.pool.arity(s) { c.infer_template(p, mut run, c.pool.part(s, i), t, priority) }
+        return
+    }
+    if c.pool.kind(t) == .Casing {
+        if c.pool.kind(s) == .Casing { c.infer_from(p, mut run, c.pool.part(s, 0), c.pool.part(t, 0), priority, false) }
+        return
+    }
+    if c.pool.kind(s) == .StringLiteral {
+        let text = c.pool.text(c.pool.get(s).name).to_owned()
+        let .Some(gaps) = c.template_gaps(t, text) else {
+            for i in 0..c.pool.get(t).fields.len() { c.infer_from(p, mut run, TY_NEVER, c.pool.get(t).fields[i].ty, priority, false) }
+            return
+        }
+        for i in 0..gaps.len() {
+            let value = c.pool.string_literal(gaps[i])
+            c.infer_from(p, mut run, value, c.pool.get(t).fields[i].ty, priority, false)
+        }
+    } else if c.pool.kind(s) == .Template && c.pool.get(s).fields.len() == c.pool.get(t).fields.len() {
+        for i in 0..c.pool.get(t).fields.len() { c.infer_from(p, mut run, c.pool.get(s).fields[i].ty, c.pool.get(t).fields[i].ty, priority, false) }
+    }
+}
+
+priv fn Checker.infer_structure(mut c: Checker, p: Program, mut run: Inference, s: TyId, t: TyId, priority: u64) {
+    let from = c.pool.kind(s)
+    let to = c.pool.kind(t)
+    let target = c.pool.get(t).target
+    if to == .Array {
+        if from is .Array | .Tuple { c.infer_from(p, mut run, c.element_of(p, s) ?? TY_ANY, c.pool.part(t, 0), priority, false) }
+        return
+    }
+    if to == .Tuple { if from is .Array | .Tuple { c.infer_tuple(p, mut run, s, t, priority) }; return }
+    if target.is_some() && target == c.pool.get(s).target && c.pool.arity(s) == c.pool.arity(t) && c.pool.arity(t) > 0 {
+        for i in 0..c.pool.arity(t) {
+            let contra = if to == .Object && c.pool.get(t).node == 0 && target is .Some(key) && c.pool.get(t).lazy { c.contravariant(p, key, t, i) } else { false }
+            if contra { run.contra = !run.contra }
+            c.infer_from(p, mut run, c.pool.part(s, i), c.pool.part(t, i), priority, false)
+            if contra { run.contra = !run.contra }
+        }
+        return
+    }
+    if to is .Function | .Construct | .Overloads { c.infer_signatures(p, mut run, s, t, priority); return }
+    if to != .Object { return }
+    let node = c.pool.get(t).node
+    if node > 0 && node == c.pool.get(s).node {
+        for i in 0..std.num.min(c.pool.get(s).env.len(), c.pool.get(t).env.len()) {
+            c.infer_from(p, mut run, c.pool.get(s).env[i].value, c.pool.get(t).env[i].value, priority, false)
+        }
+        return
+    }
+    if node > 0 && p.bindings.scopes[node].kind == .MappedType && c.infer_mapped(p, mut run, s, t, priority) { return }
+    if !(from.object_like() || from == .Intersection || from.primitive() || from == .Variable) || from.is_nullish() { return }
+    let want = c.shape(p, t)
+    for i in 0..c.pool.get(want).fields.len() {
+        let field = c.pool.get(want).fields[i]
+        if field.index {
+            if c.index_of(p, s, field.name) is .Some(own) { c.infer_from(p, mut run, own.ty, field.ty, priority, false) }
+            else if from == .Object && c.pool.get(field.ty).generic {
+                let whole = c.shape(p, s)
+                let all = ty(.Union)
+                for j in 0..c.pool.get(whole).fields.len() { c.pool.include(mut all, c.force(p, c.pool.field_type(whole, j))) }
+                if !all.parts.is_empty() || all.kind == .Any { c.infer_from(p, mut run, c.pool.collapse(move all), field.ty, priority, false) }
+            }
+            continue
+        }
+        if !c.pool.get(field.ty).generic { continue }
+        if field.name == NAME_CALL || field.name == NAME_NEW { c.infer_signatures(p, mut run, s, field.ty, priority); continue }
+        if c.find_field(p, s, field.name) is .Some(own) {
+            let value = own.ty
+            if own.flags.optional && !field.flags.optional && c.nulls { value = c.pool.either(value, TY_UNDEFINED) }
+            else if field.flags.optional { value = c.without_undefined(p, value) }
+            c.infer_from(p, mut run, value, field.ty, priority, false)
+        }
+    }
+}
+
+priv fn Checker.infer_tuple(mut c: Checker, p: Program, mut run: Inference, s: TyId, t: TyId, priority: u64) {
+    if c.pool.kind(s) == .Array {
+        for i in 0..c.pool.arity(t) {
+            let rest = c.pool.get(t).fields[i].flags.rest
+            c.infer_from(p, mut run, if rest { s } else { c.pool.part(s, 0) }, c.pool.part(t, i), priority, false)
+        }
+        return
+    }
+    let given = c.pool.arity(s)
+    let count = c.pool.arity(t)
+    let rest = c.pool.get(t).rest_at() ?? count
+    let tail = if rest < count { count - rest - 1 } else { 0u64 }
+    for i in 0..std.num.min(rest, given) { c.infer_from(p, mut run, c.pool.part(s, i), c.pool.part(t, i), priority, false) }
+    if rest >= count || given < rest + tail { return }
+    let parts: Vec<TyId> = []
+    let flags: Vec<Modifiers> = []
+    for i in rest..given - tail { parts.push(c.pool.part(s, i)); flags.push(c.pool.get(s).fields[i].flags) }
+    let middle = c.tuple(p, parts, flags, c.pool.get(s).readonly)
+    c.infer_from(p, mut run, middle, c.pool.part(t, rest), priority, false)
+    for i in 0..tail { c.infer_from(p, mut run, c.pool.part(s, given - tail + i), c.pool.part(t, rest + 1 + i), priority, false) }
+}
+
+// `{ [K in keyof T]: F<T[K]> }` against an object gives T one member at a time.
+priv fn Checker.infer_mapped(mut c: Checker, p: Program, mut run: Inference, s: TyId, t: TyId, priority: u64) -> bool {
+    let scope = c.pool.get(t).node
+    let n = p.node_at(scope)
+    let own = p.bindings.parameter_key(scope, n.text)
+    let frame = c.enter_env(t)
+    let keys = c.type_of(p, n.children[0])
+    let variable = c.pool.variable(own, n.text)
+    let template = c.annotation(p, n)
+    c.close_env(frame)
+    if c.pool.kind(keys) == .KeyOf && c.pool.kind(c.pool.part(keys, 0)) == .Variable && run.slot_of(c.pool.get(c.pool.part(keys, 0)).target) is .Some(at) {
+        let whole = c.pool.part(keys, 0)
+        if !(c.pool.kind(s) is .Object | .Array | .Tuple) { return false }
+        let member = c.pool.alloc(TyData { kind: .Indexed, parts: [whole, variable] })
+        let holder = SymbolRef { scope_id: MAPPED_VALUE_SCOPE, index: run.depth }
+        // Read T[K] as a parameter of its own and see what each member gives it.
+        let stand_in = c.pool.variable(holder, "T[K]")
+        let pattern = c.replace_type(p, template, member, stand_in)
+        if c.pool.kind(s) is .Array | .Tuple {
+            let element = c.reverse(p, pattern, holder, c.element_of(p, s) ?? TY_ANY)
+            run.add(at, c.pool.unary(.Array, element), priority + FROM_MAPPED, false)
+            return true
+        }
+        let result = ty(.Object)
+        let source = c.shape(p, s)
+        for i in 0..c.pool.get(source).fields.len() {
+            let field = c.pool.get(source).fields[i]
+            if !field.index && (field.name == NAME_CALL || field.name == NAME_NEW) { continue }
+            field.ty = c.reverse(p, pattern, holder, c.force(p, field.ty))
+            if n.flags.optional { field.flags.optional = false }
+            if n.flags.readonly { field.flags.readonly = false }
+            result.fields.push(field)
+        }
+        if pattern == stand_in && !n.flags.optional && !n.flags.readonly && !n.flags.remove_optional && !n.flags.remove_readonly { run.add(at, s, priority + FROM_MAPPED, false) }
+        else { run.add(at, c.pool.alloc(move result), priority + FROM_MAPPED, false) }
+        return true
+    }
+    if c.pool.kind(keys) == .Variable && run.slot_of(c.pool.get(keys).target).is_some() {
+        let own_keys = c.keys_of(p, s)
+        c.infer_from(p, mut run, own_keys, keys, priority + 16, false)
+        let whole = c.shape(p, s)
+        let all = ty(.Union)
+        for i in 0..c.pool.get(whole).fields.len() { c.pool.include(mut all, c.force(p, c.pool.field_type(whole, i))) }
+        if !all.parts.is_empty() { c.infer_from(p, mut run, c.pool.collapse(move all), template, priority, false) }
+        return true
+    }
+    false
+}
+
+priv const MAPPED_VALUE_SCOPE: u64 = 4294967289
+
+priv fn Checker.reverse(mut c: Checker, p: Program, pattern: TyId, holder: SymbolRef, value: TyId) -> TyId {
+    if c.pool.kind(pattern) == .Variable && c.pool.get(pattern).target == .Some(holder) { return value }
+    // A value that contains itself would be taken apart forever.
+    if c.reversing >= MAX_REVERSED { return TY_UNKNOWN }
+    c.reversing = c.reversing + 1
+    let run = Inference { slots: [Slot { key: holder }] }
+    c.infer(p, mut run, value, pattern, 0)
+    let result = c.inferred(p, run, 0, TY_UNKNOWN)
+    c.reversing = c.reversing - 1
+    result
+}
+
+// `t` with every occurrence of one type replaced by another, where it is
+// reachable without reading syntax again.
+priv fn Checker.replace_type(mut c: Checker, p: Program, t: TyId, old: TyId, new_type: TyId) -> TyId {
+    if t == old { return new_type }
+    if !c.pool.get(t).generic || c.pool.kind(t) == .Variable { return t }
+    let data = if c.pool.kind(t) is .Function | .Construct && c.pool.get(t).lazy { c.pool.get(c.signature(p, t)).to_owned() } else { c.pool.get(t).to_owned() }
+    let changed = c.pool.kind(t) is .Function | .Construct && c.pool.get(t).lazy
+    for part in mut data.parts { let next = c.replace_type(p, part, old, new_type); changed = changed || next != part; part = next }
+    for field in mut data.fields { let next = c.replace_type(p, field.ty, old, new_type); changed = changed || next != field.ty; field.ty = next }
+    // Type arguments bound to an alias parameter stand in its environment.
+    for item in mut data.env { let next = c.replace_type(p, item.value, old, new_type); changed = changed || next != item.value; item.value = next }
+    if changed { c.pool.alloc(move data) } else { t }
+}
+
+priv fn Checker.contravariant(mut c: Checker, p: Program, key: SymbolRef, sample: TyId, i: u64) -> bool {
+    c.variance_of(p, key, sample, i) == 2
+}
+
+fn Checker.infer_signatures(mut c: Checker, p: Program, mut run: Inference, s: TyId, t: TyId, priority: u64) {
+    for construct in [false, true] {
+        let own = c.signatures_of(p, s, construct)
+        let wanted = c.signatures_of(p, t, construct)
+        let count = std.num.min(own.len(), wanted.len())
+        for i in 0..count {
+            // The last overloads stand for the rest.
+            c.infer_signature(p, mut run, own[own.len() - count + i], wanted[wanted.len() - count + i], priority)
+        }
+    }
+}
+
+priv fn Checker.infer_signature(mut c: Checker, p: Program, mut run: Inference, source: TyId, t: TyId, priority: u64) {
+    let s = if c.pool.arity(source) > 1 { c.base_signature(p, source) } else { source }
+    let given = c.pool.get(s).fields.len()
+    let wanted = c.pool.get(t).fields.len()
+    run.contra = !run.contra
+    for i in 0..wanted {
+        let field = c.pool.get(t).fields[i]
+        if field.flags.rest {
+            if c.pool.kind(c.force(p, field.ty)) == .Array {
+                for j in i..given { c.infer_from(p, mut run, c.parameter_at(p, s, j) ?? TY_ANY, c.pool.part(c.force(p, field.ty), 0), priority, false) }
+            } else { c.infer_from(p, mut run, c.rest_tuple(p, s, i), field.ty, priority, false) }
+            break
+        }
+        if c.parameter_at(p, s, i) is .Some(own) { c.infer_from(p, mut run, own, field.ty, priority, false) }
+    }
+    run.contra = !run.contra
+    let result = c.force(p, c.pool.result(s))
+    let expected = c.force(p, c.pool.result(t))
+    if c.pool.kind(expected) == .Predicate {
+        if c.pool.kind(result) == .Predicate { c.infer_from(p, mut run, c.pool.part(result, 0), c.pool.part(expected, 0), priority, false) }
+        return
+    }
+    if c.pool.kind(result) == .Predicate { result = TY_BOOLEAN }
+    c.infer_from(p, mut run, result, expected, priority, false)
+}
+
+// The parameters from `first` on, as a tuple.
+fn Checker.rest_tuple(mut c: Checker, p: Program, sig: TyId, first: u64) -> TyId {
+    let parts: Vec<TyId> = []
+    let flags: Vec<Modifiers> = []
+    for i in first..std.num.max(first, c.pool.get(sig).fields.len()) {
+        let field = c.pool.get(sig).fields[i]
+        parts.push(c.force(p, field.ty))
+        flags.push(Modifiers { optional: field.flags.optional, rest: field.flags.rest })
+    }
+    c.tuple(p, parts, flags, false)
+}
+
+// A generic signature with each type parameter at its bound.
+fn Checker.base_signature(mut c: Checker, p: Program, sig: TyId) -> TyId {
+    let args: Vec<TyId> = []
+    for i in 1..c.pool.arity(sig) {
+        let bound = c.constraint_of(p, c.pool.part(sig, i))
+        args.push(if c.pool.get(bound).generic { TY_ANY } else { bound })
+    }
+    c.explicit(p, sig, args)
+}
+
+// A generic signature as the target would call it.
+fn Checker.instantiated_for(mut c: Checker, p: Program, sig: TyId, target: TyId) -> TyId {
+    let run = c.start_inference(sig)
+    let plain = c.pool.get(sig).to_owned()
+    plain.parts.truncate(1)
+    let open = c.pool.alloc(move plain)
+    for i in 0..c.pool.get(open).fields.len() {
+        let field = c.pool.get(open).fields[i]
+        if field.flags.rest && c.pool.kind(field.ty) == .Variable { c.infer(p, mut run, c.rest_tuple(p, target, i), field.ty, 0) }
+        else if c.parameter_at(p, target, i) is .Some(given) {
+            c.infer(p, mut run, given, if field.flags.rest { c.element_of(p, field.ty) ?? TY_ANY } else { field.ty }, 0)
+        }
+    }
+    c.infer(p, mut run, c.force(p, c.pool.result(target)), c.pool.result(open), FROM_RETURN)
+    c.instantiate_signature(p, sig, run)
+}
+
+fn Checker.start_inference(c: Checker, sig: TyId) -> Inference {
+    let run = Inference {}
+    for i in 1..c.pool.arity(sig) { if c.pool.get(c.pool.part(sig, i)).target is .Some(key) { run.slots.push(Slot { key }) } }
+    move run
+}
+
+fn Checker.instantiate_signature(mut c: Checker, p: Program, sig: TyId, run: Inference) -> TyId {
+    let env = c.solution(p, sig, run)
+    c.applied_with(p, sig, env)
+}
+
+// The argument chosen for every type parameter so far. One without evidence
+// takes its default, then its bound.
+fn Checker.solution(mut c: Checker, p: Program, sig: TyId, run: Inference) -> Vec<Substitution> {
+    let env: Vec<Substitution> = []
+    for i in 0..run.slots.len() {
+        let slot = c.pool.part(sig, i + 1)
+        let bound = c.substitute(p, c.constraint_of(p, slot), c.mapping(env))
+        let value = TY_UNKNOWN
+        if run.slots[i].fixed is .Some(chosen) { value = chosen }
+        else if run.slots[i].candidates.is_empty() && run.slots[i].contra.is_empty() {
+            value = bound
+            let fallback = c.slot_default(p, slot, env)
+            if fallback != TY_ANY { value = c.substitute(p, fallback, c.mapping(env)) }
+        } else { value = c.inferred(p, run, i, c.constraint_of(p, slot)) }
+        env.push(Substitution { key: run.slots[i].key, value })
+    }
+    // Bounds may mention parameters that come later.
+    let mapping = c.mapping(env)
+    for i in 0..env.len() {
+        let slot = c.pool.part(sig, i + 1)
+        let bound = c.substitute(p, c.constraint_of(p, slot), mapping)
+        if bound != TY_UNKNOWN && run.slots[i].fixed.is_none() && !c.assignable(p, env[i].value, bound) { env[i].value = bound }
+    }
+    move env
+}
+
+// Whether a bound keeps literal arguments literal.
+priv fn Checker.keeps_literals(mut c: Checker, p: Program, bound: TyId) -> bool {
+    let kind = c.pool.kind(c.force(p, bound))
+    if kind is .Union | .Intersection {
+        for i in 0..c.pool.arity(bound) { if c.keeps_literals(p, c.pool.part(bound, i)) { return true } }
+        return false
+    }
+    kind.primitive() && !kind.is_nullish() || kind is .KeyOf | .Conditional | .Indexed || (kind == .Variable && c.constraint_of(p, bound) != TY_UNKNOWN && c.keeps_literals(p, c.constraint_of(p, bound)))
+}
+
+fn Checker.inferred(mut c: Checker, p: Program, run: Inference, i: u64, bound: TyId) -> TyId {
+    if run.slots[i].fixed is .Some(chosen) { return chosen }
+    let candidates = run.slots[i].candidates.clone()
+    if candidates.is_empty() {
+        if run.slots[i].contra.is_empty() { return TY_UNKNOWN }
+        let result = run.slots[i].contra[0]
+        for other in run.slots[i].contra { if other != result && c.assignable(p, other, result) { result = other } }
+        // Unrelated uses need a value that is all of them.
+        for other in run.slots[i].contra { if !c.assignable(p, result, other) { result = c.pool.intersect(result, other) } }
+        return result
+    }
+    let literal = c.keeps_literals(p, bound)
+    if !literal { for item in mut candidates { item = if run.slots[i].top_level || c.pool.kind(item) != .Union { c.pool.widen(item) } else { item } } }
+    else { for item in mut candidates { item = c.pool.settled(item) } }
+    let best = c.common_supertype(p, candidates, literal || run.slots[i].priority >= FROM_RETURN)
+    if !run.slots[i].contra.is_empty() && best != TY_NEVER {
+        let fits = for other in run.slots[i].contra { if c.assignable(p, best, other) { break true } } else { false }
+        if !fits {
+            let result = run.slots[i].contra[0]
+            for other in run.slots[i].contra { if other != result && c.assignable(p, other, result) { result = other } }
+            return result
+        }
+    }
+    best
+}
+
+fn Checker.common_supertype(mut c: Checker, p: Program, candidates: Vec<TyId>, combine: bool) -> TyId {
+    if candidates.len() == 1 { return candidates[0] }
+    if combine {
+        let all = ty(.Union)
+        for item in candidates { c.pool.include(mut all, item) }
+        return c.pool.collapse(move all)
+    }
+    // null and undefined join whatever else was found.
+    let nullish = ty(.Union)
+    let best: Option<TyId> = .None
+    for item in candidates {
+        if c.nulls && c.pool.kind(item) is .Null | .Undefined { c.pool.include(mut nullish, item); continue }
+        let .Some(current) = best else { best = .Some(item); continue }
+        if c.assignable(p, current, item) { best = .Some(item) }
+    }
+    let .Some(chosen) = best else { return c.pool.collapse(move nullish) }
+    if nullish.parts.is_empty() { return chosen }
+    c.pool.include(mut nullish, chosen)
+    c.pool.collapse(move nullish)
+}

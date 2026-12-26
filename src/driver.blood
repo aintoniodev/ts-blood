@@ -10,6 +10,8 @@ pub struct Stats {
     emit: u64 = 0,
     total: u64 = 0,
     lines: u64 = 0,
+    lib_files: u64 = 0,
+    lib_lines: u64 = 0,
     types: u64 = 0,
     instantiations: u64 = 0,
     mapped_types: u64 = 0,
@@ -27,7 +29,7 @@ fn milliseconds(t: u64) -> str {
 }
 
 fn Stats.format(s: Stats, p: Program) -> str {
-    let text = "files: ${p.files.len()}\nlines: ${s.lines}\nnodes: ${p.bindings.node_count}\n"
+    let text = "files: ${p.files.len()}\nlines: ${s.lines}\nlib_files: ${s.lib_files}\nlib_lines: ${s.lib_lines}\nnodes: ${p.bindings.node_count}\n"
     text.push("symbols: ${p.bindings.symbol_count}\ntypes: ${s.types}\n")
     text.push("instantiations: ${s.instantiations}\nmapped_types: ${s.mapped_types}\n")
     text.push("indexed_accesses: ${s.indexed_accesses}\nkey_queries: ${s.key_queries}\n")
@@ -39,7 +41,7 @@ fn Stats.format(s: Stats, p: Program) -> str {
 }
 
 // Paths to load, in the order found, and the index of each.
-priv struct Queue { paths: Vec<str> = [], indices: std.Map<str, u64> = std.Map.new<str, u64>() }
+priv struct Queue { paths: Vec<str> = [], indices: std.Map<str, u64> = std.Map.new<str, u64>(), libraries: str = "" }
 
 priv fn Queue.add(mut q: Queue, move path: str) -> u64 {
     if q.indices.get_cloned_str(path) is .Some(index) { return index }
@@ -51,7 +53,11 @@ priv fn Queue.add(mut q: Queue, move path: str) -> u64 {
 
 priv fn link_source(opt: Options, mut resolver: Resolver, mut file: SourceFile, mut queue: Queue, mut errors: Vec<Diagnostic>) needs { std.sys.Fs } {
     for reference in file.references {
-        if reference.path {
+        if reference.kind == .Lib {
+            if queue.libraries.is_empty() { continue }
+            if library_file(queue.libraries, reference.name) is .Some(path) { let _ = queue.add(move path) }
+            else if !file.library { report(mut errors, file.path, Position {}, 2726, "Cannot find lib definition for '${reference.name}'.") }
+        } else if reference.kind == .Path {
             let path = join_path(parent_dir(file.path), reference.name)
             if file_exists(path) { let _ = queue.add(move path) }
             else if !is_source(path) && first_file(path, false) is .Some(found) { let _ = queue.add(move found) }
@@ -142,6 +148,18 @@ pub fn load_program(move options: Options, mut stats: Stats, mut errors: Vec<Dia
     }
     stats.io = stats.io + std.perf.now_ns() - start
     let queue = Queue {}
+    let files: Vec<SourceFile> = []
+    if !options.no_lib {
+        // Without an installation the few declarations built in have to do.
+        if library_dir(options) is .Some(dir) {
+            let libraries = library_files(options, dir, mut errors)
+            for path in move libraries { let _ = queue.add(move path) }
+            queue.libraries = move dir
+        } else {
+            files.push(prelude(mut errors))
+            let _ = queue.add(files[0].path.clone())
+        }
+    }
     for path in move paths { let _ = queue.add(move path) }
     let resolver = Resolver {}
     let anchor = join_path(options.base, "tsconfig.json")
@@ -151,7 +169,6 @@ pub fn load_program(move options: Options, mut stats: Stats, mut errors: Vec<Dia
         if resolver.type_package(options, anchor, name) is .Some(path) { let _ = queue.add(move path) }
         else { report(mut errors, "", Position {}, 2688, "Cannot find type definition file for '$name'.") }
     }
-    let files: Vec<SourceFile> = []
     while files.len() < queue.paths.len() {
         start = std.perf.now_ns()
         let loaded = load_wave(queue.paths[files.len()..queue.paths.len()], options.checkers)
@@ -160,6 +177,11 @@ pub fn load_program(move options: Options, mut stats: Stats, mut errors: Vec<Dia
         for item in move loaded {
             let LoadedFile { file, errors: found, .. } = move item
             stats.lines = stats.lines + file.lines
+            if !queue.libraries.is_empty() && file.path.starts_with(queue.libraries) && std.path.relative(queue.libraries, file.path).starts_with("lib.") {
+                file.library = true
+                stats.lib_files = stats.lib_files + 1
+                stats.lib_lines = stats.lib_lines + file.lines
+            }
             errors.append_move(move found)
             link_source(options, mut resolver, mut file, mut queue, mut errors)
             files.push(move file)
@@ -171,6 +193,11 @@ pub fn load_program(move options: Options, mut stats: Stats, mut errors: Vec<Dia
     // stop checking, while a syntax or configuration error does.
     let checkable = errors.is_empty()
     let bindings = bind_parallel(mut files, mut errors, options.checkers, options.skip_lib_check)
+    if options.no_lib {
+        for name in ["Array", "Boolean", "Function", "IArguments", "Number", "Object", "RegExp", "String"] {
+            if bindings.own(0, name).is_none() { report(mut errors, "", Position {}, 2318, "Cannot find global type '$name'.") }
+        }
+    }
     stats.bind = std.perf.now_ns() - start
     Program { options: move options, files: move files, bindings: move bindings, checkable }
 }

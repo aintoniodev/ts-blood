@@ -10,23 +10,19 @@ priv fn cli_error(code: u64, message: str) -> u8 needs { std.sys.Stdio } {
     1
 }
 
+priv struct Setting { name: str, value: str }
+
 // The compiled program is handed over in `kept`, so the caller decides whether
 // to free it: main ends the process instead.
-fn cli(args: Vec<str>, mut kept: Option<Program>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+fn cli(args: Vec<str>, mut kept: Option<Program>, home: str = "", lib_dir: str = "") -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let start = std.perf.now_ns()
     let inputs: Vec<str> = []
     let project = ""
-    let strict: Option<bool> = .None
-    let no_emit: Option<bool> = .None
-    let skip_lib: Option<bool> = .None
-    let diagnostics = false
+    let switches: Vec<Setting> = []
+    let settings: Vec<Setting> = []
     let checkers = 0u64
     let single_threaded = false
-    let fast = false
     let ignore_config = false
-    let list_files = false
-    let out_dir = ""
-    let root_dir = ""
     let i = 0u64
     while i < args.len() {
         let arg = args[i]
@@ -34,50 +30,43 @@ fn cli(args: Vec<str>, mut kept: Option<Program>) -> u8 needs { std.sys.Fs, std.
         if arg == "--version" || arg == "-v" { print_line("ts-blood 0.1.0")?; return 0 }
         if arg == "--help" || arg == "-h" {
             print_line("ts-blood [files ... | -p <tsconfig.json>] [--noEmit] [--strict] [--skipLibCheck] [--diagnostics]")?
+            print_line("  --target ES2022, --lib ES2022,DOM and --noLib choose the library files; TS_BLOOD_LIB_DIR says where they are.")?
             print_line("  --listFilesOnly prints the files of the program and exits.")?
             print_line("  --singleThreaded uses one thread, --checkers N caps the workers, --fast checks on every core.")?
             return 0
         }
-        if arg == "-p" || arg == "--project" || arg == "--checkers" || arg == "--outDir" || arg == "--rootDir" {
+        if !arg.starts_with("-") { inputs.push(std.path.normalize(arg)); continue }
+        let name = case_name("Lowercase", copy_range(arg, if arg.starts_with("--") { 2 } else { 1 }, arg.len()))
+        if name == "p" { name = "project" } else if name == "t" { name = "target" } else if name == "m" { name = "module" }
+        let probe = Options {}
+        if probe.assign(name, "") {
             if i == args.len() { return cli_error(6044, "Compiler option '$arg' expects an argument.") }
-            if arg == "--checkers" {
+            if name == "checkers" {
                 checkers = std.num.parse_u64(args[i]) ?? 0
                 if checkers == 0 { return cli_error(5024, "Compiler option 'checkers' requires a positive integer.") }
-            } else if arg == "--outDir" { out_dir = args[i].clone() }
-            else if arg == "--rootDir" { root_dir = args[i].clone() }
-            else { project = args[i].clone() }
+            } else if name == "project" { project = args[i].clone() }
+            else { settings.push(Setting { name: move name, value: args[i].clone() }) }
             i = i + 1
-        } else if arg == "--strict" || arg == "--noEmit" || arg == "--skipLibCheck" || arg == "--diagnostics" ||
-            arg == "--singleThreaded" || arg == "--fast" || arg == "--pretty" || arg == "--listFilesOnly" || arg == "--ignoreConfig" {
+        } else if probe.switch(name, true) {
             let enabled = true
             if i < args.len() && (args[i] == "true" || args[i] == "false") {
                 enabled = args[i] == "true"
                 i = i + 1
             }
-            if arg == "--strict" { strict = .Some(enabled) }
-            else if arg == "--noEmit" { no_emit = .Some(enabled) }
-            else if arg == "--skipLibCheck" { skip_lib = .Some(enabled) }
-            else if arg == "--diagnostics" { diagnostics = enabled }
-            else if arg == "--listFilesOnly" { list_files = enabled }
-            else if arg == "--ignoreConfig" { ignore_config = enabled }
-            else if arg == "--singleThreaded" { single_threaded = enabled }
-            else if arg == "--fast" { fast = enabled }
-        } else if arg.starts_with("-") { return cli_error(5023, "Unknown compiler option '$arg'.") }
-        else { inputs.push(std.path.normalize(arg)) }
+            if name == "ignoreconfig" { ignore_config = enabled }
+            else if name == "singlethreaded" { single_threaded = enabled }
+            else { switches.push(Setting { name: move name, value: if enabled { "on" } else { "" } }) }
+        } else { return cli_error(5023, "Unknown compiler option '$arg'.") }
     }
     if !project.is_empty() && !inputs.is_empty() { return cli_error(5042, "Option 'project' cannot be mixed with source files on a command line.") }
     if inputs.is_empty() && project.is_empty() && !ignore_config { project = "tsconfig.json" }
     let errors: Vec<Diagnostic> = []
     let options = if !project.is_empty() { load_config(project, mut errors) } else { Options { files: move inputs } }
-    if strict is .Some(value) { options.strict = value }
-    if no_emit is .Some(value) { options.no_emit = value }
-    if skip_lib is .Some(value) { options.skip_lib_check = value }
-    if !out_dir.is_empty() { options.out_dir = move out_dir }
-    if !root_dir.is_empty() { options.root_dir = move root_dir }
-    options.diagnostics = diagnostics
+    for item in switches { let _ = options.switch(item.name, !item.value.is_empty()) }
+    for item in settings { let _ = options.assign(item.name, item.value) }
     options.checkers = if single_threaded { 1 } else { checkers }
-    options.fast = fast
-    options.list_files = list_files
+    options.home = home.clone()
+    options.lib_dir = lib_dir.clone()
     let stats = Stats { io: std.perf.now_ns() - start }
     let p = load_program(move options, mut stats, mut errors)
     if p.options.list_files {
@@ -99,7 +88,7 @@ fn cli(args: Vec<str>, mut kept: Option<Program>) -> u8 needs { std.sys.Fs, std.
         if i > 0 && duplicate(errors[i], errors[i - 1]) { continue }
         print_line(errors[i].format())?
     }
-    if diagnostics {
+    if p.options.diagnostics {
         let summary = stats.format(p)
         std.sys.Stdio.write_out(summary)?
     }
@@ -118,7 +107,7 @@ priv fn exit_keeping(_program: Option<Program>, code: u8) needs { std.os.Libc } 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let kept: Option<Program> = .None
-        let code = try { cli(std.os.args(), mut kept)? } catch {
+        let code = try { cli(std.os.args(), mut kept, parent_dir(std.sys.Fs.resolve("/proc/self/exe") ?? "."), std.os.env("TS_BLOOD_LIB_DIR") ?? "")? } catch {
             std.sys.IoError { path, .. } => cli_error(5033, "I/O error accessing '$path'."),
         }
         exit_keeping(kept, code)

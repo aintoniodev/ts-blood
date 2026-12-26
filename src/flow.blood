@@ -1,18 +1,5 @@
 namespace tsblood
 
-fn always_exits(n: Node) -> bool {
-    if n.kind is .Return | .Throw | .Break | .Continue { return true }
-    if n.kind == .If && n.children.len() == 3 { return always_exits(n.children[1]) && always_exits(n.children[2]) }
-    if n.kind is .Function | .Arrow | .Method {
-        if n.child(.Block) is .Some(body) { return always_exits(body) }
-        return false
-    }
-    if n.kind == .Block && !n.children.is_empty() {
-        return always_exits(n.children[n.children.len() - 1])
-    }
-    false
-}
-
 fn TyPool.truth_part(mut pool: TyPool, t: TyId, truth: bool) -> TyId {
     let kind = pool.kind(t)
     if kind == .Union {
@@ -23,18 +10,182 @@ fn TyPool.truth_part(mut pool: TyPool, t: TyId, truth: bool) -> TyId {
         }
         return pool.collapse(move out)
     }
-    if kind == .Boolean { return pool.literal(if truth { "true" } else { "false" }) }
+    if kind == .Boolean { return if truth { TY_TRUE } else { TY_FALSE } }
+    if kind == .Unknown { return if truth { TY_EMPTY } else { t } }
+    if kind == .Variable && truth { return pool.non_nullable(t) }
     if kind == .Number && !truth { return pool.literal("0") }
     if kind == .String && !truth { return pool.string_literal("") }
-    let text = pool.text(pool.get(t).name)
-    let falsy = kind.is_nullish() || (kind == .BooleanLiteral && text == "false") ||
-        (kind == .StringLiteral && text.is_empty()) || (kind == .NumberLiteral && text == "0")
-    if (truth && falsy) || (!truth && !falsy && !(kind is .Any | .Unknown | .Variable)) { return TY_NEVER }
+    let value = if kind == .Enum { pool.part(t, 0) } else { t }
+    let text = pool.text(pool.get(value).name)
+    let falsy = kind.is_nullish() || (pool.kind(value) == .BooleanLiteral && text == "false") ||
+        (pool.kind(value) == .StringLiteral && text.is_empty()) || (pool.kind(value) == .NumberLiteral && (text == "0" || text == "-0")) ||
+        (kind == .BigIntLiteral && text == "0n")
+    let sure = kind.is_literal() || kind.object_like() || (kind == .Enum && value != TY_NUMBER) || kind == .UniqueSymbol || kind == .Symbol
+    if (truth && falsy) || (!truth && !falsy && sure && t != TY_EMPTY) { return TY_NEVER }
     t
 }
 
+// A name or a member path below it, as facts are kept.
+@derive(Copy)
+struct Path { key: SymbolRef, name: Name }
+
+fn Checker.path_of(mut c: Checker, p: Program, n: Node) -> Option<Path> {
+    match n.kind {
+        .Identifier => {
+            if n.text == "undefined" { return .None }
+            .Some(Path { key: p.value_key(n.scope_id, n.text)?, name: NO_NAME })
+        },
+        .This => .Some(Path { key: THIS_KEY, name: NO_NAME }),
+        .Group | .NonNull => c.path_of(p, n.children[0]),
+        .Binary if n.text == "=" => c.path_of(p, n.children[0]),
+        .Member | .Element => {
+            let step = if n.kind == .Member { n.text.clone() }
+                else if n.children[1].kind is .String | .Number { unquote(n.children[1].text) }
+                else if n.children[1].kind == .Template && n.children[1].children.len() == 1 { unquote(n.children[1].children[0].text) }
+                else if n.children[1].kind == .Identifier && p.value_key(n.scope_id, n.children[1].text) is .Some(key) &&
+                    (p.decl(p.bindings.symbol(key).sites[0]).flags.constant || (p.bindings.symbol(key).sites[0].kind is .Variable | .Parameter && !p.bindings.assigned.contains(key))) { "[${n.children[1].text}]" }
+                else { return .None }
+            let below = c.path_of(p, n.children[0])?
+            let name = if below.name == NO_NAME { c.pool.intern(step) } else { c.pool.intern("${c.pool.text(below.name)}.$step") }
+            .Some(Path { key: below.key, name })
+        },
+        _ => .None,
+    }
+}
+
+@derive(Copy)
+priv enum Known { Holds(TyId), Lost, Silent }
+
+// What the facts from `first` on say. An assignment to `a` or `a.b` takes back
+// everything said before about members below it.
+priv fn Checker.last_fact(c: Checker, facts: [Fact], key: SymbolRef, path: Name) -> Known {
+    let i = facts.len()
+    while i > 0 {
+        i = i - 1
+        let fact = facts[i]
+        if fact.key != key { continue }
+        if fact.killed {
+            if fact.path == path || fact.path == NO_NAME { return .Lost }
+            let below = c.pool.text(path)
+            let root = c.pool.text(fact.path)
+            if below.starts_with(root) && below.len() > root.len() && below.byte(root.len()) == 46 { return .Lost }
+        } else if fact.path == path { return .Holds(fact.value) }
+    }
+    .Silent
+}
+
+fn Checker.fact(c: Checker, key: SymbolRef, path: Name) -> Option<TyId> {
+    if c.last_fact(c.facts, key, path) is .Holds(value) { .Some(value) } else { .None }
+}
+
+fn Checker.assume(mut c: Checker, key: SymbolRef, path: Name, value: TyId) { push_fact(mut c.facts, Fact { key, path, value }) }
+
+fn Checker.kill(mut c: Checker, key: SymbolRef, path: Name) { push_fact(mut c.facts, Fact { key, path, value: TY_ANY, killed: true }) }
+
+fn Checker.assign(mut c: Checker, p: Program, path: Path, value: TyId) {
+    c.kill(path.key, path.name)
+    c.assume(path.key, path.name, c.pool.plain(value))
+}
+
+// `null` and `undefined` say nothing about what a variable is for.
+fn nothing_yet(n: Node) -> bool { n.kind == .Null || (n.kind == .Identifier && n.text == "undefined") }
+
+// Declared without a type or a value, a variable has the type it was last given.
+fn Checker.evolves(c: Checker, p: Program, key: SymbolRef) -> bool {
+    if key == THIS_KEY || !c.implicit { return false }
+    let site = p.bindings.symbol(key).sites[0]
+    if site.kind != .Variable { return false }
+    let decl = p.decl(site)
+    if decl.child(.Initializer) is .Some(init) && (decl.flags.constant || !nothing_yet(init.children[0])) { return false }
+    !decl.flags.ambient && !decl.has(.Annotation) && p.bindings.scopes[key.scope_id].kind != .ForOf && p.bindings.scopes[key.scope_id].kind != .ForIn
+}
+
+// After `x = value`, a union holds only the members the value can be.
+fn Checker.assigned_type(mut c: Checker, p: Program, declared: TyId, value: TyId) -> TyId {
+    let whole = c.force(p, declared)
+    if c.pool.kind(whole) == .Boolean && c.pool.kind(value) == .BooleanLiteral { return c.pool.settled(value) }
+    if c.pool.kind(whole) != .Union || value == TY_ANY { return declared }
+    let result = ty(.Union)
+    let parts: Vec<TyId> = if c.pool.kind(value) == .Union { c.pool.get(value).parts.clone() } else { [value] }
+    for i in 0..c.pool.arity(whole) {
+        let part = c.pool.part(whole, i)
+        for one in parts { if c.assignable(p, one, part) { c.pool.include(mut result, part); break } }
+    }
+    if result.parts.is_empty() { declared } else { c.pool.collapse(move result) }
+}
+
+struct JumpTarget { mark: u64, label: str, breaks: Vec<Vec<Fact>> }
+
+struct Branch { facts: Vec<Fact>, dead: bool }
+
+// What was found out since `mark`, taken off the stack.
+fn Checker.take_branch(mut c: Checker, mark: u64) -> Branch {
+    let facts: Vec<Fact> = c.facts[mark..c.facts.len()].to_vec()
+    c.facts.truncate(mark)
+    Branch { facts: move facts, dead: std.mem.replace(mut c.dead, false) }
+}
+
+priv fn Checker.replay(mut c: Checker, facts: [Fact]) { for fact in facts { push_fact(mut c.facts, fact) } }
+
+// Continue from wherever any of the branches ends.
+fn Checker.join(mut c: Checker, p: Program, branches: Vec<Branch>) {
+    let live: Vec<u64> = []
+    for i in 0..branches.len() { if !branches[i].dead { live.push(i) } }
+    if live.is_empty() { c.dead = true; if !branches.is_empty() { c.replay(branches[0].facts) }; return }
+    if live.len() == 1 { c.replay(branches[live[0]].facts); return }
+    let seen: Vec<Path> = []
+    let news: Vec<Fact> = []
+    for i in live {
+        for fact in branches[i].facts {
+            let known = for one in seen { if one.key == fact.key && one.name == fact.path { break true } } else { false }
+            if known { continue }
+            seen.push(Path { key: fact.key, name: fact.path })
+            let merged = ty(.Union)
+            let lost = false
+            for j in live {
+                let value: Option<TyId> = match c.last_fact(branches[j].facts, fact.key, fact.path) {
+                    .Holds(found) => .Some(found), .Lost => .None, .Silent => c.fact(fact.key, fact.path),
+                }
+                if value.is_none() && fact.path == NO_NAME && fact.key != THIS_KEY { value = .Some(c.value(p, p.follow(fact.key))) }
+                if value is .Some(found) { c.pool.include(mut merged, found) } else { lost = true }
+            }
+            // The type a check left out comes back when the other branch has it.
+            news.push(Fact { key: fact.key, path: fact.path, value: c.pool.collapse(move merged), killed: lost })
+        }
+    }
+    for fact in news { if fact.path == NO_NAME { push_fact(mut c.facts, fact) } }
+    for fact in news { if fact.path != NO_NAME { push_fact(mut c.facts, fact) } }
+}
+
+// Before a loop or `catch`, any write below `n` may already have happened.
+fn Checker.expect_writes(mut c: Checker, p: Program, n: Node) {
+    if n.kind is .Function | .Arrow | .Method | .Class { return }
+    for child in n.children { c.expect_writes(p, child) }
+    if !(n.kind == .Update || (n.kind == .Binary && precedence(n.text) == 2)) { return }
+    if n.children[0].kind is .Array | .Object { c.pattern_writes(p, n.children[0]); return }
+    let .Some(path) = c.path_of(p, n.children[0]) else { return }
+    if path.name != NO_NAME { c.kill(path.key, path.name); return }
+    let .Some(current) = c.fact(path.key, NO_NAME) else { c.kill(path.key, NO_NAME); return }
+    let declared = c.value(p, path.key)
+    let written = declared
+    if n.kind == .Binary && n.text == "=" {
+        c.quiet = c.quiet + 1
+        let value = c.contextual(p, n.children[1], declared)
+        c.quiet = c.quiet - 1
+        written = if c.evolves(p, path.key) { c.initial(value, false) } else { c.assigned_type(p, declared, value) }
+    }
+    let both = c.pool.either(current, written)
+    c.kill(path.key, NO_NAME)
+    c.assume(path.key, NO_NAME, both)
+}
+
+priv fn Checker.pattern_writes(mut c: Checker, p: Program, n: Node) {
+    if n.kind is .Identifier | .Member { if c.path_of(p, n) is .Some(path) { c.kill(path.key, path.name) }; return }
+    for child in n.children { c.pattern_writes(p, child) }
+}
+
 @derive(Copy, Eq)
-enum GuardKind { Truth, TypeOf, Instance, HasKey, Equals, Nullish }
+enum GuardKind { Truth, TypeOf, Instance, HasKey, Equals, Nullish, Predicate }
 
 @derive(Copy)
 struct Guard {
@@ -44,123 +195,369 @@ struct Guard {
     value: TyId = TY_ANY,
 }
 
-fn TyPool.narrowed(mut pool: TyPool, value: TyId, guard: Guard) -> TyId {
-    let kind = pool.kind(value)
-    if kind == .Union {
-        let result = ty(.Union)
-        for i in 0..pool.arity(value) {
-            let part = pool.narrowed(pool.part(value, i), guard)
-            pool.include(mut result, part)
-        }
-        return pool.collapse(move result)
+priv fn Checker.typeof_matches(mut c: Checker, p: Program, t: TyId, name: str) -> bool {
+    let base = c.pool.base(t)
+    match name {
+        "string" => base == .String, "number" => base == .Number, "boolean" => base == .Boolean, "bigint" => base == .BigInt,
+        "symbol" => base == .Symbol, "undefined" => c.pool.kind(t) is .Undefined | .Void,
+        "function" => c.pool.kind(t).callable() || (c.pool.kind(t) is .Object | .Intersection && (c.is_callable(p, t) || c.pool.get(t).target.is_some() && c.pool.get(t).target == c.globals.function)),
+        "object" => t != TY_VOID && base == .Null || (!c.pool.kind(t).primitive() && !c.pool.kind(t).callable() && !(c.pool.kind(t) is .Object && c.is_callable(p, t))),
+        _ => false,
     }
-    let yes = guard.positive
-    if guard.kind == .Truth { return pool.truth_part(value, yes) }
-    if guard.kind == .Nullish {
-        if kind is .Unknown | .Any && yes { return pool.either(TY_NULL, TY_UNDEFINED) }
-        return if kind.is_nullish() == yes { value } else { TY_NEVER }
-    }
-    if guard.kind == .HasKey {
-        if pool.get(value).field(guard.key) is .Some(field) {
-            if yes || field.flags.optional { return value }
-        } else if !yes || pool.get(value).index_type(false).is_some() { return value }
-        else if kind is .Any | .Unknown || (kind == .Object && pool.get(value).fields.is_empty()) {
-            let extended = ty(.Object)
-            extended.with_field(guard.key, TY_UNKNOWN)
-            return pool.alloc(move extended)
-        }
-        return TY_NEVER
-    }
-    if kind is .Any | .Unknown { return if yes { guard.value } else { value } }
-    let matched = if guard.kind == .TypeOf {
-        if guard.key == NAME_OBJECT { kind is .Object | .Tuple | .Array | .Null | .Intersection | .Promise }
-        else { pool.base(value) == pool.kind(guard.value) }
-    } else if guard.kind == .Instance {
-        let class = pool.get(guard.value).target
-        if pool.get(value).target.is_some() && class.is_some() { pool.get(value).target == class }
-        else { pool.get(value).name == pool.get(guard.value).name || pool.assignable(value, guard.value, true) }
-    } else { pool.assignable(value, guard.value, true) }
-    if matched == yes { return value }
-    if yes && guard.kind == .Equals && pool.assignable(guard.value, value, true) { return guard.value }
-    TY_NEVER
 }
 
-fn TyPool.narrow_member(mut pool: TyPool, value: TyId, name: Name, guard: Guard) -> TyId {
-    if pool.kind(value) == .Union {
+priv fn typeof_type(name: str) -> TyId {
+    match name {
+        "string" => TY_STRING, "number" => TY_NUMBER, "boolean" => TY_BOOLEAN, "bigint" => TY_BIGINT,
+        "symbol" => TY_SYMBOL, "undefined" => TY_UNDEFINED, "object" => TY_OBJECT, _ => TY_NEVER,
+    }
+}
+
+fn Checker.narrowed(mut c: Checker, p: Program, value: TyId, guard: Guard) -> TyId {
+    let whole = c.force(p, value)
+    let kind = c.pool.kind(whole)
+    if kind == .Union {
         let result = ty(.Union)
-        for i in 0..pool.arity(value) {
-            let part = pool.narrow_member(pool.part(value, i), name, guard)
-            pool.include(mut result, part)
+        let matched = false
+        if guard.kind is .Instance | .Predicate && guard.positive {
+            // Prefer the members that fit as they are over overlaps.
+            for i in 0..c.pool.arity(whole) {
+                let part = c.pool.part(whole, i)
+                if part != TY_ANY && c.assignable(p, part, guard.value) { c.pool.include(mut result, part); matched = true }
+                else if c.assignable(p, guard.value, part) { c.pool.include(mut result, guard.value); matched = true }
+            }
+            if matched { return c.pool.collapse(move result) }
         }
-        return pool.collapse(move result)
-    }
-    let .Some(prop) = pool.property(value, name, true) else { return value }
-    let filtered = pool.narrowed(prop, guard)
-    if filtered == TY_NEVER { return TY_NEVER }
-    let result = pool.get(value).to_owned()
-    for field in mut result.fields {
-        if field.name == name {
-            field.flags.optional = false
-            field.ty = filtered
-            break
+        if guard.kind == .HasKey && guard.positive {
+            // A union keeps the members that declare the key, if any does.
+            for i in 0..c.pool.arity(whole) {
+                let part = c.pool.part(whole, i)
+                if part == TY_ANY || c.find_own(p, part, guard.key).is_some() || c.index_for(p, part, guard.key).is_some() { c.pool.include(mut result, part); matched = true }
+            }
+            if matched { return c.pool.collapse(move result) }
         }
+        for i in 0..c.pool.arity(whole) {
+            let part = c.narrowed(p, c.pool.part(whole, i), guard)
+            c.pool.include(mut result, part)
+        }
+        return c.pool.collapse(move result)
     }
-    pool.alloc(move result)
+    let yes = guard.positive
+    match guard.kind {
+        .Truth => return c.pool.truth_part(whole, yes),
+        .Nullish => {
+            if kind is .Unknown | .Any { return if yes { if kind == .Any { TY_ANY } else { c.pool.either(TY_NULL, TY_UNDEFINED) } } else if kind == .Unknown { TY_EMPTY } else { whole } }
+            if c.pool.get(whole).open { return if yes { whole } else { c.pool.non_nullable(whole) } }
+            return if kind.is_nullish() == yes { whole } else { TY_NEVER }
+        },
+        .HasKey => {
+            if kind == .Any { return whole }
+            if c.find_own(p, whole, guard.key) is .Some(field) { return if yes || field.flags.optional { whole } else { TY_NEVER } }
+            if !yes || c.index_for(p, whole, guard.key).is_some() { return whole }
+            let extended = ty(.Object)
+            extended.with_field(guard.key, TY_UNKNOWN)
+            let extra = c.pool.alloc(move extended)
+            return if kind == .Unknown { extra } else { c.pool.intersect(whole, extra) }
+        },
+        .TypeOf => {
+            let name = c.pool.text(guard.key).to_owned()
+            if kind is .Any | .Unknown {
+                if !yes { return whole }
+                if name == "object" { return if kind == .Any { whole } else { c.pool.either(TY_OBJECT, TY_NULL) } }
+                if name == "function" { return if kind == .Any { whole } else if c.globals.function is .Some(key) { c.declared(p, key, []) } else { TY_ANY } }
+                return typeof_type(name)
+            }
+            if c.pool.get(whole).open && kind != .Object {
+                let bound = if kind == .Intersection { TY_UNKNOWN } else { c.apparent(p, whole) }
+                if c.pool.get(bound).open { bound = TY_UNKNOWN }
+                if !yes && name == "undefined" { return c.pool.non_nullable(whole) }
+                if !yes { return if bound != TY_UNKNOWN && c.narrowed(p, bound, guard) == TY_NEVER { TY_NEVER } else { whole } }
+                if name == "function" || name == "object" { return if bound != TY_UNKNOWN && c.typeof_matches(p, bound, name) { whole } else { c.pool.intersect(whole, if name == "function" && c.globals.function is .Some(key) { c.declared(p, key, []) } else { TY_OBJECT }) } }
+                return c.pool.intersect(whole, typeof_type(name))
+            }
+            if whole == TY_EMPTY && yes { return if name == "function" { TY_ANY } else { typeof_type(name) } }
+            return if c.typeof_matches(p, whole, name) == yes { whole } else { TY_NEVER }
+        },
+        .Instance | .Predicate => {
+            if guard.value == TY_ANY { return whole }
+            if kind == .Any { return if yes { guard.value } else { whole } }
+            if kind == .Unknown { return if yes { guard.value } else { whole } }
+            let fits = c.assignable(p, whole, guard.value)
+            if !yes { return if fits { TY_NEVER } else { whole } }
+            if fits { return whole }
+            if c.assignable(p, guard.value, whole) { return guard.value }
+            if kind.primitive() && !c.pool.get(whole).open && (guard.kind == .Instance || c.pool.kind(guard.value) != .Union) && !c.comparable(p, whole, guard.value) { return TY_NEVER }
+            if c.pool.kind(guard.value) == .Union {
+                let kept = ty(.Union)
+                for i in 0..c.pool.arity(guard.value) { if c.assignable(p, c.pool.part(guard.value, i), whole) { c.pool.include(mut kept, c.pool.part(guard.value, i)) } }
+                if !kept.parts.is_empty() { return c.pool.collapse(move kept) }
+            }
+            return c.pool.intersect(whole, guard.value)
+        },
+        .Equals => {},
+    }
+    // `=== value` keeps what can equal it; `!==` drops only single values.
+    let given = c.pool.settled(guard.value)
+    if kind is .Any { return if yes && c.pool.kind(given).primitive() && !c.pool.is_nullish(given) { whole } else { whole } }
+    if kind == .Unknown { return if yes { given } else { whole } }
+    if yes {
+        if given == TY_ANY || given == TY_UNKNOWN { return whole }
+        if c.assignable(p, whole, given) { return whole }
+        if c.pool.get(whole).open { return if c.pool.kind(given).unit() { c.pool.intersect(whole, given) } else { whole } }
+        if c.pool.kind(given) == .Union {
+            let kept = ty(.Union)
+            for i in 0..c.pool.arity(given) { if c.assignable(p, c.pool.part(given, i), whole) { c.pool.include(mut kept, c.pool.part(given, i)) } }
+            return if kept.parts.is_empty() { TY_NEVER } else { c.pool.collapse(move kept) }
+        }
+        if c.assignable(p, given, whole) { return if c.pool.kind(whole).primitive() || (whole == TY_EMPTY && c.pool.kind(given).unit()) { given } else { whole } }
+        return if c.comparable(p, whole, given) { whole } else { TY_NEVER }
+    }
+    if !c.pool.kind(given).unit() { return whole }
+    if kind == .Boolean && c.pool.kind(given) == .BooleanLiteral { return if given == TY_TRUE { TY_FALSE } else { TY_TRUE } }
+    if kind.unit() && c.pool.same(c.pool.regular(whole), given) { TY_NEVER } else { whole }
+}
+
+// Whether `name` tells the members of a union apart: it differs among them and
+// is a single value in at least one.
+priv fn Checker.discriminates(mut c: Checker, p: Program, whole: TyId, name: Name) -> bool {
+    let first: Option<TyId> = .None
+    let literal = false
+    let differs = false
+    for i in 0..c.pool.arity(whole) {
+        let part = c.pool.part(whole, i)
+        if c.pool.is_nullish(part) { continue }
+        let value = c.property(p, part, name) ?? TY_UNDEFINED
+        let kind = c.pool.kind(value)
+        literal = literal || value == TY_NEVER || kind == .Boolean || (kind != .Void && c.unit_like(value)) || kind == .Template
+        if first is .Some(other) { differs = differs || other != value } else { first = .Some(value) }
+    }
+    literal && differs
+}
+
+// Drop the members of a union whose `name` the guard rules out.
+priv fn Checker.narrow_member(mut c: Checker, p: Program, value: TyId, name: Name, guard: Guard) -> TyId {
+    let whole = c.force(p, value)
+    if c.pool.kind(whole) != .Union || !c.discriminates(p, whole, name) { return value }
+    let result = ty(.Union)
+    for i in 0..c.pool.arity(whole) {
+        let part = c.pool.part(whole, i)
+        if part == TY_ANY { result.parts.push(part); continue }
+        if c.pool.is_nullish(part) {
+            // `a?.b === x` tells a null `a` apart unless x is undefined itself.
+            let absent = c.narrowed(p, TY_UNDEFINED, guard)
+            if absent != TY_NEVER { c.pool.include(mut result, part) }
+            continue
+        }
+        let .Some(prop) = c.property(p, part, name) else {
+            // Without the member it reads as undefined.
+            if guard.kind != .Truth || !guard.positive { c.pool.include(mut result, part) }
+            continue
+        }
+        if c.narrowed(p, prop, guard) != TY_NEVER { c.pool.include(mut result, part) }
+    }
+    c.pool.collapse(move result)
+}
+
+@derive(Copy)
+struct GroupMember { key: SymbolRef, name: Name }
+
+struct PatternGroup { whole: TyId, members: Vec<GroupMember> }
+
+// Remember the names a pattern takes from a union, as in
+// `const { done, value } = reader.read()`.
+fn Checker.group_pattern(mut c: Checker, p: Program, pattern: Node, whole: TyId) {
+    if c.pool.kind(whole) != .Union { return }
+    let members: Vec<GroupMember> = []
+    for i in 0..pattern.children.len() {
+        let item = pattern.children[i]
+        if item.kind == .Empty || item.flags.rest || item.flags.computed || item.has(.Initializer) { continue }
+        let text = item.text.clone()
+        let bound = text.clone()
+        if item.child(.BindingElement) is .Some(alias) { bound = alias.text.clone() }
+        if bound.is_empty() { continue }
+        let .Some(key) = p.bindings.lookup(item.scope_id, bound) else { continue }
+        if p.bindings.assigned.contains(key) { continue }
+        members.push(GroupMember { key, name: if pattern.kind == .ArrayBinding { c.pool.intern("$i") } else { c.pool.intern(text) } })
+    }
+    if members.len() < 2 { return }
+    for member in members { c.group_of.insert(member.key, c.groups.len()) }
+    c.groups.push(PatternGroup { whole, members: move members })
+}
+
+priv fn Checker.refine_group(mut c: Checker, p: Program, key: SymbolRef, guard: Guard) {
+    let .Some(at) = c.group_of.lookup(key) else { return }
+    let members = c.groups[at].members.clone()
+    let slot = c.pool.intern("{}")
+    let whole = c.fact(members[0].key, slot) ?? c.groups[at].whole
+    let name = NO_NAME
+    for member in members { if member.key == key { name = member.name } }
+    let kept = c.narrow_member(p, whole, name, guard)
+    if kept == whole { return }
+    c.assume(members[0].key, slot, kept)
+    for member in members {
+        if member.key == key { continue }
+        let .Some(value) = c.property(p, kept, member.name) else { continue }
+        if c.fact(member.key, NO_NAME) is .Some(known) && c.assignable(p, known, value) { continue }
+        c.assume(member.key, NO_NAME, value)
+    }
 }
 
 fn Checker.refine(mut c: Checker, p: Program, subject: Node, guard: Guard) {
-    if subject.kind == .Group { c.refine(p, subject.children[0], guard); return }
-    let member = subject.kind == .Member
-    let base = if member { subject.children[0].text.clone() } else { subject.text.clone() }
-    if member && subject.children[0].kind != .Identifier { return }
-    if !member && subject.kind != .Identifier { return }
-    let .Some(key) = p.bindings.lookup(subject.scope_id, base) else { return }
-    let existing = if find_value(c.facts, key) is .Some(found) { found } else { c.value(p, p.follow(key)) }
-    let value = if member { c.pool.narrow_member(existing, c.pool.intern(subject.text), guard) } else { c.pool.narrowed(existing, guard) }
-    c.facts.push(Fact { key, value })
+    if subject.kind is .Group { c.refine(p, subject.children[0], guard); return }
+    if subject.kind == .Binary && subject.text == "=" { c.refine(p, subject.children[0], guard); return }
+    let .Some(path) = c.path_of(p, subject) else { return }
+    if path.name == NO_NAME { c.refine_group(p, path.key, guard) }
+    c.quiet = c.quiet + 1
+    let existing = c.expression(p, subject)
+    let holder = if subject.kind is .Member | .Element && c.path_of(p, subject.children[0]).is_some() { Option<TyId>.Some(c.expression(p, subject.children[0])) } else { Option<TyId>.None }
+    c.quiet = c.quiet - 1
+    if holder is .Some(whole) && c.path_of(p, subject.children[0]) is .Some(outer) {
+        let step = c.pool.intern(subject.text)
+        if subject.kind == .Element {
+            c.quiet = c.quiet + 1
+            step = c.key_name(c.pool.settled(c.expression(p, subject.children[1]))) ?? NO_NAME
+            c.quiet = c.quiet - 1
+        }
+        let kept = c.narrow_member(p, whole, step, guard)
+        // The last member of a union that was already narrowed can go too.
+        if c.pool.kind(whole) == .Object && c.fact(outer.key, outer.name).is_some() && guard.kind == .Equals && !guard.positive &&
+            c.pool.kind(existing).unit() && c.narrowed(p, existing, guard) == TY_NEVER { kept = TY_NEVER }
+        let sure = guard.kind != .Equals || !guard.positive || !c.pool.has_kind(guard.value, .Undefined)
+        if chain_optional(subject) && sure && c.excludes_undefined(p, guard) { kept = c.pool.non_nullable(kept) }
+        if kept != whole {
+            c.assume(outer.key, outer.name, kept)
+            if chain_optional(subject.children[0]) { c.unwrap_chain(p, subject.children[0]) }
+        }
+    }
+    let result = c.narrowed(p, existing, guard)
+    if result != existing { c.assume(path.key, path.name, result) }
+}
+
+priv fn Checker.excludes_undefined(mut c: Checker, p: Program, guard: Guard) -> bool { c.narrowed(p, TY_UNDEFINED, guard) == TY_NEVER }
+
+// `a?.b.c` being there means `a` is.
+priv fn Checker.unwrap_chain(mut c: Checker, p: Program, n: Node) {
+    if !(n.kind is .Member | .Element | .Call) { return }
+    if c.path_of(p, n.children[0]) is .Some(path) {
+        c.quiet = c.quiet + 1
+        let value = c.expression(p, n.children[0])
+        c.quiet = c.quiet - 1
+        let kept = c.pool.non_nullable(value)
+        if kept != value { c.assume(path.key, path.name, kept) }
+    }
+    if chain_optional(n.children[0]) { c.unwrap_chain(p, n.children[0]) }
 }
 
 fn Checker.equality_guard(mut c: Checker, p: Program, subject: Node, literal: Node, positive: bool, op: str) {
-    if subject.kind == .Unary && subject.text == "typeof" && literal.kind == .String {
-        let name = unquote(literal.text)
-        let kind: TypeKind = if name == "object" { .Object } else if name == "function" { .Function } else { primitive(name) ?? .Unknown }
-        let value = c.pool.alloc(ty(kind))
-        c.refine(p, subject.children[0], Guard { kind: .TypeOf, positive, key: c.pool.intern(name), value })
+    if subject.kind == .Group { c.equality_guard(p, subject.children[0], literal, positive, op); return }
+    if subject.kind == .Unary && subject.text == "typeof" && literal.kind is .String | .Template {
+        c.refine(p, subject.children[0], Guard { kind: .TypeOf, positive, key: c.pool.intern(unquote(literal.text)) })
+        if positive && literal.text.len() > 2 && unquote(literal.text) != "undefined" && chain_optional(subject.children[0]) { c.unwrap_chain(p, subject.children[0]) }
         return
     }
-    if !(literal.kind is .String | .Number | .Null | .Boolean | .BigInt) && literal.text != "undefined" { return }
-    let value = c.expression(p, literal)
-    let kind: GuardKind = if op.len() == 2 && c.pool.is_nullish(value) { .Nullish } else { .Equals }
-    c.refine(p, subject, Guard { kind, positive, value })
+    if !(subject.kind is .Identifier | .Member | .Element | .This) && !(subject.kind == .Binary && subject.text == "=") { return }
+    c.quiet = c.quiet + 1
+    let value = c.force(p, c.expression(p, literal))
+    c.quiet = c.quiet - 1
+    if c.pool.is_nullish(value) && op.len() == 2 { c.refine(p, subject, Guard { kind: .Nullish, positive }); return }
+    if !positive && !c.pool.kind(value).unit() { return }
+    c.refine(p, subject, Guard { kind: .Equals, positive, value })
 }
 
 fn Checker.narrow(mut c: Checker, p: Program, n: Node, truth: bool) {
     if n.kind == .Group { c.narrow(p, n.children[0], truth); return }
     if n.kind == .Unary && n.text == "!" { c.narrow(p, n.children[0], !truth); return }
-    if n.kind == .Binary {
+    if n.kind == .Binary && n.text != "=" {
         let a = n.children[0]
         let b = n.children[1]
-        if (n.text == "&&" && truth) || (n.text == "||" && !truth) {
+        if n.text == "&&" || n.text == "||" {
+            if (n.text == "&&") == truth {
+                c.narrow(p, a, truth)
+                c.narrow(p, b, truth)
+                return
+            }
+            // One of the two sides decided; either may have.
+            let mark = c.facts.len()
             c.narrow(p, a, truth)
+            let first = c.take_branch(mark)
+            c.narrow(p, a, !truth)
             c.narrow(p, b, truth)
-        } else if n.text == "in" && a.kind == .String {
-            c.refine(p, b, Guard { kind: .HasKey, positive: truth, key: c.pool.intern(unquote(a.text)) })
+            let second = c.take_branch(mark)
+            c.join(p, [move first, move second])
+        } else if n.text == "in" {
+            c.quiet = c.quiet + 1
+            let key = c.pool.settled(c.expression(p, a))
+            c.quiet = c.quiet - 1
+            if c.key_name(key) is .Some(name) { c.refine(p, b, Guard { kind: .HasKey, positive: truth, key: name }) }
         } else if n.text == "instanceof" {
+            c.quiet = c.quiet + 1
             let class = c.expression(p, b)
-            c.refine(p, a, Guard { kind: .Instance, positive: truth, value: c.pool.result(class) })
+            let instance = c.instance_of(p, class)
+            c.quiet = c.quiet - 1
+            c.refine(p, a, Guard { kind: .Instance, positive: truth, value: instance })
         } else if n.text == "===" || n.text == "!==" || n.text == "==" || n.text == "!=" {
             let positive = truth == (n.text == "===" || n.text == "==")
             c.equality_guard(p, a, b, positive, n.text)
             c.equality_guard(p, b, a, positive, n.text)
-        }
-    } else if n.kind == .Call && n.children.len() > 1 {
-        let callee = n.children[0]
-        if callee.kind == .Identifier && p.bindings.lookup(callee.scope_id, callee.text) is .Some(key) {
-            let decl = p.decl(p.bindings.symbol(p.follow(key)).sites[0])
-            if decl.child(.Annotation) is .Some(ret) && ret.child(.Predicate) is .Some(pred) && !pred.children.is_empty() {
-                let value = c.type_of(p, pred.children[0])
-                c.refine(p, n.children[1], Guard { kind: .Equals, positive: truth, value })
-            }
-        }
-    } else { c.refine(p, n, Guard { kind: .Truth, positive: truth }) }
+        } else if n.text == "," { c.narrow(p, b, truth) }
+    } else if n.kind == .Call { c.predicate_guard(p, n, .Condition(truth)) }
+    else if n.kind is .Identifier | .Member | .Element | .This | .Binary {
+        if n.kind == .Identifier { c.condition_alias(p, n, truth) }
+        c.refine(p, n, Guard { kind: .Truth, positive: truth })
+        if truth && chain_optional(n) { c.unwrap_chain(p, n) }
+    }
+}
+
+// `const ok = typeof x === "string"; if (ok) ...` narrows x as well.
+priv fn Checker.condition_alias(mut c: Checker, p: Program, n: Node, truth: bool) {
+    let .Some(key) = p.value_key(n.scope_id, n.text) else { return }
+    let decl = p.decl(p.bindings.symbol(key).sites[0])
+    if decl.kind != .Variable || !decl.flags.constant || decl.has(.Annotation) || c.aliasing { return }
+    let .Some(init) = decl.child(.Initializer) else { return }
+    if !(init.children[0].kind is .Binary | .Unary | .Call) { return }
+    c.aliasing = true
+    c.narrow(p, init.children[0], truth)
+    c.aliasing = false
+}
+
+priv fn Checker.instance_of(mut c: Checker, p: Program, class: TyId) -> TyId {
+    if class == TY_ANY { return TY_ANY }
+    if c.pool.kind(class) is .Class | .Object && c.find_own(p, class, NAME_PROTOTYPE) is .Some(field) && field.ty != TY_ANY { return field.ty }
+    let made = c.signatures_of(p, class, true)
+    if made.is_empty() { return TY_ANY }
+    c.force(p, c.pool.result(c.explicit(p, made[0], [])))
+}
+
+// `isString(x)` and `assertString(x)` say something about their argument.
+@derive(Copy)
+enum GuardUse { Condition(bool), Statement }
+
+fn Checker.predicate_guard(mut c: Checker, p: Program, n: Node, used: GuardUse) {
+    let truth = if used is .Condition(way) { way } else { true }
+    let statement = used is .Statement
+    c.quiet = c.quiet + 1
+    let callee = c.pool.non_nullable(c.expression(p, n.children[0]))
+    let found = TY_ANY
+    if c.pool.get(callee).kind is .Function | .Overloads | .Object | .Intersection {
+        let sigs = c.signatures_of(p, callee, false)
+        let predicate = for sig in sigs { if c.pool.kind(c.pool.result(sig)) == .Predicate { break true } } else { false }
+        if predicate { found = c.choose(p, n, sigs, c.arguments(p, n), TY_ANY) }
+    }
+    c.quiet = c.quiet - 1
+    if found == TY_ANY || c.pool.arity(found) == 0 { return }
+    let result = c.pool.result(found)
+    if c.pool.kind(result) != .Predicate || c.pool.get(result).readonly != statement { return }
+    let value = c.force(p, c.pool.part(result, 0))
+    let first = if n.has(.TypeArguments) { 2u64 } else { 1u64 }
+    if c.pool.text(c.pool.get(result).name) == "this" {
+        if n.children[0].kind == .Member { c.refine(p, n.children[0].children[0], Guard { kind: .Predicate, positive: truth, value }) }
+        return
+    }
+    for i in 0..c.pool.get(found).fields.len() {
+        if c.pool.get(found).fields[i].name != c.pool.get(result).name || first + i >= n.children.len() { continue }
+        let subject = n.children[first + i]
+        if statement && value == TY_UNKNOWN { c.narrow(p, subject, true); return }
+        c.refine(p, subject, Guard { kind: .Predicate, positive: truth, value })
+        return
+    }
 }

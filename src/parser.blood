@@ -447,6 +447,8 @@ pub fn parse(move path: str, move source: str, move scanned: Scan, mut errors: V
     tree.children.reserve(p.tokens.len() / 64 + 4)
     if !declaration { p.edits.reserve(p.tokens.len() / 8) }
     p.statements(mut tree, false)
+    // Inside a module these add to a module that has to be there.
+    if p.is_module { for stmt in tree.children { if stmt.kind == .Namespace && stmt.text.starts_with("\"") { p.request(copy_range(stmt.text, 1, stmt.text.len() - 1)) } } }
     let references = read_references(p.source, if p.tokens.len() > 0 { p.tokens[0].pos.offset } else { 0 })
     errors.append_move(move p.errors)
     SourceFile {
@@ -469,7 +471,7 @@ priv fn read_references(source: str, end: u64) -> Vec<Reference> {
             continue
         }
         if !text.starts_with("///") || !text.contains("<reference") { continue }
-        for key in ["path", "types"] {
+        for key in ["path", "types", "lib"] {
             let at = text.find("$key=") ?? text.len()
             let open = at + key.len() + 1
             if open >= text.len() { continue }
@@ -477,7 +479,7 @@ priv fn read_references(source: str, end: u64) -> Vec<Reference> {
             if quote != 34 && quote != 39 { continue }
             let close = open + 1
             while close < text.len() && text.byte(close) != quote { close = close + 1 }
-            if close < text.len() { found.push(Reference { path: key == "path", name: copy_range(text, open + 1, close) }) }
+            if close < text.len() { found.push(Reference { kind: if key == "path" { .Path } else if key == "lib" { .Lib } else { .Types }, name: copy_range(text, open + 1, close) }) }
         }
     }
     move found

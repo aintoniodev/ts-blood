@@ -10,7 +10,6 @@ test "primitive handles are fixed and hold the kind they are named after" {
     let pool = TyPool.new()
     let handles: Vec<TyId> = [TY_ANY, TY_UNKNOWN, TY_NEVER, TY_VOID, TY_UNDEFINED, TY_NULL, TY_STRING, TY_NUMBER, TY_BOOLEAN, TY_BIGINT, TY_SYMBOL]
     let shown: Vec<str> = ["any", "unknown", "never", "void", "undefined", "null", "string", "number", "boolean", "bigint", "symbol"]
-    assert pool.types.len() == handles.len()
     for i in 0..handles.len() {
         assert pool.display(handles[i]) == shown[i]
         assert pool.alloc(ty(pool.kind(handles[i]))) == handles[i]
@@ -20,7 +19,6 @@ test "primitive handles are fixed and hold the kind they are named after" {
     assert pool.intern("string") == NAME_STRING
     assert pool.intern("symbol") == NAME_SYMBOL
     assert pool.intern("number") == NAME_NUMBER
-    assert pool.intern("object") == NAME_OBJECT
 }
 
 test "literals and structures with equal content share a handle" {
@@ -30,7 +28,7 @@ test "literals and structures with equal content share a handle" {
     assert pool.string_literal("1") != pool.literal("1")
     assert pool.string_literal("true") != pool.literal("true")
     assert pool.unary(.Array, TY_STRING) == pool.unary(.Array, TY_STRING)
-    assert pool.unary(.Array, TY_STRING) != pool.unary(.Promise, TY_STRING)
+    assert pool.unary(.Array, TY_STRING) != pool.unary(.KeyOf, TY_STRING)
     let count = pool.types.len()
     let a = pool.either(TY_STRING, TY_NULL)
     assert pool.either(TY_STRING, TY_NULL) == a
@@ -51,40 +49,33 @@ test "freshness and positions keep handles apart without changing identity" {
     assert !pool.same(literal, box_of(mut pool, TY_STRING, 4, true))
 }
 
-test "a relation is stored per direction and per strictness" {
-    let pool = TyPool.new()
-    let some = box_of(mut pool, TY_NUMBER, 0, false)
-    let maybe = box_of(mut pool, pool.either(TY_NUMBER, TY_NULL), 0, false)
-    for _ in 0..2 {
-        assert pool.assignable(some, maybe, true)
-        assert !pool.assignable(maybe, some, true)
-        assert pool.assignable(maybe, some, false)
-    }
-    assert pool.relations.len() > 0
+test "a relation holds per direction and per strictness" {
+    let source = r#"
+        interface Some { value: number }
+        interface Maybe { value: number | null }
+        declare const some: Some;
+        declare const maybe: Maybe;
+        const a: Maybe = some; const b: Maybe = some;
+        const c: Some = maybe; const d: Some = maybe;
+    "#
+    assert codes(source) == [2322, 2322]
+    assert codes_with(source, Options { strict: false }).is_empty()
 }
 
-test "generic and recursive marks reach through nested structure" {
+test "generic marks reach through nested structure" {
     let pool = TyPool.new()
-    let slot = pool.variable("T")
+    let slot = pool.variable(SymbolRef { scope_id: 1, index: 0 }, "T")
     let nested = pool.unary(.Array, box_of(mut pool, slot, 0, false))
     assert pool.get(nested).generic
-    assert !pool.get(nested).recursive
-    let closed = pool.substituted(nested, [Substitution { name: pool.intern("T"), value: TY_STRING }])
-    assert !pool.get(closed).generic
-    assert pool.display(closed) == "{ value: string; }[]"
+    assert !pool.get(nested).open
+    assert pool.get(pool.unary(.KeyOf, slot)).open
+    assert !pool.get(pool.unary(.Array, box_of(mut pool, TY_STRING, 0, false))).generic
     assert pool.display(nested) == "{ value: T; }[]"
-    let edge = pool.alloc(TyData { kind: .Deferred, name: pool.intern("Tree") })
-    assert pool.get(pool.unary(.Promise, edge)).recursive
 }
 
 fn work(source: str) -> Stats {
-    let errors: Vec<Diagnostic> = []
-    let files: Vec<SourceFile> = [fixture("sample.ts", source, mut errors)]
-    let bindings = bind(mut files, mut errors)
-    let p = Program { files: move files, bindings: move bindings, options: Options {} }
     let stats = Stats {}
-    merge_shards([check_shard(p, plan_shards(p.files, [0], 1)[0])], mut stats, mut errors)
-    assert errors.is_empty()
+    assert diagnose_with(source, Options {}, mut stats).is_empty()
     move stats
 }
 
@@ -93,6 +84,7 @@ test "a repeated instantiation is resolved once" {
         interface Order { id: string; total: number }
         interface Store<T> { get(id: string): T; all: T[]; patch: { [K in keyof T]?: T[K] } }
         declare const a: Store<Order>;
+        a.patch.id;
     "#)
     let often = work(r#"
         interface Order { id: string; total: number }
@@ -100,6 +92,7 @@ test "a repeated instantiation is resolved once" {
         declare const a: Store<Order>;
         declare const b: Store<Order>;
         declare const c: Store<Order>;
+        a.patch.id; b.patch.id; c.patch.total;
     "#)
     assert once.mapped_types > 0
     assert often.mapped_types == once.mapped_types

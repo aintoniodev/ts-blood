@@ -1,30 +1,44 @@
 namespace tsblood
 
-// Memo of resolved module-level declarations, from a symbol and its argument
-// list to a pooled type.
-//
-// A resolution also depends on the state it runs in: a cycle stops at whatever
-// is on the active stack, a large expansion is cut by a budget, `this` and
-// `typeof` read the receiver and the flow state, and a faulty declaration must
-// report at every use. The trace records whether any of that was consulted, and
-// a result that depended on it is not stored.
-@derive(Copy)
-struct Trace {
-    reached: u64 = 18446744073709551615,  // lowest stack slot that closed a cycle
-    leaks: u64 = 0,                       // reads of outer state, and errors
-    cuts: u64 = 0,                        // references deferred by the budget
-}
-
-@derive(Copy)
-struct TraceFrame { outer: Trace, barrier: u64 }
-
+// Syntax is resolved into types on demand. A lazy type names the scope its
+// syntax opens and says what each type parameter mentioned there stands for, so
+// it can be read later, anywhere, with the same answer. Nothing here depends on
+// who asks first, which is why every result can be cached for good.
 @derive(Copy, Eq, Hash)
 struct InstanceKey { symbol: SymbolRef, args: TyId }
 
-// A type cut by the budget depends on how much was expanded before it, so it
-// stands in only for another resolution that starts from an empty stack.
+// Stands for `this` where a type parameter's own symbol would be.
+const THIS_KEY: SymbolRef = SymbolRef { scope_id: 4294967294, index: 0 }
+
 @derive(Copy)
-struct Resolved { ty: TyId, rooted: bool }
+struct EnvFrame { len: u64, barrier: u64 }
+
+@derive(Copy)
+struct Span { start: u64, len: u64 }
+
+// The scope a node opens, which its children carry.
+fn inner_scope(n: Node) -> u64 {
+    // The checked type of a conditional is outside the scope of its `infer`s.
+    let at = if n.kind == .ConditionalType { 1u64 } else { 0u64 }
+    if n.children.len() <= at { 0 } else { n.children[at].scope_id }
+}
+
+fn Program.node_at(p: Program, scope: u64) -> view Node from { p } {
+    follow_site(p.files[p.bindings.scopes[scope].file].tree, p.bindings.scopes[scope].trail, 0)
+}
+
+fn Bindings.type_parameter(b: Bindings, key: SymbolRef) -> bool {
+    key != THIS_KEY && b.symbol(key).sites[0].kind == .TypeParameter
+}
+
+fn Bindings.inside(b: Bindings, scope: u64, root: u64) -> bool {
+    let id = scope
+    while id != 0 {
+        if id == root { return true }
+        id = b.scopes[id].parent
+    }
+    false
+}
 
 fn Bindings.module_level(b: Bindings, key: SymbolRef) -> bool {
     let id = key.scope_id
@@ -35,45 +49,216 @@ fn Bindings.module_level(b: Bindings, key: SymbolRef) -> bool {
     true
 }
 
-fn Checker.leak(mut c: Checker) { c.trace.leaks = c.trace.leaks + 1 }
+// The symbol a TypeParameter, MappedType or Infer node declares.
+fn Bindings.parameter_key(b: Bindings, scope: u64, name: str) -> SymbolRef { b.own(scope, name) ?? THIS_KEY }
 
-fn Checker.closes_cycle(mut c: Checker, key: SymbolRef) -> bool {
-    for i in 0..c.resolving.len() {
-        if c.resolving[i] == key {
-            c.trace.reached = std.num.min(c.trace.reached, i)
-            return true
-        }
+fn Checker.bind_type(mut c: Checker, key: SymbolRef, value: TyId) { c.env.push(Substitution { key, value }) }
+
+fn Checker.bound(c: Checker, key: SymbolRef) -> Option<TyId> {
+    let i = c.env.len()
+    while i > c.barrier {
+        i = i - 1
+        if c.env[i].key == key { return .Some(c.env[i].value) }
     }
-    false
+    .None
 }
 
-// A module-level declaration sees its own type parameters, never those of
-// whoever refers to it; the barrier hides them from `substitution`.
-fn Checker.open_trace(mut c: Checker) -> TraceFrame {
-    let frame = TraceFrame { outer: c.trace, barrier: c.barrier }
-    c.trace = Trace {}
-    c.barrier = c.substitutions.len()
+// Hide whatever the caller has bound: a declaration sees only its own parameters.
+fn Checker.open_env(mut c: Checker) -> EnvFrame {
+    let frame = EnvFrame { len: c.env.len(), barrier: c.barrier }
+    c.barrier = c.env.len()
     frame
 }
 
-fn Checker.close_trace(mut c: Checker, frame: TraceFrame, ty: TyId) -> Option<Resolved> {
-    let inner = c.trace
-    let level = c.resolving.len()
-    c.barrier = frame.barrier
-    c.trace = Trace {
-        reached: std.num.min(frame.outer.reached, inner.reached),
-        leaks: frame.outer.leaks + inner.leaks,
-        cuts: frame.outer.cuts + inner.cuts,
-    }
-    if inner.leaks > 0 || inner.reached < level || (inner.cuts > 0 && level > 0) { return .None }
-    .Some(Resolved { ty, rooted: inner.cuts > 0 })
+fn Checker.enter_env(mut c: Checker, t: TyId) -> EnvFrame {
+    let frame = c.open_env()
+    for i in 0..c.pool.get(t).env.len() { c.env.push(c.pool.get(t).env[i]) }
+    frame
 }
 
-fn Checker.reuse(mut c: Checker, known: Option<Resolved>) -> Option<TyId> {
-    let .Some(entry) = known else { return .None }
-    if entry.rooted {
-        if !c.resolving.is_empty() { return .None }
-        c.trace.cuts = c.trace.cuts + 1
+fn Checker.close_env(mut c: Checker, frame: EnvFrame) {
+    c.env.truncate(frame.len)
+    c.barrier = frame.barrier
+}
+
+fn Checker.parameter_type(mut c: Checker, p: Program, key: SymbolRef) -> TyId {
+    if c.bound(key) is .Some(value) { return value }
+    c.pool.variable(key, p.bindings.symbol(key).name)
+}
+
+priv fn Checker.add_free(mut c: Checker, key: SymbolRef, first: u64) {
+    for i in first..c.free_keys.len() { if c.free_keys[i] == key { return } }
+    c.free_keys.push(key)
+}
+
+// Every type parameter in scope around `root`, for syntax that may depend on
+// one without naming it.
+priv fn Checker.add_enclosing(mut c: Checker, p: Program, root: u64, first: u64) {
+    let id = p.bindings.scopes[root].parent
+    while id != 0 {
+        if p.bindings.scopes[id].kind is .Class | .Interface { c.add_free(THIS_KEY, first) }
+        for i in 0..p.bindings.scopes[id].symbols.len() {
+            let key = SymbolRef { scope_id: id, index: i }
+            if p.bindings.type_parameter(key) { c.add_free(key, first) }
+        }
+        id = p.bindings.scopes[id].parent
     }
-    .Some(entry.ty)
+}
+
+priv fn Checker.find_free(mut c: Checker, p: Program, n: Node, root: u64, first: u64) {
+    if n.kind is .Reference | .Heritage | .Implements {
+        if n.text == "this" { c.add_free(THIS_KEY, first) }
+        else if primitive(n.text).is_none() && !n.text.contains(".") && p.bindings.lookup(n.scope_id, n.text) is .Some(key) &&
+            p.bindings.type_parameter(key) && !p.bindings.inside(key.scope_id, root) { c.add_free(key, first) }
+    } else if n.kind == .Infer {
+        if p.bindings.lookup(n.scope_id, n.text) is .Some(key) && !p.bindings.inside(key.scope_id, root) { c.add_free(key, first) }
+    } else if n.kind == .TypeQuery || (n.kind is .Function | .Method && !n.has(.Annotation) && n.has(.Block)) || n.kind == .Initializer {
+        c.add_enclosing(p, root, first)
+    }
+    if n.kind == .Block { return }
+    for child in n.children { c.find_free(p, child, root, first) }
+}
+
+// What the outer type parameters mentioned by `scope`'s syntax stand for now.
+fn Checker.capture(mut c: Checker, p: Program, scope: u64) -> Vec<Substitution> {
+    let span = c.free_spans.lookup(scope) ?? c.free_span(p, scope)
+    let out: Vec<Substitution> = Vec.with_capacity(span.len)
+    for i in span.start..span.start + span.len {
+        let key = c.free_keys[i]
+        if key == THIS_KEY {
+            let bound = c.bound(key)
+            if bound is .Some(value) { out.push(Substitution { key, value }); c.this_used = true }
+        } else { out.push(Substitution { key, value: c.parameter_type(p, key) }) }
+    }
+    move out
+}
+
+priv fn Checker.free_span(mut c: Checker, p: Program, scope: u64) -> Span {
+    let start = c.free_keys.len()
+    c.find_free(p, p.node_at(scope), scope, start)
+    let span = Span { start, len: c.free_keys.len() - start }
+    c.free_spans.insert(scope, span)
+    span
+}
+
+fn Checker.mapping(mut c: Checker, env: Vec<Substitution>) -> TyId {
+    c.pool.alloc(TyData { kind: .Mapping, env: env.clone() })
+}
+
+fn Checker.mapped_to(c: Checker, key: SymbolRef, mapping: TyId) -> Option<TyId> {
+    for item in c.pool.get(mapping).env { if item.key == key { return .Some(item.value) } }
+    .None
+}
+
+// `t` with the type parameters in `mapping` replaced.
+fn Checker.substitute(mut c: Checker, p: Program, t: TyId, mapping: TyId) -> TyId {
+    if !c.pool.get(t).generic || c.pool.get(mapping).env.is_empty() { return t }
+    if c.pool.kind(t) == .Variable {
+        if c.pool.get(t).target is .Some(key) && c.mapped_to(key, mapping) is .Some(value) { return value }
+        if c.pool.get(t).env.is_empty() { return t }
+    }
+    let pair = TypePair { left: t, right: mapping }
+    if c.replaced.get_cloned(pair) is .Some(known) { return known }
+    if c.too_deep() { return TY_ANY }
+    c.depth = c.depth + 1
+    let result = c.replace(p, t, mapping)
+    c.depth = c.depth - 1
+    if !c.overflowed() { c.replaced.insert(pair, result) }
+    result
+}
+
+priv fn Checker.replace_env(mut c: Checker, p: Program, t: TyId, mapping: TyId) -> Vec<Substitution> {
+    let out: Vec<Substitution> = Vec.with_capacity(c.pool.get(t).env.len())
+    for i in 0..c.pool.get(t).env.len() {
+        let item = c.pool.get(t).env[i]
+        out.push(Substitution { key: item.key, value: c.substitute(p, item.value, mapping) })
+    }
+    move out
+}
+
+fn Checker.substitute_all(mut c: Checker, p: Program, parts: Vec<TyId>, mapping: TyId) -> Vec<TyId> {
+    let out: Vec<TyId> = Vec.with_capacity(parts.len())
+    for part in parts { out.push(c.substitute(p, part, mapping)) }
+    move out
+}
+
+priv fn Checker.replace(mut c: Checker, p: Program, t: TyId, mapping: TyId) -> TyId {
+    let kind = c.pool.kind(t)
+    match kind {
+        .Union => {
+            let result = ty(.Union)
+            for i in 0..c.pool.arity(t) {
+                let part = c.substitute(p, c.pool.part(t, i), mapping)
+                c.pool.include(mut result, part)
+            }
+            if result.kind == .Union && result.parts.len() > 1 && c.pool.get(t).target.is_some() {
+                result.name = c.pool.get(t).name
+                result.target = c.pool.get(t).target
+                result.env = c.replace_env(p, t, mapping)
+            }
+            c.pool.collapse(move result)
+        },
+        .Intersection => {
+            let result = TY_UNKNOWN
+            for i in 0..c.pool.arity(t) {
+                let part = c.substitute(p, c.pool.part(t, i), mapping)
+                result = c.pool.intersect(result, part)
+            }
+            result
+        },
+        .KeyOf => {
+            let operand = c.substitute(p, c.pool.part(t, 0), mapping)
+            c.keys_of(p, operand)
+        },
+        .Indexed => {
+            let object = c.substitute(p, c.pool.part(t, 0), mapping)
+            let key = c.substitute(p, c.pool.part(t, 1), mapping)
+            c.indexed(p, object, key) ?? TY_ANY
+        },
+        .Casing => {
+            let operand = c.substitute(p, c.pool.part(t, 0), mapping)
+            c.casing(p, c.pool.text(c.pool.get(t).name).to_owned(), operand)
+        },
+        .Template => {
+            let texts: Vec<str> = []
+            let parts: Vec<TyId> = []
+            for i in 0..c.pool.get(t).fields.len() {
+                let field = c.pool.get(t).fields[i]
+                texts.push(c.pool.text(field.name).to_owned())
+                parts.push(c.substitute(p, field.ty, mapping))
+            }
+            texts.push(c.pool.text(c.pool.get(t).name).to_owned())
+            c.template(p, texts, parts)
+        },
+        .Conditional => {
+            let env = c.replace_env(p, t, mapping)
+            c.conditional_in(p, c.pool.get(t).node, env)
+        },
+        .Deferred => {
+            let args = c.substitute_all(p, c.pool.get(t).parts.clone(), mapping)
+            let .Some(key) = c.pool.get(t).target else { return t }
+            c.instantiate(p, key, args)
+        },
+        .Tuple => {
+            let parts = c.substitute_all(p, c.pool.get(t).parts.clone(), mapping)
+            let flags: Vec<Modifiers> = []
+            for field in c.pool.get(t).fields { flags.push(field.flags) }
+            let readonly = c.pool.get(t).readonly
+            c.tuple(p, parts, flags, readonly)
+        },
+        _ => {
+            let env = c.replace_env(p, t, mapping)
+            let parts = c.substitute_all(p, c.pool.get(t).parts.clone(), mapping)
+            if kind == .Object && c.pool.get(t).node > 0 && p.bindings.scopes[c.pool.get(t).node].kind == .MappedType {
+                let own = c.pool.get(t).to_owned()
+                return c.mapped_in(p, own.node, env, own.name, own.target, parts)
+            }
+            let out = c.pool.get(t).to_owned()
+            out.env = move env
+            out.parts = move parts
+            for field in mut out.fields { field.ty = c.substitute(p, field.ty, mapping) }
+            out.open = false
+            c.pool.alloc(move out)
+        },
+    }
 }

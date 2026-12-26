@@ -1,0 +1,109 @@
+namespace tsblood
+
+// Programs that once made the checker run forever or out of stack. Each has to
+// end, with the diagnostics this checker settles on.
+
+test "static initializers that read classes declared later end" {
+    assert codes(r#"
+        class X { static early = X.data; static other = After.data; static data = 13; static method() { } }
+        class After { static data = 12; }
+    "#) == [2729, 2449]
+}
+
+test "property initializers that read later properties of the same class end" {
+    assert codes(r#"
+        export class C { public a = { b: this.b, ...this.c, [this.b]: `${this.c}` }; private b = 0; public c = { c: this.b }; }
+        class D { static A = class extends D.B { [D.D]() {} }; static B = class {}; static C = { [D.D]: 1 }; static D = ''; }
+    "#).contains(2729)
+}
+
+test "a product of unions compares with the union it narrows" {
+    assert codes(r#"
+        type Digits = '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7';
+        type T1 = `${Digits}${Digits}${Digits}${Digits}` | undefined;
+        type T2 = { a: string } | { b: number };
+        function f(x: { p: T1 | null }, y: { p: T1 & T2 }) { x = y; }
+    "#).is_empty()
+}
+
+test "template literal unions past the limit are 2590" {
+    assert codes(r#"
+        type D = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;
+        type D100000 = `${D}${D}${D}${D}${D}`;
+        type Twice<S extends string, N extends 0[]> = N["length"] extends 40 ? S : Twice<`${S}${S}`, [...N, 0]>;
+        type Endless = Twice<"ab", []>;
+    "#) == [2590, 2590]
+}
+
+test "recursive aliases without an end are 2589" {
+    assert codes(r#"
+        type Grow<T> = T extends string ? T : Grow<[T]>;
+        type Never = Grow<number>;
+    "#) == [2589]
+}
+
+test "bounds that lead back to themselves end" {
+    let errors = codes(r#"
+        type Obj<T> = { [K in keyof T]: () => unknown };
+        type Result<T extends (...args: any) => any> = T extends (...args: any) => infer R ? R : any;
+        function g<T extends Obj<T>, M extends keyof T>(a: Result<T[M]>) { return a; }
+        type Collect<F, R> = R & F extends (arg: infer A) => infer Q ? Collect<F, F> | (() => Q) : never;
+        type Args<T extends (...args: any) => any> = T extends (...args: infer P) => any ? P : never;
+        function pipe<F extends (...args: any) => unknown>(args: Args<Collect<F, unknown>>, f: F) { f(...args); }
+        type T1<B extends { [K in keyof B]: Exclude<B[Exclude<keyof B, K>], 1>["val"] }> = B;
+        type Exclude<T, U> = T extends U ? never : T;
+    "#)
+    assert !errors.contains(2589)
+}
+
+test "classes whose methods give ever deeper wrappers of themselves are comparable" {
+    assert codes(r#"
+        abstract class Z<O = any, I = O> {
+            readonly _o!: O; readonly _i!: I;
+            opt(): Opt<this> { return null as any } arr(): Arr<this> { return null as any }
+            or<T extends Z<any, any>>(o: T): Un<[this, T]> { return null as any }
+        }
+        class Opt<T extends Z<any, any>> extends Z<T["_o"] | undefined, T["_i"] | undefined> { un(): T { return null as any } }
+        class Arr<T extends Z<any, any>> extends Z<T["_o"][], T["_i"][]> { el(): T { return null as any } }
+        class Un<T extends readonly Z<any, any>[]> extends Z<T[number]["_o"], T[number]["_i"]> { all!: T }
+        class Str extends Z<string, string> { x = 1 }
+        const ok: Z<any, any> = new Str().opt().arr().or(new Str());
+        const bad: Z<number, number> = new Str();
+    "#) == [2322]
+}
+
+test "typeof on a value of its own recursive type ends" {
+    let errors = codes(r#"
+        interface Node1 { next: Node1 | (() => Node1) }
+        function walk(n: Node1 | (() => Node1)) { while (typeof n === "function") { n = n(); } return n.next; }
+        const big = { a: 1, get self() { return big; } };
+        big.self.self.a;
+    "#)
+    assert !errors.contains(2589)
+}
+
+test "a JSX element type limited to some names ends" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.write_text("main.tsx", r#"
+            declare namespace JSX {
+                interface Element { kind: string }
+                interface IntrinsicElements { div: { id?: string }; span: { id?: string } }
+                type ElementType = "div";
+            }
+            class C { static a = <C.z></C.z>; static b = <span id={C.y}></span>; static y = ''; static z = () => <div></div>; }
+            const ok = <div id="a" />;
+        "#)?
+        let result = outcome(Options { files: ["main.tsx"], jsx: "preserve", no_emit: true })
+        assert result.codes.contains(2729)
+    }
+}
+
+test "default type parameters of a generic component are inferred without looping" {
+    assert codes(r#"
+        interface Events { [type: string]: (e: any) => void }
+        interface Props<T extends string, P = { [K in T]: Props<K> }> { as?: T; rest?: P }
+        type Component<T extends string> = <K extends string = T>(props: Props<K>) => K;
+        declare const c: Component<"a">;
+        const r: string = c({ as: "b" });
+    "#).is_empty()
+}

@@ -137,7 +137,7 @@ fn Parser.variable_list(mut p: Parser, flags: Modifiers) -> Node {
         }
         let item = p.binding(.Variable)
         item.flags = n.flags
-        if p.at("!") { p.skip_type_token() }
+        if p.at("!") { item.flags.definite = true; p.skip_type_token() }
         p.annotation(mut item)
         p.initializer(mut item)
         n.add(p.finish(move item))

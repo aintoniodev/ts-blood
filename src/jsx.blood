@@ -1,66 +1,123 @@
 namespace tsblood
 
-fn Checker.jsx_diagnostic(mut c: Checker, p: Program, n: Node, code: u64, message: str) {
+priv fn Checker.jsx_diagnostic(mut c: Checker, p: Program, n: Node, code: u64, message: str) {
     c.error(p, n, code, message.clone())
     if n.child(.JsxClose) is .Some(close) { c.error(p, close, code, message.clone()) }
 }
 
-fn Checker.jsx_props(mut c: Checker, p: Program, n: Node) -> TyId {
+// `JSX.name`, from the global namespace or the one inside React.
+priv fn Checker.jsx_name(mut c: Checker, p: Program, n: Node, name: str) -> Option<TyId> {
+    for holder in ["JSX", "React.JSX"] {
+        if p.entity(n, "$holder.$name") is .Some(key) && p.bindings.symbol(key).type_name { return .Some(c.instantiate(p, key, [])) }
+    }
+    .None
+}
+
+priv fn intrinsic_tag(name: str) -> bool {
+    if name.is_empty() { return false }
+    let initial = name.byte(0)
+    initial >= 97 && initial <= 122 && !name.contains(".") || name.contains("-") || name.contains(":")
+}
+
+// What the attributes of an element have to be.
+priv fn Checker.jsx_props(mut c: Checker, p: Program, n: Node) -> TyId {
     if n.text.is_empty() { return TY_ANY }
-    let initial = n.text.byte(0)
-    if initial >= 97 && initial <= 122 && !n.text.contains(".") {
-        let intrinsic = Node { kind: .Reference, text: "JSX.IntrinsicElements", pos: n.pos, scope_id: n.scope_id }
-        if p.type_key(intrinsic) is .Some(key) {
-            let elements = c.instantiate(p, key, [], n)
-            if c.pool.property(elements, c.pool.intern(n.text), c.strict) is .Some(props) { return props }
+    if intrinsic_tag(n.text) {
+        if c.jsx_name(p, n, "IntrinsicElements") is .Some(elements) {
+            if c.property(p, elements, c.pool.intern(n.text)) is .Some(props) { return props }
             c.jsx_diagnostic(p, n, 2339, "Property '${n.text}' does not exist on type 'JSX.IntrinsicElements'.")
-        } else if c.strict {
+        } else if c.implicit {
             c.jsx_diagnostic(p, n, 7026, "JSX element implicitly has type 'any' because no interface 'JSX.IntrinsicElements' exists.")
         }
         return TY_ANY
     }
-    let component = c.query(p, n)
-    if c.pool.kind(component) == .Function { return c.pool.parameter(component, 0) }
-    if c.pool.kind(component) == .Class {
-        let instance = c.pool.result(component)
-        return c.pool.property(instance, c.pool.intern("props"), c.strict) ?? TY_ANY
+    let component = if n.text.contains(".") { c.query(p, n) } else {
+        let name = Node { kind: .Identifier, pos: n.pos, end: n.pos.offset, scope_id: n.scope_id, text: n.text.clone() }
+        c.identifier(p, name)
     }
-    TY_ANY
+    let base = c.apparent(p, component)
+    if base == TY_ANY { return TY_ANY }
+    let calls = c.signatures_of(p, base, false)
+    let construct = calls.is_empty()
+    let sigs = if construct { c.signatures_of(p, base, true) } else { move calls }
+    if sigs.is_empty() {
+        if c.pool.kind(base).primitive() { return TY_ANY }
+        c.error(p, n, 2604, "JSX element type '${n.text}' does not have any construct or call signatures.")
+        return TY_ANY
+    }
+    // Overloaded and generic components are left to their own declarations.
+    if sigs.len() != 1 || c.pool.arity(sigs[0]) > 1 { return TY_ANY }
+    if !construct { return if c.pool.get(sigs[0]).fields.is_empty() { TY_EMPTY } else { c.parameter_at(p, sigs[0], 0) ?? TY_EMPTY } }
+    let instance = c.force(p, c.pool.result(sigs[0]))
+    let holder = c.jsx_name(p, n, "ElementAttributesProperty")
+    if holder is .Some(wrapper) {
+        let names: Vec<Name> = []
+        c.property_names(p, wrapper, mut names)
+        if !names.is_empty() { return c.property(p, instance, names[0]) ?? TY_EMPTY }
+        return instance
+    }
+    if c.pool.get(sigs[0]).fields.is_empty() { TY_EMPTY } else { c.parameter_at(p, sigs[0], 0) ?? TY_EMPTY }
 }
 
 fn Checker.jsx_element(mut c: Checker, p: Program, n: Node) -> TyId {
-    let contract = c.jsx_props(p, n)
+    let contract = c.pool.non_nullable(c.jsx_props(p, n))
+    let expected = c.narrow_expected(p, n, contract)
     let actual = ty(.Object)
     let invalid = false
+    let loose = contract == TY_ANY || c.pool.get(contract).open
+    let children: Vec<TyId> = []
+    let slot = c.pool.intern("children")
+    let kids = 0u64
+    for item in n.children { if !(item.kind is .JsxAttribute | .JsxClose | .JsxText) || (item.kind == .JsxText && !blank_text(item.text)) { kids = kids + 1 } }
     for item in n.children {
         if item.kind == .JsxAttribute {
             if item.text.is_empty() && !item.children.is_empty() {
-                let spread = c.expression(p, item.children[0])
-                actual.merge(c.pool.get(spread))
+                let spread = c.force(p, c.contextual(p, item.children[0], expected))
+                if spread == TY_ANY { loose = true } else { c.spread_into(p, mut actual, c.pool.non_nullable(spread)) }
                 continue
             }
             let name = c.pool.intern(item.text)
-            let wanted = c.pool.property(contract, name, c.strict)
-            let value = if item.children.is_empty() { c.pool.literal("true") }
-            else { c.contextual(p, item.children[0], wanted ?? TY_ANY) }
-            if wanted is .Some(expected) {
-                if !c.pool.assignable(value, expected, c.strict) {
-                    c.mismatch(p, item, value, expected, 2322)
+            let wanted = if loose { Option<TyId>.None } else { c.property(p, contract, name) }
+            let context = if wanted is .Some(_) { c.expected_member(p, expected, name) } else { TY_ANY }
+            let value = if item.children.is_empty() { TY_TRUE } else { c.contextual(p, item.children[0], context) }
+            if !c.wants_literal(p, context, value) { value = c.pool.widen(value) }
+            if wanted is .Some(limit) {
+                if !c.assignable(p, value, limit) {
+                    c.compare_at(p, item, if item.children.is_empty() { .None } else { .Some(item.children[0]) }, value, limit, 2322)
                     invalid = true
                 }
-            } else if c.pool.kind(contract) == .Object && !item.text.contains("-") && item.text != "key" {
-                c.error(p, item, 2322, "Property '${item.text}' does not exist on type '${c.show(contract)}'.")
+            } else if !loose && c.pool.kind(contract) is .Object | .Intersection && !item.text.contains("-") && !c.jsx_attribute_known(p, n, name) && !c.known_property(p, contract, name) {
+                c.error(p, item, 2322, "Type '{ ${item.text}: ${c.show(value)}; }' is not assignable to type '${c.show(contract)}'.")
                 invalid = true
             }
             actual.with_field(name, value)
         } else if item.kind != .JsxClose {
-            let child = if item.kind == .JsxText { TY_STRING } else { c.expression(p, item) }
-            actual.with_field(c.pool.intern("children"), child)
+            if item.kind == .JsxText && blank_text(item.text) { continue }
+            let context = if loose { TY_ANY } else { c.expected_member(p, expected, slot) }
+            if kids > 1 { context = c.element_of(p, context) ?? TY_ANY }
+            children.push(if item.kind == .JsxText { TY_STRING } else { c.contextual(p, item, context) })
         }
     }
-    if !invalid && contract != TY_ANY {
+    if children.len() == 1 { actual.with_field(slot, children[0]) }
+    else if children.len() > 1 {
+        let all = ty(.Union)
+        for child in children { c.pool.include(mut all, child) }
+        actual.with_field(slot, c.pool.unary(.Array, c.pool.collapse(move all)))
+    }
+    if !invalid && !loose && c.quiet == 0 {
         let props = c.pool.alloc(move actual)
         c.compare(p, n, props, contract, 2322)
     }
-    TY_ANY
+    c.jsx_name(p, n, "Element") ?? TY_ANY
+}
+
+priv fn blank_text(text: str) -> bool { text.trim().is_empty() && text.contains("\n") || text.is_empty() }
+
+// `key` and `ref` belong to every element, not to its props.
+priv fn Checker.jsx_attribute_known(mut c: Checker, p: Program, n: Node, name: Name) -> bool {
+    if c.pool.text(name) == "key" { return true }
+    for holder in ["IntrinsicAttributes", "IntrinsicClassAttributes"] {
+        if c.jsx_name(p, n, holder) is .Some(shared) && c.find_own(p, shared, name).is_some() { return true }
+    }
+    false
 }
