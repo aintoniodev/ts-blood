@@ -1,3 +1,141 @@
 # ts-blood
 
-A high-performance TypeScript compiler and type checker written in [Blood](https://github.com/anomalyco/blood), ported from [`oxc-project/tsrs`](https://github.com/oxc-project/tsrs) with optimization ideas from [`pingdotgg/ts-rattle`](https://github.com/pingdotgg/ts-rattle).
+A single-threaded TypeScript compiler and structural type checker written in
+[Blood](https://github.com/anomalyco/blood). Its phase boundaries follow
+[tsrs](https://github.com/oxc-project/tsrs); [ts-rattle](https://github.com/pingdotgg/ts-rattle)
+is a second architectural reference. The compiler does not start Node, call
+another TypeScript compiler or read precomputed diagnostics.
+
+This is a **baseline implementation**, not a drop-in replacement for TypeScript 7.
+The tests measure a defined subset of the language, not the upstream test suite.
+
+## Build and run
+
+Use Blood **0.0.19** and its native toolchain. The compiler has no package
+dependencies beyond Blood's standard library.
+
+```sh
+mkdir -p target
+blood check
+blood test
+blood lint
+blood build --opt 3 -o target/ts-blood
+
+target/ts-blood --version
+target/ts-blood --noEmit --strict tests/conformance/generics.ts
+target/ts-blood -p tests/conformance/project-valid --noEmit --diagnostics
+target/ts-blood -p tests/emit
+```
+
+Blood 0.0.19 requires a value after `--opt`. The last example writes ES modules
+under `target/emit-test/`. Omit `--noEmit` to erase TypeScript syntax; a
+`noEmit: true` configuration can be overridden with `--noEmit false`.
+
+```text
+ts-blood [file.ts ... | -p <directory-or-tsconfig.json>]
+  --strict [true|false]       --skipLibCheck [true|false]
+  --noEmit [true|false]       --diagnostics
+  --rootDir <dir>             --outDir <dir>
+  --singleThreaded            --checkers <positive integer>     --fast
+  --version                   --help
+```
+
+With no file arguments the CLI looks for `tsconfig.json` in the working
+directory. Project mode understands JSON with comments and trailing commas,
+`files`, `include`, `exclude`, `strict`, `skipLibCheck`, `noEmit`, `baseUrl`,
+`paths`, `rootDir`, `outDir`, `target` and `module`. Relative imports, index files,
+extension substitution, path aliases, declaration entry points and re-exports
+are resolved transitively. `target` and `module` are read as project metadata;
+the emitter preserves modern JS and ES modules rather than downlevelling them.
+Worker flags are accepted for benchmark compatibility but **all modes use one
+thread and one checker**.
+
+Diagnostics use one-based line and UTF-16 column numbers. An error produces a
+nonzero exit status, for example:
+
+```text
+tests/conformance/assignment.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.
+```
+
+## Compiler pipeline
+
+| Stage | Implementation |
+| --- | --- |
+| Scan | `src/scanner.blood` owns token text, tracks byte spans and UTF-16 positions, and resumes templates or JSX after embedded expressions. |
+| Parse | `src/ast.blood`, `src/parser.blood`, `src/declarations.blood`, `src/modules.blood`, `src/expression_parser.blood` and `src/type_parser.blood` build an ordered tree with recursive descent, expression precedence and recovery. |
+| Load and resolve | `src/project.blood` and `src/driver.blood` enumerate project inputs, load imports outside the root set, and record file-to-file dependency edges. |
+| Bind | `src/binder.blood` records lexical scopes, declaration paths, merged interfaces/namespaces, imported names, exports and flow markers. |
+| Check | `src/checker.blood`, `src/statements.blood`, `src/expressions.blood`, `src/values.blood`, `src/functions.blood`, `src/flow.blood` and `src/jsx.blood` check declarations, calls, contextual expressions and narrowed branches. |
+| Types | `src/types.blood`, `src/relations.blood`, `src/type_resolution.blood` and `src/type_operators.blood` implement structural relations, generic substitutions, literal/union/intersection types, tuples, mapped and conditional types, indexed access and utility types. |
+| Report and emit | `src/diagnostics.blood` formats diagnostics. `src/emitter.blood` applies source edits, removes type-only bindings, and lowers runtime enums, namespaces and constructor parameter properties. |
+
+Names and type structures are owned, scopes use linear lookup, and relations
+and key sets are computed recursively without persistent caches. Named edges
+bound recursive expansion. Declaration files are scanned, parsed, bound and
+visited even with `--skipLibCheck`; that flag suppresses their semantic
+diagnostics. There is no SIMD scanner, type interning arena, sharding, or
+parallel checker in this baseline.
+
+## Verification
+
+Node.js 24 and npm are used **only for testing and benchmarking**. The lockfile
+pins `typescript@7.1.2` and `tsrs@7.1.0`. Each tool's version and exit status
+are checked. To use existing installations, set `TSC`, `TSRS` and/or `TS_BLOOD`
+to their executable paths.
+
+```sh
+npm ci --ignore-scripts
+node bench/verify_parity.mjs
+node bench/verify_emit.mjs
+```
+
+The parity runner compares acceptance and the **multiset of diagnostic codes**
+for each case against both references and a checked-in expectation in
+`tests/conformance/cases.json`. A crash, extra error, missing error or duplicate
+code with the wrong count fails the run. Pass a filename substring to select
+cases; use `VERBOSE=1` to list passes. Blood tests also check diagnostic messages
+and positions. The emission smoke test first verifies `--noEmit`, then builds
+and executes a multi-file ES module program under Node.
+
+## Benchmark
+
+```sh
+node bench/generate_corpus.mjs   # optional; run.mjs creates it when absent
+node bench/run.mjs              # one warmup, five measured rounds
+node bench/run.mjs --rounds=9 --warmup=2 --out=target/local.json
+blood profile --bin target/ts-blood --alloc --runs 1 --warmup 0 --limit 24 -- --noEmit -p bench/.corpus
+```
+
+The deterministic project is generated into ignored `bench/.corpus/`. It has
+ten business domains, common contracts and runtime helpers, cross-package
+imports, re-export barrels, and typed browser, runtime and UI declaration
+libraries. The workload includes validation, revisioned updates, discriminated
+events, generic stores, mapped schemas, indexed lookups, and conditional
+return types. The harness verifies a content digest before timing.
+
+Each round rotates the order of `ts-blood --diagnostics`, `tsc`, `tsrs` and
+`tsrs --fast`. All commands use `--noEmit -p bench/.corpus/tsconfig.json`.
+Wall time includes process startup and the npm launchers. Peak RSS is the
+maximum reported by `/usr/bin/time -l` on macOS or GNU `time` on Linux, not
+cumulative allocation traffic. Throughput uses the same generated input counts
+for every tool and excludes compiler-supplied libraries. The references also
+load their bundled standard libraries; ts-blood models common built-ins itself.
+
+The ignored `bench/results/latest.json` contains every sample, median,
+nearest-rank p95, throughput, compiler versions, machine details, binary and
+corpus digests, revision, and per-phase medians. A failed compilation aborts
+the run. Each phase is measured independently, so the medians need not sum to
+the median total. `lines` in compiler diagnostics counts the final empty line
+after a trailing newline; the generator counts physical LOC. `types` counts
+type/expression evaluations, **not** distinct interned types.
+
+## Compatibility boundaries
+
+The compiler targets the features covered by the included fixtures. It does
+not bundle the entire TypeScript standard library or implement the full
+Node package-exports algorithm, project references, incremental/watch mode,
+declaration generation, source maps, decorators, or JSX-to-JavaScript lowering.
+JSX is preserved in `.jsx` output. Advanced inference, contextual typing,
+recursive types, flow analysis and error recovery can differ from `tsc`;
+diagnostic wording and positions are not compared byte-for-byte by the parity
+runner. Benchmark results describe this workload and feature set only.

@@ -1,0 +1,265 @@
+namespace tsblood
+
+pub struct PathAlias { pattern: str, targets: Vec<str> }
+
+pub struct Options {
+    strict: bool = true,
+    no_emit: bool = false,
+    skip_lib_check: bool = false,
+    diagnostics: bool = false,
+    target: str = "esnext",
+    module_kind: str = "preserve",
+    base: str = ".",
+    base_url: str = "",
+    root_dir: str = "",
+    out_dir: str = "",
+    aliases: Vec<PathAlias> = [],
+    include: Vec<str> = [],
+    exclude: Vec<str> = [],
+    files: Vec<str> = [],
+}
+
+fn join_path(dir: str, child: str) -> str {
+    std.path.normalize(std.path.join(dir, child))
+}
+
+fn parent_dir(file: str) -> str {
+    let dir = std.path.parent(file) ?? "."
+    if dir.is_empty() { "." } else { move dir }
+}
+
+fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.kind == .Dir } catch { std.sys.IoError { .. } => false }
+}
+
+fn is_source(name: str) -> bool {
+    name.ends_with(".ts") || name.ends_with(".tsx") || name.ends_with(".mts") || name.ends_with(".cts")
+}
+
+// Strip comments and trailing commas only outside JSON strings. In particular
+// paths such as "src/**/*.ts" and "https://..." must survive byte-for-byte.
+fn jsonc(s: str) -> str {
+    let b: [u8] = s
+    let i = 0u64
+    let result = std.bytes.Bytes.new()
+    let quoted = false
+    let pending = false
+    if s.starts_with("\u{feff}") { i = 3 }
+    while i < b.len() {
+        let c = b[i]
+        i = i + 1
+        if quoted {
+            result.push_byte(c)
+            if c == 92 && i < b.len() { result.push_byte(b[i]); i = i + 1 }
+            else if c == 34 { quoted = false }
+        } else if c == 47 && i < b.len() && b[i] == 47 {
+            while i < b.len() && b[i] != 10 && b[i] != 13 { i = i + 1 }
+        } else if c == 47 && i < b.len() && b[i] == 42 {
+            i = i + 1
+            while i + 1 < b.len() && !(b[i] == 42 && b[i + 1] == 47) { i = i + 1 }
+            if i + 1 >= b.len() { return "/*" }
+            i = i + 2
+            result.push_byte(32)
+        } else if c == 44 {
+            if pending { result.push_byte(44) }
+            pending = true
+        } else {
+            if c > 32 {
+                if pending && c != 93 && c != 125 { result.push_byte(44) }
+                pending = false
+            }
+            if c == 34 { quoted = true }
+            result.push_byte(c)
+        }
+    }
+    result.to_str() ?? "invalid json"
+}
+
+priv fn config_strings(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .List { items } {
+        for i in 0..items.len() {
+            if items.get(i).as_str() is .Some(s) { out.push(s.clone()) }
+        }
+    }
+    move out
+}
+
+priv fn config_field(v: std.json.Value, key: str) -> str {
+    let item = v.get(key) ?? std.json.Value.Null
+    item.as_str() ?? ""
+}
+
+priv fn config_bool(v: std.json.Value, key: str, fallback: bool) -> bool {
+    let item = v.get(key) ?? std.json.Value.Null
+    item.as_bool() ?? fallback
+}
+
+pub fn parse_config(path: str, src: str, mut errors: Vec<Diagnostic>) -> Options {
+    let opt = Options { base: parent_dir(path) }
+    let root = std.json.Value.parse(jsonc(src)) ?? std.json.Value.Null
+    if !root.is_object() {
+        report(mut errors, path, Position {}, 1005, "Invalid JSON in configuration file.")
+        return move opt
+    }
+    let co = root.get("compilerOptions") ?? std.json.Value.Null
+    opt.strict = config_bool(co, "strict", true)
+    opt.no_emit = config_bool(co, "noEmit", false)
+    opt.skip_lib_check = config_bool(co, "skipLibCheck", false)
+    let target = config_field(co, "target")
+    let module_kind = config_field(co, "module")
+    if !target.is_empty() { opt.target = move target }
+    if !module_kind.is_empty() { opt.module_kind = move module_kind }
+    let base_url = config_field(co, "baseUrl")
+    let root_dir = config_field(co, "rootDir")
+    let out_dir = config_field(co, "outDir")
+    if !base_url.is_empty() { opt.base_url = join_path(opt.base, base_url) }
+    if !root_dir.is_empty() { opt.root_dir = join_path(opt.base, root_dir) }
+    if !out_dir.is_empty() { opt.out_dir = join_path(opt.base, out_dir) }
+    let paths = co.get("paths") ?? std.json.Value.Null
+    if paths is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let targets = config_strings(values.get(i))
+            opt.aliases.push(PathAlias { pattern: keys.get(i).clone(), targets: move targets })
+        }
+    }
+    if root.get_view("include") is .Some(includes) { opt.include = config_strings(includes) }
+    else if root.get_view("files").is_none() { opt.include.push("**/*") }
+    if root.get_view("exclude") is .Some(excludes) { opt.exclude = config_strings(excludes) }
+    else { opt.exclude = ["**/node_modules", "**/bower_components", "**/jspm_packages"] }
+    if root.get_view("files") is .Some(files) {
+        for name in config_strings(files) { opt.files.push(join_path(opt.base, name)) }
+    }
+    move opt
+}
+
+pub fn load_config(project: str, mut errors: Vec<Diagnostic>) -> Options needs { std.sys.Fs } {
+    let file = if is_dir(project) { join_path(project, "tsconfig.json") } else { std.path.normalize(project) }
+    let source = try { std.sys.Fs.read_text(file)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            report(mut errors, "", Position {}, 5058, "The specified path does not exist: '$file'.")
+            return Options {}
+        },
+    }
+    parse_config(file, source, mut errors)
+}
+
+// '*' matches one path segment, '**' may cross directories, '?' one code point.
+priv fn glob_from(pattern: str, path: str, pi: u64, si: u64) -> bool {
+    let p = pi
+    let s = si
+    while p < pattern.len() {
+        let c = pattern.byte(p)
+        if c == 42 {
+            let deep = p + 1 < pattern.len() && pattern.byte(p + 1) == 42
+            p = p + if deep { 2 } else { 1 }
+            if deep && p < pattern.len() && pattern.byte(p) == 47 {
+                if glob_from(pattern, path, p + 1, s) { return true }
+            }
+            while s < path.len() {
+                if glob_from(pattern, path, p, s) { return true }
+                if !deep && path.byte(s) == 47 { return false }
+                s = s + 1
+            }
+            return glob_from(pattern, path, p, s)
+        }
+        if s == path.len() { return false }
+        if c == 63 && path.byte(s) != 47 {
+            s = s + 1
+            while s < path.len() && !path.is_char_boundary(s) { s = s + 1 }
+        } else {
+            if path.byte(s) != c { return false }
+            s = s + 1
+        }
+        p = p + 1
+    }
+    s == path.len() || (s < path.len() && path.byte(s) == 47)
+}
+
+fn matches_path(patterns: Vec<str>, path: str) -> bool {
+    for pat in patterns {
+        let pattern = std.path.normalize(pat)
+        if pattern == "." || glob_from(pattern, path, 0, 0) { return true }
+    }
+    false
+}
+
+priv fn walk_sources(opt: Options, dir: str, mut files: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    for entry in entries {
+        let full = join_path(dir, entry.name)
+        let rel = std.path.relative(opt.base, full)
+        if full == opt.out_dir || matches_path(opt.exclude, rel) { continue }
+        if entry.kind == .Dir {
+            if !entry.name.starts_with(".") || matches_path(opt.include, rel) && opt.include.contains(rel) {
+                walk_sources(opt, full, mut files)?
+            }
+        } else if entry.kind == .File && is_source(entry.name) && matches_path(opt.include, rel) && !files.contains(full) {
+            files.push(move full)
+        }
+    }
+}
+
+pub fn discover(opt: Options) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let paths = opt.files.clone()
+    if !opt.include.is_empty() { walk_sources(opt, opt.base, mut paths)? }
+    paths.sort()
+    move paths
+}
+
+fn alias_capture(pattern: str, spec: str) -> Option<str> {
+    let star = pattern.find("*") ?? pattern.len()
+    if star == pattern.len() { return if pattern == spec { .Some("") } else { .None } }
+    let suffix: view str = pattern[star + 1..pattern.len()]
+    if spec.len() < star + suffix.len() || !spec.starts_with(pattern[0..star]) || !spec.ends_with(suffix) { return .None }
+    .Some(copy_range(spec, star, spec.len() - suffix.len()))
+}
+
+priv fn existing_module(base: str) -> Option<str> needs { std.sys.Fs } {
+    if is_source(base) && (std.sys.Fs.exists(base) ?? false) { return .Some(base.clone()) }
+    let stem = if base.ends_with(".js") || base.ends_with(".jsx") || base.ends_with(".mjs") || base.ends_with(".cjs") {
+        std.path.with_extension(base, "") ?? base.clone()
+    } else { base.clone() }
+    let extensions: Vec<str> = [".ts", ".tsx", ".d.ts", ".mts", ".cts", "/index.ts", "/index.tsx", "/index.d.ts"]
+    for ext in extensions {
+        let filename = "$stem$ext"
+        if std.sys.Fs.exists(filename) ?? false { return .Some(move filename) }
+    }
+    let manifest = join_path(base, "package.json")
+    if std.sys.Fs.exists(manifest) ?? false {
+        let json = std.json.Value.parse(std.sys.Fs.read_text(manifest) ?? "{}") ?? std.json.Value.Null
+        let types = config_field(json, "types")
+        if types.is_empty() { types = config_field(json, "typings") }
+        if !types.is_empty() {
+            let candidate = join_path(base, types)
+            if std.sys.Fs.exists(candidate) ?? false { return .Some(move candidate) }
+        }
+    }
+    .None
+}
+
+pub fn resolve_module(opt: Options, importer: str, spec: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = parent_dir(importer)
+    if spec.starts_with(".") || spec.starts_with("/") { return existing_module(join_path(dir, spec)) }
+    let base = if opt.base_url.is_empty() { opt.base.clone() } else { opt.base_url.clone() }
+    for alias in opt.aliases {
+        if alias_capture(alias.pattern, spec) is .Some(capture) {
+            for target in alias.targets {
+                let found = existing_module(join_path(base, target.replace("*", capture)))
+                if found.is_some() { return move found }
+            }
+        }
+    }
+    if !opt.base_url.is_empty() {
+        let found = existing_module(join_path(base, spec))
+        if found.is_some() { return move found }
+    }
+    while true {
+        let found = existing_module(join_path(dir, "node_modules/$spec"))
+        if found.is_some() { return move found }
+        let parent = parent_dir(dir)
+        if parent == dir || dir == "." || dir == "/" { break }
+        dir = move parent
+    }
+    .None
+}

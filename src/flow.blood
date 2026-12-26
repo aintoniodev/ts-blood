@@ -1,0 +1,151 @@
+namespace tsblood
+
+fn always_exits(n: Node) -> bool {
+    if n.kind is .Return | .Throw | .Break | .Continue { return true }
+    if n.kind == .If && n.children.len() == 3 { return always_exits(n.children[1]) && always_exits(n.children[2]) }
+    if n.kind is .Block | .Function | .Arrow | .Method && !n.children.is_empty() {
+        return always_exits(n.children[n.children.len() - 1])
+    }
+    false
+}
+
+fn truth_part(t: Ty, truth: bool) -> Ty {
+    if t.kind == .Union {
+        let out = ty(.Union)
+        for part in t.parts { out.include(truth_part(part, truth)) }
+        return collapse(move out)
+    }
+    if t.kind == .Boolean { return literal_type(if truth { "true" } else { "false" }) }
+    if t.kind == .Number && !truth { return literal_type("0") }
+    if t.kind == .String && !truth { return string_literal("") }
+    let falsy = t.is_nullish() || (t.kind == .BooleanLiteral && t.name == "false") ||
+        (t.kind == .StringLiteral && t.name.is_empty()) || (t.kind == .NumberLiteral && t.name == "0")
+    if (truth && falsy) || (!truth && !falsy && !(t.kind is .Any | .Unknown | .Variable)) { return ty(.Never) }
+    t.clone()
+}
+
+@derive(Copy, Eq)
+enum GuardKind { Truth, TypeOf, Instance, HasKey, Equals, Nullish }
+
+struct Guard {
+    kind: GuardKind,
+    positive: bool,
+    key: str = "",
+    value: Ty,
+}
+
+fn narrowed(value: Ty, guard: Guard) -> Ty {
+    if value.kind == .Union {
+        let result = ty(.Union)
+        for part in value.parts { result.include(narrowed(part, guard)) }
+        return collapse(move result)
+    }
+    let yes = guard.positive
+    if guard.kind == .Truth { return truth_part(value, yes) }
+    if guard.kind == .Nullish {
+        if value.kind is .Unknown | .Any && yes { return either(ty(.Null), ty(.Undefined)) }
+        if value.is_nullish() == yes { return value.clone() }
+        return ty(.Never)
+    }
+    if guard.kind == .HasKey {
+        if value.field(guard.key) is .Some(field) {
+            if yes || field.flags.optional { return value.clone() }
+        } else if !yes || value.index_type(false).is_some() { return value.clone() }
+        else if value.kind is .Any | .Unknown || (value.kind == .Object && value.fields.is_empty()) {
+            let extended = ty(.Object)
+            extended.with_field(guard.key, ty(.Unknown))
+            return move extended
+        }
+        return ty(.Never)
+    }
+    if value.kind is .Any | .Unknown {
+        if yes { return guard.value.clone() }
+        return value.clone()
+    }
+    let matched = if guard.kind == .TypeOf {
+        if guard.key == "object" { value.kind is .Object | .Tuple | .Array | .Null | .Intersection | .Promise }
+        else { value.base() == guard.value.kind }
+    } else if guard.kind == .Instance {
+        if value.target.is_some() && guard.value.target.is_some() { value.target == guard.value.target }
+        else { value.name == guard.value.name || assignable(value, guard.value, true) }
+    } else { assignable(value, guard.value, true) }
+    if matched == yes { return value.clone() }
+    if yes && guard.kind == .Equals && assignable(guard.value, value, true) { return guard.value.clone() }
+    ty(.Never)
+}
+
+fn narrow_member(value: Ty, name: str, guard: Guard) -> Ty {
+    if value.kind == .Union {
+        let result = ty(.Union)
+        for part in value.parts { result.include(narrow_member(part, name, guard)) }
+        return collapse(move result)
+    }
+    let .Some(prop) = value.property(name, true) else { return value.clone() }
+    let filtered = narrowed(prop, guard)
+    if filtered.kind == .Never { return ty(.Never) }
+    let result = value.clone()
+    for field in mut result.fields {
+        if field.name == name {
+            field.flags.optional = false
+            field.ty = move filtered
+            break
+        }
+    }
+    move result
+}
+
+fn Checker.refine(mut c: Checker, p: Program, subject: Node, guard: Guard) {
+    if subject.kind == .Group { c.refine(p, subject.children[0], guard); return }
+    let member = subject.kind == .Member
+    let base = if member { subject.children[0].text.clone() } else { subject.text.clone() }
+    if member && subject.children[0].kind != .Identifier { return }
+    if !member && subject.kind != .Identifier { return }
+    let .Some(key) = p.bindings.lookup(subject.scope_id, base) else { return }
+    let existing = if find_value(c.facts, key) is .Some(found) { move found } else { c.value(p, p.follow(key)) }
+    let value = if member { narrow_member(existing, subject.text, guard) } else { narrowed(existing, guard) }
+    c.facts.push(Fact { key, value: move value })
+}
+
+fn Checker.equality_guard(mut c: Checker, p: Program, subject: Node, literal: Node, positive: bool, op: str) {
+    if subject.kind == .Unary && subject.text == "typeof" && literal.kind == .String {
+        let name = unquote(literal.text)
+        let kind: TypeKind = if name == "object" { .Object } else if name == "function" { .Function } else { primitive(name) ?? .Unknown }
+        c.refine(p, subject.children[0], Guard { kind: .TypeOf, positive, key: move name, value: ty(kind) })
+        return
+    }
+    if !(literal.kind is .String | .Number | .Null | .Boolean | .BigInt) && literal.text != "undefined" { return }
+    let value = c.expression(p, literal)
+    let kind: GuardKind = if op.len() == 2 && value.is_nullish() { .Nullish } else { .Equals }
+    c.refine(p, subject, Guard { kind, positive, value: move value })
+}
+
+fn Checker.narrow(mut c: Checker, p: Program, n: Node, truth: bool) {
+    if n.kind == .Group { c.narrow(p, n.children[0], truth); return }
+    if n.kind == .Unary && n.text == "!" { c.narrow(p, n.children[0], !truth); return }
+    if n.kind == .Binary {
+        let a = n.children[0]
+        let b = n.children[1]
+        if (n.text == "&&" && truth) || (n.text == "||" && !truth) {
+            c.narrow(p, a, truth)
+            c.narrow(p, b, truth)
+        } else if n.text == "in" && a.kind == .String {
+            c.refine(p, b, Guard { kind: .HasKey, positive: truth, key: unquote(a.text), value: any_type() })
+        } else if n.text == "instanceof" {
+            let instance = c.expression(p, b).result()
+            c.refine(p, a, Guard { kind: .Instance, positive: truth, value: move instance })
+        } else if n.text == "===" || n.text == "!==" || n.text == "==" || n.text == "!=" {
+            let positive = truth == (n.text == "===" || n.text == "==")
+            c.equality_guard(p, a, b, positive, n.text)
+            c.equality_guard(p, b, a, positive, n.text)
+        }
+    } else if n.kind == .Call && n.children.len() > 1 {
+        let callee = n.children[0]
+        if callee.kind == .Identifier && p.bindings.lookup(callee.scope_id, callee.text) is .Some(key) {
+            let decl = p.decl(p.bindings.symbol(p.follow(key)).sites[0])
+            if decl.child(.Annotation) is .Some(ret) && ret.child(.Predicate) is .Some(pred) && !pred.children.is_empty() {
+                let value = c.type_of(p, pred.children[0])
+                c.refine(p, n.children[1], Guard { kind: .Equals, positive: truth, value: move value })
+            }
+        }
+    } else { c.refine(p, n, Guard { kind: .Truth, positive: truth, value: any_type() }) }
+}

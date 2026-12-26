@@ -1,0 +1,319 @@
+namespace tsblood
+
+// A signature's first part is the return type. Remaining parts describe
+// its generic slots, kept in declaration order for explicit type arguments.
+fn Checker.signature(mut c: Checker, p: Program, decl: Node, instantiated: bool) -> Ty {
+    let save = c.substitutions.len()
+    if !instantiated { c.type_params(p, decl, [], decl, false) }
+    let sig = ty(.Function)
+    if decl.child(.Parameters) is .Some(params) {
+        for param in params.children {
+            if param.text == "this" { continue }
+            let flags = param.flags
+            if param.has(.Initializer) { flags.optional = true }
+            let value = if param.has(.Annotation) { c.annotation(p, param) }
+            else if param.child(.Initializer) is .Some(init) { c.expression(p, init.children[0]).widen() }
+            else { any_type() }
+            sig.fields.push(Field { name: param.text.clone(), ty: move value, flags, pos: param.pos })
+        }
+    }
+    sig.parts.push(c.annotation(p, decl))
+    if !instantiated { c.generic_slots(decl, mut sig) }
+    c.substitutions.truncate(save)
+    move sig
+}
+
+fn Checker.generic_slots(c: Checker, decl: Node, mut sig: Ty) {
+    if decl.child(.TypeParameters) is .Some(params) {
+        for param in params.children {
+            sig.parts.push(c.substitution(param.text) ?? Ty { kind: .Variable, name: param.text.clone() })
+        }
+    }
+}
+
+fn Checker.class_value(mut c: Checker, p: Program, decl: Node, key: SymbolRef) -> Ty {
+    let save = c.substitutions.len()
+    c.type_params(p, decl, [], decl, false)
+    let sig = if decl.child(.Constructor) is .Some(ctor) { c.signature(p, ctor, true) }
+    else { unary_type(.Function, any_type()) }
+    if !decl.has(.Constructor) && decl.child(.Heritage) is .Some(base) && p.type_key(base) is .Some(parent) {
+        let inherited = c.value(p, parent)
+        if inherited.kind == .Class {
+            let args = c.arguments(p, base)
+            if args.is_empty() { sig.fields = move inherited.fields }
+            else { sig.fields = c.specialize(p, base, inherited, args, []).fields }
+        }
+    }
+    sig.kind = .Class
+    sig.target = .Some(key)
+    sig.name = "typeof ${decl.text}"
+    c.generic_slots(decl, mut sig)
+    let instance = Ty { kind: .Object, name: decl.text.clone(), target: .Some(key) }
+    for i in 1..sig.parts.len() { instance.parts.push(sig.parts[i].clone()) }
+    c.resolving.push(key)
+    c.fill_object(p, decl, mut instance, false)
+    c.resolving.truncate(c.resolving.len() - 1)
+    sig.parts[0] = move instance
+    c.substitutions.truncate(save)
+    move sig
+}
+
+fn Checker.check_function(mut c: Checker, p: Program, n: Node, contextual: Ty) -> Ty {
+    let save = c.substitutions.len()
+    let locals = c.locals.len()
+    let facts = c.facts.len()
+    c.type_params(p, n, [], n, false)
+    let sig = c.signature(p, n, true)
+    c.generic_slots(n, mut sig)
+    if n.kind == .Function && !n.text.is_empty() { sig.target = p.bindings.lookup(n.scope_id, n.text) }
+    let old_ctor = c.in_constructor
+    c.in_constructor = n.kind == .Constructor
+    if n.child(.Parameters) is .Some(params) {
+        let i = 0u64
+        for param in params.children {
+            if param.text == "this" { continue }
+            if !param.has(.Annotation) && !param.has(.Initializer) {
+                if contextual.kind == .Function && (i < contextual.fields.len() || contextual.variadic()) {
+                    sig.fields[i].ty = contextual.parameter(i)
+                } else if c.strict && !param.text.is_empty() {
+                    let code = if param.flags.rest { 7019u64 } else { 7006u64 }
+                    let message = if param.flags.rest { "Rest parameter '${param.text}' implicitly has an 'any[]' type." }
+                        else { "Parameter '${param.text}' implicitly has an 'any' type." }
+                    c.error(p, param, code, move message)
+                }
+            }
+            let value = sig.fields[i].ty.clone()
+            if param.child(.Initializer) is .Some(init) {
+                let actual = c.contextual(p, init.children[0], value)
+                c.compare(p, param, actual, value, 2322)
+            }
+            if param.flags.optional && c.strict { value = either(move value, ty(.Undefined)) }
+            c.bind_pattern(p, param, value)
+            c.remember(p, param, move value)
+            i = i + 1
+        }
+    }
+    let annotated = n.has(.Annotation)
+    let expected = if n.flags.is_async { sig.parts[0].awaited() } else { sig.result() }
+    c.returns.push(ReturnFrame { expected: move expected, inferred: ty(.Union), annotated, is_async: n.flags.is_async })
+    if n.child(.Block) is .Some(body) { c.check_statement(p, body) }
+    else if n.child(.Initializer) is .Some(body) { c.return_value(p, body.children[0], body.children[0]) }
+    let frame = c.returns.pop() ?? ReturnFrame { expected: any_type(), inferred: any_type(), annotated: false, is_async: false }
+    if !annotated && (n.has(.Block) || n.has(.Initializer)) {
+        let result = collapse(move frame.inferred)
+        if result.kind == .Never { result = ty(.Void) }
+        if n.flags.is_async { result = unary_type(.Promise, result.awaited()) }
+        sig.parts[0] = move result
+    } else if annotated && n.has(.Block) && frame.inferred.kind == .Union && frame.inferred.parts.is_empty() &&
+        !(frame.expected.kind is .Void | .Any | .Undefined | .Never) && !always_exits(n) {
+        c.error(p, n, 2355, "A function whose declared type is neither 'undefined', 'void', nor 'any' must return a value.")
+    }
+    c.in_constructor = old_ctor
+    c.facts.truncate(facts)
+    c.locals.truncate(locals)
+    c.substitutions.truncate(save)
+    move sig
+}
+
+fn Checker.return_value(mut c: Checker, p: Program, at: Node, expr: Node) {
+    if c.returns.is_empty() { c.error(p, at, 1108, "A 'return' statement can only be used within a function body."); return }
+    let i = c.returns.len() - 1
+    let expected = c.returns[i].expected.clone()
+    let actual = if expr.kind == .Return { ty(.Undefined) } else { c.contextual(p, expr, expected) }
+    if c.returns[i].is_async { actual = actual.awaited() }
+    if c.returns[i].annotated { c.compare(p, at, actual, expected, 2322) }
+    c.returns[i].inferred.include(actual.widen())
+}
+
+fn infer_bindings(formal: Ty, actual: Ty, mut candidates: Vec<Substitution>) {
+    if formal.kind == .Variable {
+        for binding in mut candidates {
+            if binding.name != formal.name { continue }
+            if binding.value.is_literal() && actual.is_literal() && binding.value.base() == actual.base() &&
+                binding.value.name != actual.name { binding.value = ty(actual.base()) }
+            return
+        }
+        candidates.push(Substitution { name: formal.name.clone(), value: actual.clone() })
+        return
+    }
+    if formal.kind == .Union {
+        for part in formal.parts {
+            if part.kind == .Variable || part.kind == actual.kind { infer_bindings(part, actual, mut candidates) }
+        }
+        return
+    }
+    if formal.kind == .Array && actual.kind == .Tuple {
+        infer_bindings(formal.parts[0], actual.element(), mut candidates)
+    }
+    if formal.kind == actual.kind {
+        for i in 0..std.num.min(formal.parts.len(), actual.parts.len()) {
+            infer_bindings(formal.parts[i], actual.parts[i], mut candidates)
+        }
+    }
+    for field in formal.fields {
+        if actual.field(field.name) is .Some(value) { infer_bindings(field.ty, value.ty, mut candidates) }
+    }
+}
+
+fn substituted(t: Ty, bindings: Vec<Substitution>) -> Ty {
+    if t.kind == .Variable {
+        for b in bindings { if b.name == t.name { return b.value.clone() } }
+        return t.clone()
+    }
+    let out = Ty { kind: t.kind, name: t.name.clone(), target: t.target, readonly: t.readonly, fresh: t.fresh }
+    for part in t.parts { out.parts.push(substituted(part, bindings)) }
+    for field in t.fields {
+        out.fields.push(Field { name: field.name.clone(), ty: substituted(field.ty, bindings),
+            flags: field.flags, pos: field.pos, index: field.index, owner: field.owner })
+    }
+    move out
+}
+
+fn Checker.specialize(mut c: Checker, p: Program, n: Node, sig: Ty, explicit: Vec<Ty>, candidates: Vec<Substitution>) -> Ty {
+    let count = if sig.parts.is_empty() { 0u64 } else { sig.parts.len() - 1 }
+    if !explicit.is_empty() && explicit.len() != count {
+        c.error(p, n, 2558, "Expected $count type arguments, but got ${explicit.len()}.")
+    }
+    if count == 0 { return sig.clone() }
+    let bindings: Vec<Substitution> = []
+    let args: Vec<Ty> = []
+    for i in 0..count {
+        let slot = sig.parts[i + 1]
+        let constraint = if slot.parts.is_empty() { ty(.Unknown) } else { substituted(slot.parts[0], bindings) }
+        let fallback = constraint.clone()
+        if sig.target is .Some(key) {
+            let decl = p.decl(p.bindings.symbol(key).sites[0])
+            if decl.child(.TypeParameters) is .Some(params) && i < params.children.len() {
+                let param = params.children[i]
+                let save = c.substitutions.len()
+                for b in bindings { c.bind_type(b.name, b.value.clone()) }
+                if param.child(.Constraint) is .Some(bound) {
+                    constraint = c.type_of(p, bound)
+                    fallback = constraint.clone()
+                }
+                if param.child(.DefaultType) is .Some(def) { fallback = c.type_of(p, def) }
+                c.substitutions.truncate(save)
+            }
+        }
+        let value = move fallback
+        if i < explicit.len() { value = explicit[i].clone() }
+        else {
+            for b in candidates { if b.name == slot.name { value = b.value.clone(); break } }
+        }
+        if constraint.kind != .Never && !assignable(value, constraint, c.strict) {
+            if i < explicit.len() { c.error(p, n, 2344, "Type '${value.display()}' does not satisfy the constraint '${constraint.display()}'.") }
+            else { value = constraint.clone() }
+        }
+        args.push(value.clone())
+        bindings.push(Substitution { name: slot.name.clone(), value: move value })
+    }
+    let result = substituted(sig, bindings)
+    if sig.target is .Some(key) {
+        let decl = p.decl(p.bindings.symbol(key).sites[0])
+        if decl.kind == .Class {
+            result.parts[0] = c.instantiate(p, key, args, n)
+        } else if decl.kind == .Function {
+            // Re-evaluate dependent results such as T[K] and conditional types
+            // once the arguments are known; substituting the result is not enough.
+            let save = c.substitutions.len()
+            c.type_params(p, decl, args, n, false)
+            let applied = c.signature(p, decl, true)
+            if decl.has(.Annotation) { result.parts[0] = applied.result() }
+            result.fields = move applied.fields
+            c.substitutions.truncate(save)
+        }
+    }
+    move result
+}
+
+fn Checker.call(mut c: Checker, p: Program, n: Node) -> Ty {
+    let callee = n.children[0]
+    let sig = c.expression(p, callee)
+    let explicit = c.arguments(p, n)
+    if n.kind == .New && callee.text == "Promise" && sig.name == "Promise" {
+        let result = if explicit.is_empty() { ty(.Unknown) } else { explicit[0].clone() }
+        let resolve = function_of(ty(.Void), [result.clone()], 1)
+        let reject = function_of(ty(.Void), [any_type()], 0)
+        let executor = function_of(ty(.Void), [move resolve, move reject], 2)
+        sig = function_of(unary_type(.Promise, move result), [move executor], 1)
+        explicit.clear()
+    }
+    let nullable = sig.has_kind(.Undefined) || sig.has_kind(.Null)
+    let optional = n.flags.optional || chain_optional(callee)
+    if nullable {
+        if c.strict && !optional {
+            let has_null = sig.has_kind(.Null)
+            let has_undefined = sig.has_kind(.Undefined)
+            let code = if has_null && has_undefined { 2723u64 } else if has_null { 2721u64 } else { 2722u64 }
+            let reason = if has_null && has_undefined { "null or undefined" } else if has_null { "null" } else { "undefined" }
+            c.error(p, callee, code, "Cannot invoke an object which is possibly '$reason'.")
+        }
+        sig = sig.non_nullable()
+    }
+    let begin = if n.has(.TypeArguments) { 2u64 } else { 1u64 }
+    let actuals: Vec<Ty> = []
+    let candidates: Vec<Substitution> = []
+    let spread = false
+    for i in begin..n.children.len() {
+        let arg = n.children[i]
+        let index = i - begin
+        let expected = sig.parameter(index)
+        if !candidates.is_empty() { expected = substituted(expected, candidates) }
+        let value = c.contextual(p, arg, expected)
+        if arg.kind == .Spread { spread = true }
+        if sig.parts.len() > 1 { infer_bindings(sig.parameter(index), value, mut candidates) }
+        actuals.push(move value)
+    }
+    if sig.kind == .Any { return any_type() }
+    if sig.kind == .Class && n.kind != .New {
+        c.error(p, callee, 2348, "Value of type '${sig.display()}' is not callable. Did you mean to include 'new'?")
+        return any_type()
+    }
+    if !(sig.kind is .Function | .Class) {
+        c.error(p, callee, 2349, "This expression is not callable.\n  Type '${sig.display()}' has no call signatures.")
+        return any_type()
+    }
+    if sig.target is .Some(key) && p.bindings.symbol(key).sites.len() > 1 {
+        if c.select_overload(p, n, key, actuals) is .Some(found) { sig = move found }
+    }
+    let applied = c.specialize(p, n, sig, explicit, candidates)
+    let required = applied.min_args()
+    let total = applied.fields.len()
+    let got = actuals.len()
+    if !spread && (got < required || (got > total && !applied.variadic())) {
+        let count = if applied.variadic() { "at least $required" } else if required == total { "$required" } else { "$required-$total" }
+        let code = if applied.variadic() { 2555u64 } else { 2554u64 }
+        let at = if got > total { total + begin } else { 0u64 }
+        c.error(p, n.children[at], code, "Expected $count arguments, but got $got.")
+    } else {
+        for i in 0..got {
+            let at = n.children[i + begin]
+            if at.kind == .Spread { continue }
+            let expected = applied.parameter(i)
+            if i < applied.fields.len() && applied.fields[i].flags.optional && actuals[i].kind == .Undefined { continue }
+            c.compare(p, at, actuals[i], expected, 2345)
+        }
+    }
+    if nullable && optional { return either(applied.result(), ty(.Undefined)) }
+    applied.result()
+}
+
+fn Checker.select_overload(mut c: Checker, p: Program, at: Node, key: SymbolRef, args: Vec<Ty>) -> Option<Ty> {
+    let count = 0u64
+    for site in p.bindings.symbol(key).sites {
+        let decl = p.decl(site)
+        if decl.kind != .Function || decl.has(.Block) { continue }
+        count = count + 1
+        let sig = c.signature(p, decl, false)
+        if args.len() < sig.min_args() || (!sig.variadic() && args.len() > sig.fields.len()) { continue }
+        let valid = for i in 0..args.len() {
+            if !assignable(args[i], sig.parameter(i), c.strict) { break false }
+        } else { true }
+        if valid { return .Some(move sig) }
+    }
+    if count > 1 {
+        c.error(p, at, 2769, "No overload matches this call.")
+        return .Some(variadic_function(any_type(), any_type()))
+    }
+    .None
+}

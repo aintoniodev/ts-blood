@@ -1,0 +1,65 @@
+namespace tsblood
+
+test "scanner owns typed tokens and tracks UTF-16 columns across trivia" {
+    let result = scan("file.ts", "// ignored\r\n/*𝄞*/ const π = 0xff_ffn + .42e-3;")
+    assert result.errors.is_empty()
+    assert result.tokens[0].kind == .Keyword
+    assert result.tokens[0].pos.line == 2
+    assert result.tokens[0].pos.column == 8
+    assert result.tokens[1].text == "π"
+    assert result.tokens[3].kind == .BigInt
+    assert result.tokens[3].text == "0xff_ffn"
+    assert result.tokens[5].text == ".42e-3"
+    assert result.tokens[7].kind == .End
+}
+
+test "nested substitutions, regular expressions and division" {
+    let s = scan("file.ts", r#"`x${{a: `${v}`}.a}y${n / 2}`; /[a-z/]+/ig"#)
+    let kinds = [t.kind for t in s.tokens]
+    assert s.errors.is_empty()
+    assert kinds[0] == .TemplateHead
+    assert kinds[4] == .TemplateHead
+    assert kinds[6] == .TemplateTail
+    assert kinds[10] == .TemplateMiddle
+    assert kinds[12] == .Operator
+    assert kinds[14] == .TemplateTail
+    assert kinds[16] == .Regex
+}
+
+test "TSX text, hyphenated attributes and embedded JS" {
+    let s = scan("file.tsx", r#"<div data-id="x">don't <b>{item.name}</b></div>"#)
+    assert s.errors.is_empty()
+    assert s.tokens[2].text == "data-id"
+    assert s.tokens[6].kind == .JsxText
+    assert s.tokens[6].text == "don't "
+}
+
+test "scanner distinguishes maximal operators and unterminated input" {
+    let s = scan("a.ts", "a >>>= 1; b ??= c?.d; /*")
+    assert s.tokens[1].text == ">>>="
+    assert s.tokens[5].text == "??="
+    assert s.tokens[7].text == "?."
+    assert s.errors.len() == 1
+    assert s.errors[0].code == 1010
+}
+
+test "identifier escapes and regex after a control condition" {
+    let source = r#"const \u0061 = 1; if (a) /x[\/]y/g.test("x/y");"#
+    let s = scan("file.ts", source)
+    assert s.errors.is_empty()
+    assert s.tokens[1].text == "a"
+    assert s.tokens[1].end - s.tokens[1].pos.offset == 6
+    assert s.tokens[9].kind == .Regex
+}
+
+test "malformed numeric separators, radix prefixes and fractional bigints" {
+    let s = scan("file.ts", "1_; 1__2; 0x; 0o; 0b; 1.2n; 1e4n;")
+    assert s.errors.len() == 7
+    assert s.errors[0].code == 6188
+    assert s.errors[1].code == 6189
+    assert s.errors[2].code == 1125
+    assert s.errors[3].code == 1178
+    assert s.errors[4].code == 1177
+    assert s.errors[5].code == 1353
+    assert s.errors[6].code == 1352
+}

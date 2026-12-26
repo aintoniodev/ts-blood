@@ -1,0 +1,260 @@
+{
+  "ambient": [],
+  "argument.ts": [
+    2345
+  ],
+  "arity.ts": [
+    2554,
+    2554
+  ],
+  "array-fold.ts": [],
+  "arrays.ts": [],
+  "assignment.ts": [
+    2322
+  ],
+  "async.ts": [],
+  "bad-array-map.ts": [
+    2322
+  ],
+  "bad-array.ts": [
+    2345
+  ],
+  "bad-assignment-const.ts": [
+    2588
+  ],
+  "bad-async.ts": [
+    2322
+  ],
+  "bad-callback.ts": [
+    2339
+  ],
+  "bad-class-generic.ts": [
+    2322
+  ],
+  "bad-class.ts": [
+    2420
+  ],
+  "bad-compound.ts": [
+    2322
+  ],
+  "bad-conditional.ts": [
+    2322
+  ],
+  "bad-constrained-call.ts": [
+    2322
+  ],
+  "bad-dependent-key.ts": [
+    2345
+  ],
+  "bad-derived.ts": [
+    2416
+  ],
+  "bad-discriminant.ts": [
+    2353
+  ],
+  "bad-enum.ts": [
+    2322,
+    2322
+  ],
+  "bad-expression.ts": [
+    1109
+  ],
+  "bad-extends.ts": [
+    2430
+  ],
+  "bad-extract.ts": [
+    2322
+  ],
+  "bad-function.ts": [
+    2322
+  ],
+  "bad-generic-method.ts": [
+    2322
+  ],
+  "bad-generic.ts": [
+    2322,
+    2345
+  ],
+  "bad-implicit-index.ts": [
+    7053
+  ],
+  "bad-in.ts": [
+    2339
+  ],
+  "bad-index-signature.ts": [
+    2322
+  ],
+  "bad-indexed.ts": [
+    2339
+  ],
+  "bad-invoke.ts": [
+    2722
+  ],
+  "bad-keyof.ts": [
+    2322
+  ],
+  "bad-literal.ts": [
+    2322
+  ],
+  "bad-mapped.ts": [
+    2741
+  ],
+  "bad-nullish.ts": [
+    2322
+  ],
+  "bad-numeric.ts": [
+    6188,
+    6189,
+    1353,
+    1352,
+    1125,
+    1124,
+    1177,
+    1178
+  ],
+  "bad-private.ts": [
+    2341
+  ],
+  "bad-property-init.ts": [
+    2564
+  ],
+  "bad-readonly-index.ts": [
+    2542
+  ],
+  "bad-record.ts": [
+    2741
+  ],
+  "bad-recursive.ts": [
+    2322
+  ],
+  "bad-redeclaration.ts": [
+    2451,
+    2451
+  ],
+  "bad-return-type.ts": [
+    2322
+  ],
+  "bad-satisfies-value.ts": [
+    2322
+  ],
+  "bad-satisfies.ts": [
+    2353
+  ],
+  "bad-spread.ts": [
+    2698
+  ],
+  "bad-syntax.ts": [
+    1110
+  ],
+  "bad-tag.ts": [
+    2339
+  ],
+  "bad-template.ts": [
+    2820
+  ],
+  "bad-tuple-index.ts": [
+    2493
+  ],
+  "bad-tuple.ts": [
+    2322
+  ],
+  "bad-unknown.ts": [
+    18046
+  ],
+  "bad-utility.ts": [
+    2322,
+    2322
+  ],
+  "classes.ts": [],
+  "conditional.ts": [],
+  "declarations.ts": [],
+  "default-type.ts": [],
+  "enum.ts": [],
+  "excess.ts": [
+    2353
+  ],
+  "flow-assignment.ts": [],
+  "functions.ts": [],
+  "generic-callback.ts": [],
+  "generic-constraint.ts": [
+    2344
+  ],
+  "generic-keyof.ts": [],
+  "generics.ts": [],
+  "guards.ts": [],
+  "implicit-any.ts": [
+    7006
+  ],
+  "inference.ts": [
+    2322
+  ],
+  "instance-and-in.ts": [],
+  "intersections.ts": [],
+  "invalid-operator.ts": [
+    2365,
+    2362,
+    2363
+  ],
+  "literal-template.ts": [],
+  "loops.ts": [],
+  "mapped-remap.ts": [],
+  "mapped.ts": [],
+  "missing-import.ts": [
+    2307
+  ],
+  "missing-properties.ts": [
+    2739
+  ],
+  "missing-property.ts": [
+    2741
+  ],
+  "namespace-types.ts": [],
+  "namespaces.ts": [],
+  "nullable-call.ts": [
+    2531,
+    2532
+  ],
+  "nullable.ts": [
+    18047,
+    18048
+  ],
+  "optional-chains.ts": [],
+  "overloads.ts": [],
+  "overrides.ts": [],
+  "predicates.ts": [],
+  "primitives.ts": [],
+  "project-negative": [
+    2305,
+    2322,
+    2345
+  ],
+  "project-valid": [],
+  "promise.ts": [],
+  "property.ts": [
+    2339
+  ],
+  "readonly.ts": [
+    2540
+  ],
+  "recursive.ts": [],
+  "return.ts": [
+    2322
+  ],
+  "satisfies.ts": [],
+  "switch.ts": [],
+  "tsx": [],
+  "tsx-errors": [
+    2322,
+    2339,
+    2741
+  ],
+  "unicode.ts": [],
+  "unknown-name.ts": [
+    2304
+  ],
+  "unknown-type.ts": [
+    2304
+  ],
+  "utilities.ts": [],
+  "variadic-tuples.ts": []
+}

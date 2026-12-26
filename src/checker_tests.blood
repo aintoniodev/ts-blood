@@ -1,0 +1,264 @@
+namespace tsblood
+
+fn diagnose(source: str) -> Vec<Diagnostic> {
+    let errors: Vec<Diagnostic> = []
+    let files: Vec<SourceFile> = [fixture("sample.ts", source, mut errors)]
+    let bindings = bind(mut files, mut errors)
+    let p = Program { files: move files, bindings: move bindings, options: Options {} }
+    let stats = Stats {}
+    if errors.is_empty() { check_program(p, mut stats, mut errors) }
+    sort_diagnostics(mut errors)
+    move errors
+}
+
+fn codes(source: str) -> Vec<u64> {
+    let diagnostics = diagnose(source)
+    let result: Vec<u64> = []
+    for i in 0..diagnostics.len() {
+        if i == 0 || !duplicate(diagnostics[i - 1], diagnostics[i]) { result.push(diagnostics[i].code) }
+    }
+    move result
+}
+
+test "compiler diagnostics have one-based locations and tsc text" {
+    let errors = diagnose("export {};\nconst label: string = 42;")
+    assert errors.len() == 1
+    assert errors[0].format() == "sample.ts(2,7): error TS2322: Type 'number' is not assignable to type 'string'."
+}
+
+test "normalization eliminates never and subtypes regardless of order" {
+    let a = either(literal_type("1"), ty(.Number))
+    let b = either(ty(.Number), literal_type("2"))
+    assert a.same(b)
+    assert a.kind == .Number
+    assert either(ty(.Never), ty(.Boolean)).kind == .Boolean
+    assert either(literal_type("true"), literal_type("false")).kind == .Boolean
+    assert intersect(ty(.String), ty(.Number)).kind == .Never
+}
+
+test "unknown is not any; null and undefined respect strictness" {
+    assert !assignable(ty(.Unknown), ty(.Number), true)
+    assert assignable(ty(.Number), ty(.Unknown), true)
+    assert assignable(any_type(), ty(.Number), true)
+    assert !assignable(ty(.Null), ty(.String), true)
+    assert assignable(ty(.Null), ty(.String), false)
+    assert assignable(ty(.Undefined), ty(.Void), true)
+}
+
+test "object freshness differs from ordinary structural assignability" {
+    let errors = codes(r#"
+        interface A { name: string; tag?: number }
+        const obj = { name: "test", extra: true };
+        const a: A = obj;
+        const b: A = { name: "test", extra: true };
+        const c: A = {};
+    "#)
+    assert errors.len() == 2
+    assert errors[0] == 2353
+    assert errors[1] == 2741
+}
+
+test "interfaces merge, inherit and enforce readonly writes" {
+    let errors = codes(r#"
+        interface Entry { readonly id: number }
+        interface Entry { title: string }
+        interface Task extends Entry { complete: boolean }
+        const item: Task = { id: 1, title: "work", complete: false };
+        item.complete = true;
+        item.id = 2;
+        item.extra;
+    "#)
+    assert errors.len() == 2
+    assert errors[0] == 2540
+    assert errors[1] == 2339
+}
+
+test "index signatures check every declared value" {
+    let errors = codes(r#"
+        type Table = { [name: string]: number };
+        const ok: Table = { x: 1, y: 2 };
+        const n: number = ok["other"];
+        const wrong: Table = { x: "1" };
+    "#)
+    assert errors.len() == 1
+    assert errors[0] == 2322
+}
+
+test "generic inference propagates through object fields and T[K]" {
+    let errors = codes(r#"
+        interface Box<T> { value: T }
+        function open<T>(x: Box<T>): T { return x.value; }
+        function get<T, K extends keyof T>(x: T, k: K): T[K] { return x[k]; }
+        const wrong: string = open({value: 42});
+        const wrong2: boolean = get({ name: "A", id: 1 }, "name");
+        const good: number = get({ name: "A", id: 1 }, "id");
+    "#)
+    assert errors.len() == 2
+    assert errors[0] == 2322
+    assert errors[1] == 2322
+}
+
+test "arity and parameter diagnostics identify the offending argument" {
+    let errors = diagnose("function add(x: number, y?: number): number { return x; }\nadd(); add(true); add(1, 2, 3);")
+    assert errors.len() == 3
+    assert errors[0].code == 2554
+    assert errors[1].code == 2345
+    assert errors[1].pos.column == 12
+    assert errors[2].code == 2554
+    assert errors[2].pos.column == 29
+}
+
+test "instantiated classes expose typed instance methods and constructor properties" {
+    let errors = codes(r#"
+        class Box<T> {
+            constructor(public readonly data: T) {}
+            read(): T { return this.data; }
+        }
+        const box = new Box<number>(1);
+        const good: number = box.read();
+        const bad: string = box.data;
+        box.data = 3;
+    "#)
+    assert errors.len() == 2
+    assert errors[0] == 2322
+    assert errors[1] == 2540
+}
+
+test "homomorphic mapped types, conditionals and utility types preserve value types" {
+    let errors = codes(r#"
+        type Data = { readonly id: number; label?: string };
+        type Complete<T> = { -readonly [K in keyof T]-?: T[K] };
+        type Unpack<T> = T extends Promise<infer U> ? U : T;
+        const a: Complete<Data> = { id: 2, label: "ok" };
+        a.id = 3;
+        const b: Pick<Data, "id"> = { id: "x" };
+        const c: Unpack<Promise<number>> = "no";
+        const d: Extract<"A" | "B", "A"> = "B";
+        const e: Required<Partial<Data>> = { id: 1 };
+    "#)
+    assert errors.len() == 4
+    assert errors[0] == 2322
+    assert errors[1] == 2322
+    assert errors[2] == 2322
+    assert errors[3] == 2741
+}
+
+test "narrowing follows early exits and does not leak between branches" {
+    let errors = codes(r#"
+        type EventData = { tag: "ok"; value: string } | { tag: "error"; reason: number };
+        function read(x: EventData | null): number {
+            if (x == null) return 0;
+            if (x.tag === "ok") {
+                x.reason;
+                return x.value.length;
+            }
+            return x.reason;
+        }
+    "#)
+    assert errors.len() == 1
+    assert errors[0] == 2339
+}
+
+test "typeof, instanceof, in, truthiness and optional operations" {
+    let errors = codes(r#"
+        class A { a = 1 }
+        class B { b = "B" }
+        function width(x: A | B | string | null): number {
+            if (x == null) return 0;
+            if (typeof x === "string") return x.length;
+            if (x instanceof A) return x.a;
+            return x.b.length;
+        }
+        function read(v: { a: number } | { b: boolean }) { return "a" in v ? v.a : v.b; }
+        function lengthOf(x?: string): number { if (x) return x.length; return x?.length ?? 0; }
+    "#)
+    assert errors.is_empty()
+}
+
+test "contextual arrows are typed, uncontextualized parameters require annotations" {
+    let errors = codes(r#"
+        const plus: (n: number) => number = n => n + 1;
+        const names: string[] = [1, 2].map(n => n.toFixed());
+        function free(n) { return n; }
+    "#)
+    assert errors.len() == 1
+    assert errors[0] == 7006
+}
+
+test "ambient declarations are checked unless explicitly suppressed" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("ambient.d.ts", "declare const data: Missing;")?
+        let stats = Stats {}
+        let errors: Vec<Diagnostic> = []
+        let p = load_program(Options { files: ["ambient.d.ts"] }, mut stats, mut errors)
+        check_program(p, mut stats, mut errors)
+        assert errors.len() == 1
+        assert errors[0].code == 2304
+        errors.clear()
+        p.options.skip_lib_check = true
+        check_program(p, mut stats, mut errors)
+        assert errors.is_empty()
+        assert stats.types > 0
+    }
+}
+
+test "recursive shape comparison unfolds only the supplied branches" {
+    let errors = codes(r#"
+        interface Tree { id: number; left?: Tree; right?: Tree }
+        const ok: Tree = { id: 1, left: { id: 2, right: { id: 3 } } };
+        const bad: Tree = { id: 1, left: { id: "two" } };
+    "#)
+    assert errors.len() == 1
+    assert errors[0] == 2322
+}
+
+test "optional chains propagate undefined, unguarded optional calls do not" {
+    let errors = codes(r#"
+        function display(x?: string): number { return x?.trim().length ?? 0; }
+        function guarded(f?: () => number) { return f?.(); }
+        function unsafeCall(f?: () => number) { return f(); }
+    "#)
+    assert errors.len() == 1
+    assert errors[0] == 2722
+}
+
+test "TSX intrinsic element signatures check attributes and required keys" {
+    let errors: Vec<Diagnostic> = []
+    let files: Vec<SourceFile> = [fixture("view.tsx", r#"
+        declare namespace JSX { interface IntrinsicElements { div: { title: string }; span: {} } }
+        const content = <span><div title="ok" /><div title={42} /><div /></span>;
+    "#, mut errors)]
+    let bindings = bind(mut files, mut errors)
+    let p = Program { files: move files, bindings: move bindings, options: Options {} }
+    let stats = Stats {}
+    check_program(p, mut stats, mut errors)
+    assert errors.len() == 2
+    assert errors[0].code == 2322
+    assert errors[1].code == 2741
+}
+
+test "constructor type defaults, accessors and inherited signatures" {
+    let errors = codes(r#"
+        class Holder<T = string> { value!: T; }
+        class Parent { constructor(protected x: number) {} }
+        class Derived extends Parent { get value(): number { return this.x; } }
+        const name: string = new Holder().value;
+        const id: number = new Derived(3).value;
+        const bad: string = new Derived(2).value;
+    "#)
+    assert errors.len() == 1
+    assert errors[0] == 2322
+}
+
+test "template literal key remapping and distributed conditional inference" {
+    let errors = codes(r#"
+        type Getters<T> = { [K in keyof T as `get${Capitalize<string & K>}`]: () => T[K] };
+        type Head<T> = T extends (infer E)[] ? E : never;
+        const x: Getters<{ id: number }> = { getId: () => 1 };
+        const name: string = x.getId();
+        const value: Head<number[] | string[]> = false;
+    "#)
+    assert errors.len() == 2
+    assert errors[0] == 2322
+    assert errors[1] == 2322
+}

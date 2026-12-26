@@ -1,0 +1,82 @@
+namespace tsblood
+
+// A specifier's text is its local/exported name; its child retains the remote
+// name. Both are needed to follow an aliased re-export through a barrel.
+fn Parser.specifiers(mut p: Parser, mut n: Node, importing: bool) {
+    let kind: Kind = if importing { .ImportSpecifier } else { .ExportSpecifier }
+    if p.at("*") {
+        let spec = p.leaf(kind)
+        spec.add(Node { kind: .Identifier, pos: spec.pos, text: "*", end: spec.end })
+        if p.take("as") {
+            spec.pos = p.pos()
+            spec.text = p.name(.Identifier).text
+        }
+        spec.flags.type_only = n.flags.type_only
+        n.add(p.finish(move spec))
+        return
+    }
+    p.expect("{")
+    while !p.at("}") && !p.eof() {
+        let before = p.index
+        let start = p.pos().offset
+        let inline_type = p.at("type") && !p.next_is(",") && !p.next_is("}") && !p.next_is("as")
+        if inline_type { p.bump() }
+        let orig = p.name(.Identifier)
+        let spec = if p.take("as") { p.name(kind) } else {
+            Node { kind, pos: orig.pos, end: orig.end, text: orig.text.clone() }
+        }
+        spec.flags.type_only = n.flags.type_only || inline_type
+        spec.add(move orig)
+        n.add(p.finish(move spec))
+        p.progress(before)
+        let comma = p.take(",")
+        if inline_type { p.erase(start) }
+        if !comma { break }
+    }
+    p.expect("}")
+}
+
+fn Parser.module_name(mut p: Parser, mut n: Node) {
+    if p.look(0).kind != .String { p.error(1141, "String literal expected."); return }
+    let spec = p.name(.ModuleName)
+    n.text = spec.text.clone()
+    n.add(move spec)
+    if p.take("with") || p.take("assert") {
+        if p.at("{") { p.index = p.after_balanced(p.index, "{", "}") }
+        else { p.error(1005, "'{' expected.") }
+    }
+}
+
+fn Parser.import_decl(mut p: Parser) -> Node {
+    let n = p.start(.Import)
+    if p.depth == 1 { p.is_module = true }
+    p.bump()
+    if p.look(0).kind != .String {
+        n.flags.type_only = p.at("type") && !p.next_is("from") && !p.next_is(",")
+        if n.flags.type_only { p.bump() }
+        if p.is_name() {
+            let item = p.name(.ImportSpecifier)
+            item.flags.type_only = n.flags.type_only
+            item.add(Node { kind: .Identifier, text: "default", pos: item.pos, end: item.end })
+            n.add(move item)
+            if p.at(",") { p.bump() }
+        }
+        if p.at("{") || p.at("*") { p.specifiers(mut n, true) }
+        p.expect("from")
+    }
+    p.module_name(mut n)
+    p.semi()
+    if n.flags.type_only { p.erase(n.pos.offset) }
+    p.finish(move n)
+}
+
+fn Parser.export_list(mut p: Parser, start: Position) -> Node {
+    let n = Node { kind: .Export, pos: start }
+    n.flags.exported = true
+    n.flags.type_only = p.take("type")
+    p.specifiers(mut n, false)
+    if p.take("from") { p.module_name(mut n) }
+    p.semi()
+    if n.flags.type_only { p.erase(start.offset) }
+    p.finish(move n)
+}

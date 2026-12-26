@@ -1,0 +1,97 @@
+namespace tsblood
+
+priv fn print_line(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(text)?
+    std.sys.Stdio.write_out("\n")?
+}
+
+priv fn cli_error(code: u64, message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("error TS$code: $message")
+    1
+}
+
+fn cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let start = std.perf.now_ns()
+    let inputs: Vec<str> = []
+    let project = ""
+    let strict: Option<bool> = .None
+    let no_emit: Option<bool> = .None
+    let skip_lib: Option<bool> = .None
+    let diagnostics = false
+    let ignore_config = false
+    let out_dir = ""
+    let root_dir = ""
+    let i = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        i = i + 1
+        if arg == "--version" || arg == "-v" { print_line("ts-blood 0.1.0")?; return 0 }
+        if arg == "--help" || arg == "-h" {
+            print_line("ts-blood [files ... | -p <tsconfig.json>] [--noEmit] [--strict] [--skipLibCheck] [--diagnostics]")?
+            print_line("  --singleThreaded, --checkers N and --fast are accepted; this baseline always uses one checker.")?
+            return 0
+        }
+        if arg == "-p" || arg == "--project" || arg == "--checkers" || arg == "--outDir" || arg == "--rootDir" {
+            if i == args.len() { return cli_error(6044, "Compiler option '$arg' expects an argument.") }
+            if arg == "--checkers" {
+                if (std.num.parse_u64(args[i]) ?? 0) == 0 { return cli_error(5024, "Compiler option 'checkers' requires a positive integer.") }
+            } else if arg == "--outDir" { out_dir = args[i].clone() }
+            else if arg == "--rootDir" { root_dir = args[i].clone() }
+            else { project = args[i].clone() }
+            i = i + 1
+        } else if arg == "--strict" || arg == "--noEmit" || arg == "--skipLibCheck" || arg == "--diagnostics" ||
+            arg == "--singleThreaded" || arg == "--fast" || arg == "--pretty" || arg == "--ignoreConfig" {
+            let enabled = true
+            if i < args.len() && (args[i] == "true" || args[i] == "false") {
+                enabled = args[i] == "true"
+                i = i + 1
+            }
+            if arg == "--strict" { strict = .Some(enabled) }
+            else if arg == "--noEmit" { no_emit = .Some(enabled) }
+            else if arg == "--skipLibCheck" { skip_lib = .Some(enabled) }
+            else if arg == "--diagnostics" { diagnostics = enabled }
+            else if arg == "--ignoreConfig" { ignore_config = enabled }
+        } else if arg.starts_with("-") { return cli_error(5023, "Unknown compiler option '$arg'.") }
+        else { inputs.push(std.path.normalize(arg)) }
+    }
+    if !project.is_empty() && !inputs.is_empty() { return cli_error(5042, "Option 'project' cannot be mixed with source files on a command line.") }
+    if inputs.is_empty() && project.is_empty() && !ignore_config { project = "tsconfig.json" }
+    let errors: Vec<Diagnostic> = []
+    let options = if !project.is_empty() { load_config(project, mut errors) } else { Options { files: move inputs } }
+    if strict is .Some(value) { options.strict = value }
+    if no_emit is .Some(value) { options.no_emit = value }
+    if skip_lib is .Some(value) { options.skip_lib_check = value }
+    if !out_dir.is_empty() { options.out_dir = move out_dir }
+    if !root_dir.is_empty() { options.root_dir = move root_dir }
+    options.diagnostics = diagnostics
+    let stats = Stats { io: std.perf.now_ns() - start }
+    let p = load_program(move options, mut stats, mut errors)
+    let parse_ok = errors.is_empty()
+    let checking = std.perf.now_ns()
+    if parse_ok { check_program(p, mut stats, mut errors) }
+    stats.check = std.perf.now_ns() - checking
+    if !p.options.no_emit && parse_ok {
+        let emitting = std.perf.now_ns()
+        write_outputs(p, mut errors)?
+        stats.emit = std.perf.now_ns() - emitting
+    }
+    stats.total = std.perf.now_ns() - start
+    sort_diagnostics(mut errors)
+    for i in 0..errors.len() {
+        if i > 0 && duplicate(errors[i], errors[i - 1]) { continue }
+        print_line(errors[i].format())?
+    }
+    if diagnostics {
+        let summary = stats.format(p)
+        std.sys.Stdio.write_out(summary)?
+    }
+    if errors.is_empty() { 0 } else { 1 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try { cli(std.os.args())? } catch {
+            std.sys.IoError { path, .. } => cli_error(5033, "I/O error accessing '$path'."),
+        }
+    }
+}

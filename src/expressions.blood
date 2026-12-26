@@ -1,0 +1,252 @@
+namespace tsblood
+
+fn Checker.expression(mut c: Checker, p: Program, n: Node) -> Ty {
+    c.contextual(p, n, any_type())
+}
+
+fn Checker.contextual(mut c: Checker, p: Program, n: Node, expected: Ty) -> Ty {
+    if c.depth >= 96 { return any_type() }
+    c.type_count = c.type_count + 1
+    c.depth = c.depth + 1
+    let value = c.expression_inner(p, n, expected)
+    c.depth = c.depth - 1
+    move value
+}
+
+fn Checker.expression_inner(mut c: Checker, p: Program, n: Node, expected: Ty) -> Ty {
+    match n.kind {
+        .Identifier => c.identifier(p, n),
+        .This => {
+            if c.receivers.is_empty() { any_type() }
+            else { c.receivers[c.receivers.len() - 1].clone() }
+        },
+        .Number | .String | .Boolean | .BigInt => literal_type(n.text),
+        .Null => ty(.Null),
+        .Regex => Ty { kind: .Object, name: "RegExp" },
+        .Object => c.object_literal(p, n, expected),
+        .Array => c.array_literal(p, n, expected),
+        .Arrow | .Function | .Method => c.check_function(p, n, expected),
+        .Group | .Initializer | .Spread | .ExpressionStatement => c.contextual(p, n.children[0], expected),
+        .NonNull => c.expression(p, n.children[0]).non_nullable(),
+        .Member | .Element => c.member(p, n),
+        .Call | .New => c.call(p, n),
+        .Binary => c.binary(p, n),
+        .Unary | .Update => c.unary(p, n),
+        .Conditional => {
+            let condition = n.children[0]
+            c.evaluate(p, condition)
+            let saved = c.facts.len()
+            c.narrow(p, condition, true)
+            let yes = c.contextual(p, n.children[1], expected)
+            c.facts.truncate(saved)
+            c.narrow(p, condition, false)
+            let no = c.contextual(p, n.children[2], expected)
+            c.facts.truncate(saved)
+            either(move yes, move no)
+        },
+        .AssertType | .Satisfies => {
+            if n.children[1].text == "const" {
+                let value = c.const_expr(p, n.children[0])
+                return move value
+            }
+            let target = c.type_of(p, n.children[1])
+            let value = c.contextual(p, n.children[0], target)
+            if n.kind == .Satisfies {
+                c.compare(p, n, value, target, 1360)
+                move value
+            } else {
+                if value.primitive() && target.primitive() && !assignable(value, target, c.strict) &&
+                    !assignable(target, value, c.strict) && value.base() != target.base() {
+                    c.error(p, n, 2352, "Conversion of type '${value.widen().display()}' to type '${target.display()}' may be a mistake because neither type sufficiently overlaps with the other. If this was intentional, convert the expression to 'unknown' first.")
+                }
+                move target
+            }
+        },
+        .JsxElement => c.jsx_element(p, n),
+        .Template | .TaggedTemplate | .JsxAttribute => {
+            for child in n.children {
+                if !(child.kind is .TemplateText | .JsxText) { c.evaluate(p, child) }
+            }
+            if n.kind == .Template { ty(.String) } else { any_type() }
+        },
+        .Empty => ty(.Undefined),
+        _ => any_type(),
+    }
+}
+
+fn Checker.evaluate(mut c: Checker, p: Program, n: Node) {
+    let _ = c.expression(p, n)
+}
+
+fn Checker.object_literal(mut c: Checker, p: Program, n: Node, expected: Ty) -> Ty {
+    let result = Ty { kind: .Object, fresh: true }
+    for field in n.children {
+        if field.kind == .Spread {
+            let value = c.expression(p, field)
+            if value.kind == .Any { return any_type() }
+            if value.primitive() || value.kind == .Unknown {
+                c.error(p, field, 2698, "Spread types may only be created from object types.")
+                continue
+            }
+            result.merge(value)
+            continue
+        }
+        let expected_field = expected.property(field.text, c.strict) ?? any_type()
+        let value = if field.kind == .Method { c.check_function(p, field, expected_field) }
+        else if !field.children.is_empty() { c.contextual(p, field.children[field.children.len() - 1], expected_field) }
+        else { any_type() }
+        if !expected_field.is_literal() && expected_field.kind != .Union && expected.kind != .Union {
+            value = value.widen()
+        }
+        result.put(Field { name: field.text.clone(), ty: move value, flags: field.flags, pos: field.pos })
+    }
+    move result
+}
+
+fn Checker.array_literal(mut c: Checker, p: Program, n: Node, expected: Ty) -> Ty {
+    let tuple = expected.kind == .Tuple
+    let result = ty(if tuple { .Tuple } else { .Array })
+    let members = ty(.Union)
+    for i in 0..n.children.len() {
+        let item = n.children[i]
+        let context = if tuple && i < expected.parts.len() { expected.parts[i].clone() }
+            else if expected.kind == .Array { expected.element() } else { any_type() }
+        let value = c.contextual(p, item, context)
+        if item.kind == .Spread { value = value.element() }
+        if tuple { result.parts.push(move value) }
+        else if context.is_literal() || context.kind == .Union { members.include(move value) }
+        else { members.include(value.widen()) }
+    }
+    if !tuple { result.parts.push(collapse(move members)) }
+    move result
+}
+
+fn Checker.const_expr(mut c: Checker, p: Program, n: Node) -> Ty {
+    if n.kind == .Array {
+        let result = Ty { kind: .Tuple, readonly: true }
+        for item in n.children { result.parts.push(c.const_expr(p, item)) }
+        return move result
+    }
+    if n.kind == .Object {
+        let result = Ty { kind: .Object, readonly: true }
+        for field in n.children {
+            if field.kind == .Spread { result.merge(c.expression(p, field)); continue }
+            if field.children.is_empty() { continue }
+            let value = c.const_expr(p, field.children[field.children.len() - 1])
+            result.put(Field { name: field.text.clone(), flags: Modifiers { readonly: true }, ty: move value, pos: field.pos })
+        }
+        return move result
+    }
+    c.expression(p, n)
+}
+
+fn Checker.unary(mut c: Checker, p: Program, n: Node) -> Ty {
+    let value = c.expression(p, n.children[0])
+    match n.text {
+        "typeof" => ty(.String), "!" | "delete" => ty(.Boolean), "void" => ty(.Undefined),
+        "await" => value.awaited(), "yield" => move value,
+        "-" if value.kind is .NumberLiteral | .BigIntLiteral => literal_type("-${value.name}"),
+        _ => {
+            if n.kind == .Update { c.writable(p, n.children[0]) }
+            if value.base() == .BigInt { ty(.BigInt) } else { ty(.Number) }
+        },
+    }
+}
+
+fn arithmetic(t: Ty) -> bool {
+    if t.kind == .Variable && !t.parts.is_empty() { return arithmetic(t.parts[0]) }
+    if t.kind == .Union {
+        for part in t.parts { if !arithmetic(part) { return false } }
+        return true
+    }
+    t.base() is .Number | .BigInt | .Any | .Enum | .Never
+}
+
+fn Checker.writable(mut c: Checker, p: Program, left: Node) {
+    if left.kind == .Identifier && p.bindings.lookup(left.scope_id, left.text) is .Some(key) {
+        let declaration = p.decl(p.bindings.symbol(key).sites[0])
+        if declaration.flags.constant { c.error(p, left, 2588, "Cannot assign to '${left.text}' because it is a constant.") }
+        if declaration.kind == .ImportSpecifier { c.error(p, left, 2632, "Cannot assign to '${left.text}' because it is an import.") }
+    } else if left.kind is .Element | .Member {
+        let receiver = c.expression(p, left.children[0])
+        let ro_index = if receiver.index_type(true) is .Some(idx) { idx.flags.readonly } else { false }
+        if left.kind == .Element && (receiver.readonly || ro_index) { c.error(p, left, 2542, "Index signature in type '${receiver.display()}' only permits reading.") }
+        if receiver.field(left.text) is .Some(prop) && prop.flags.readonly && !(c.in_constructor && left.children[0].kind == .This) {
+            c.error(p, left, 2540, "Cannot assign to '${left.text}' because it is a read-only property.")
+        }
+    }
+}
+
+fn Checker.binary(mut c: Checker, p: Program, n: Node) -> Ty {
+    let lhs = n.children[0]
+    let rhs = n.children[1]
+    let op = n.text
+    let left = c.expression(p, lhs)
+    if op == "&&" || op == "||" || op == "??" {
+        let saved = c.facts.len()
+        c.narrow(p, lhs, op == "&&")
+        let right = c.expression(p, rhs)
+        c.facts.truncate(saved)
+        if op == "&&" { return either(truth_part(left, false), move right) }
+        if op == "||" { return either(truth_part(left, true), move right) }
+        return either(left.non_nullable(), move right)
+    }
+    if op == "=" {
+        let before = c.errors.len()
+        c.writable(p, lhs)
+        let can_assign = before == c.errors.len()
+        let key = if lhs.kind == .Identifier { p.bindings.lookup(lhs.scope_id, lhs.text) } else { Option<SymbolRef>.None }
+        if key is .Some(sym) { left = c.value(p, sym) }
+        let right = c.contextual(p, rhs, left)
+        if can_assign { c.compare(p, lhs, right, left, 2322) }
+        if key is .Some(sym) {
+            let updated = if left.kind == .Union { right.clone() } else { left.clone() }
+            c.facts.push(Fact { key: sym, value: move updated })
+        }
+        return move right
+    }
+    let right = c.expression(p, rhs)
+    if op == "," { return move right }
+    if op == "===" || op == "!==" || op == "==" || op == "!=" {
+        if left.primitive() && right.primitive() && !left.is_nullish() && !right.is_nullish() &&
+            !assignable(left, right, c.strict) && !assignable(right, left, c.strict) {
+            c.error(p, lhs, 2367, "This comparison appears to be unintentional because the types '${left.display()}' and '${right.display()}' have no overlap.")
+        }
+        return ty(.Boolean)
+    }
+    if op == "in" || op == "instanceof" { return ty(.Boolean) }
+    if left.kind == .Unknown || right.kind == .Unknown {
+        if left.kind == .Unknown { c.unknown_operand(p, lhs) }
+        if right.kind == .Unknown { c.unknown_operand(p, rhs) }
+        return any_type()
+    }
+    c.null_check(p, lhs, left)
+    c.null_check(p, rhs, right)
+    if op == ">" || op == ">=" || op == "<" || op == "<=" { return ty(.Boolean) }
+    if op.ends_with("=") { c.writable(p, lhs) }
+    if op == "+" || op == "+=" {
+        if left.base() == .String || right.base() == .String {
+            if op == "+=" { c.compare(p, lhs, ty(.String), left, 2322) }
+            return ty(.String)
+        }
+        if left.kind == .Any || right.kind == .Any { return any_type() }
+        if !arithmetic(left) || !arithmetic(right) || (left.base() == .BigInt) != (right.base() == .BigInt) {
+            c.error(p, lhs, 2365, "Operator '$op' cannot be applied to types '${left.widen().display()}' and '${right.widen().display()}'.")
+            return any_type()
+        }
+    } else {
+        if !arithmetic(left.non_nullable()) { c.error(p, lhs, 2362, "The left-hand side of an arithmetic operation must be of type 'any', 'number', 'bigint' or an enum type.") }
+        if !arithmetic(right.non_nullable()) { c.error(p, rhs, 2363, "The right-hand side of an arithmetic operation must be of type 'any', 'number', 'bigint' or an enum type.") }
+    }
+    if left.base() == .BigInt { ty(.BigInt) } else { ty(.Number) }
+}
+
+fn chain_optional(n: Node) -> bool {
+    if n.kind is .Member | .Element | .Call { return n.flags.optional || chain_optional(n.children[0]) }
+    false
+}
+
+fn Checker.unknown_operand(mut c: Checker, p: Program, n: Node) {
+    if n.kind == .Identifier { c.error(p, n, 18046, "'${n.text}' is of type 'unknown'.") }
+    else { c.error(p, n, 2571, "Object is of type 'unknown'.") }
+}

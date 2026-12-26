@@ -1,0 +1,1 @@
+class Account { id: number; }

@@ -1,0 +1,50 @@
+namespace tsblood
+
+test "driver loads dependencies, writes erased JS under outDir and skips .d.ts" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("demo/src")?
+        std.sys.write_text("demo/tsconfig.json", r#"{
+            "compilerOptions": { "rootDir":"src", "outDir":"dist" },
+            "include":["src/**/*.ts"]
+        }"#)?
+        std.sys.write_text("demo/src/api.d.ts", "declare const version: number;")?
+        std.sys.write_text("demo/src/view.ts", "interface Label { text: string }\nexport const label: Label = {text: String(version)};")?
+        let errors: Vec<Diagnostic> = []
+        let stats = Stats {}
+        let opt = load_config("demo", mut errors)
+        let program = load_program(move opt, mut stats, mut errors)
+        check_program(program, mut stats, mut errors)
+        write_outputs(program, mut errors)?
+        assert errors.is_empty()
+        assert std.sys.Fs.read_text("demo/dist/view.js")? == "\nexport const label = {text: String(version)};"
+        assert !std.sys.Fs.exists("demo/dist/api.d.js")?
+        assert stats.format(program).contains("files: 2")
+        assert stats.format(program).contains("check_ms:")
+    }
+}
+
+test "cross-module aliases transport types, not just exported names" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("definitions.ts", "export type Count = number;")?
+        std.sys.write_text("index.ts", r#"export type { Count as Size } from "./definitions";"#)?
+        std.sys.write_text("main.ts", r#"import type { Size } from "./index"; const n: Size = "bad";"#)?
+        let errors: Vec<Diagnostic> = []
+        let stats = Stats {}
+        let program = load_program(Options { files: ["main.ts"] }, mut stats, mut errors)
+        check_program(program, mut stats, mut errors)
+        assert errors.len() == 1
+        assert errors[0].file == "main.ts"
+        assert errors[0].code == 2322
+    }
+}
+
+test "CLI honors explicit --noEmit and accepts baseline worker options" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.write_text("input.ts", "const n: number = 2;")?
+        let argv: Vec<str> = ["--noEmit", "--diagnostics", "--strict", "--checkers", "4", "--fast", "--singleThreaded", "input.ts"]
+        assert cli(argv)? == 0
+        assert !std.sys.Fs.exists("input.js")?
+        std.sys.write_text("input.ts", "const n: number = 'two';")?
+        assert cli(argv)? == 1
+    }
+}

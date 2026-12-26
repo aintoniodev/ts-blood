@@ -1,0 +1,162 @@
+namespace tsblood
+
+fn emit_enum(n: Node, source: str) -> str {
+    let name = n.text
+    let out = "var $name; (function ($name) {"
+    let prev = ""
+    let defined: Vec<str> = []
+    for item in n.children {
+        let key = std.json.encode(item.text)
+        let value = if prev.is_empty() { "0" } else { "$name[$prev] + 1" }
+        let is_string = false
+        if item.child(.Initializer) is .Some(init) {
+            let expr = init.children[0]
+            is_string = expr.kind == .String
+            value = enum_expression(source, init, name, defined)
+        }
+        if is_string { out.push("$name[$key] = $value;") }
+        else { out.push("$name[$name[$key] = $value] = $key;") }
+        defined.push(item.text.clone())
+        prev = move key
+    }
+    out.push("})($name || ($name = {}));")
+    move out
+}
+
+// Parser-recorded edits preserve comments, whitespace, strings and all JS
+// outside type syntax. An outer edit wins over e.g. annotations in an interface.
+pub fn emit(file: SourceFile) -> str {
+    emit_edits(file, file.edits.clone())
+}
+
+fn emit_edits(file: SourceFile, move edits: Vec<Edit>) -> str {
+    if file.declaration { return "" }
+    edits.sort_by { (a: Edit, b: Edit) -> std.Ordering =>
+        if a.start == b.start { b.end.cmp(a.end) } else { a.start.cmp(b.start) }
+    }
+    let result = ""
+    let cursor = 0u64
+    for edit in edits {
+        if edit.start >= cursor && edit.end <= file.source.len() {
+            result.push(file.source[cursor..edit.start])
+            result.push(edit.replacement)
+            cursor = edit.end
+        }
+    }
+    result.push(file.source[cursor..file.source.len()])
+    move result
+}
+
+fn write_outputs(p: Program, mut errors: Vec<Diagnostic>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = if p.options.root_dir.is_empty() { p.options.base.clone() } else { p.options.root_dir.clone() }
+    for file in p.files {
+        if file.declaration || !is_source(file.path) { continue }
+        let ext = if file.path.ends_with(".tsx") { "jsx" } else if file.path.ends_with(".mts") { "mjs" }
+            else if file.path.ends_with(".cts") { "cjs" } else { "js" }
+        let rel = std.path.relative(root, file.path)
+        let base = if p.options.out_dir.is_empty() { file.path.clone() }
+        else if rel.starts_with("../") || rel.starts_with("/") {
+            report(mut errors, "", Position {}, 6059, "File '${file.path}' is not under 'rootDir' '$root'.")
+            continue
+        } else { join_path(p.options.out_dir, rel) }
+        let out = std.path.with_extension(base, ext) ?? "$base.$ext"
+        let dir = parent_dir(out)
+        if dir != "." { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.write_text(out, emit_checked(p, file))?
+    }
+}
+
+fn enum_expression(source: str, init: Node, name: str, defined: Vec<str>) -> str {
+    let raw = copy_range(source, init.pos.offset, init.end)
+    let tokens = scan("", raw)
+    let result = ""
+    let cursor = 0u64
+    for i in 0..tokens.tokens.len() {
+        let token = tokens.tokens[i]
+        if token.kind == .Identifier && defined.contains(token.text) && (i == 0 || tokens.tokens[i - 1].text != ".") {
+            result.push(raw[cursor..token.pos.offset])
+            result.push("$name.")
+            cursor = token.pos.offset
+        }
+    }
+    result.push(raw[cursor..raw.len()])
+    move result
+}
+
+fn namespace_exports(name: str, body: Node) -> str {
+    let out = ""
+    for stmt in body.children {
+        if !stmt.flags.exported || stmt.flags.ambient { continue }
+        if stmt.kind == .VariableList {
+            for item in stmt.children { out.push(" $name.${item.text} = ${item.text};") }
+        } else if stmt.kind is .Class | .Function | .Namespace | .Enum {
+            out.push(" $name.${stmt.text} = ${stmt.text};")
+        }
+    }
+    move out
+}
+
+// Plain imports (without the "type" keyword) also disappear if every use
+// was erased. Leave side-effect imports and module attributes untouched.
+fn value_use(n: Node, name: str) -> bool {
+    if n.kind == .Export && !n.text.is_empty() { return false }
+    if n.kind is .Alias | .Interface | .Annotation | .TypeParameters | .TypeArguments |
+        .Import | .Implements | .TypeQuery | .Reference | .ObjectType || n.flags.type_only || n.flags.ambient { return false }
+    if n.kind == .Identifier && n.text == name { return true }
+    if n.kind is .JsxElement | .Heritage && (n.text == name || n.text.starts_with("$name.")) { return true }
+    for child in n.children { if value_use(child, name) { return true } }
+    false
+}
+
+fn runtime_specifier(p: Program, file: SourceFile, stmt: Node, spec: Node) -> bool {
+    if spec.flags.type_only { return false }
+    if stmt.kind == .Import {
+        if p.bindings.local(stmt.scope_id, spec.text) is .Some(key) && !p.bindings.symbol(p.follow(key)).value { return false }
+        return value_use(file.tree, spec.text)
+    }
+    if spec.text == "*" { return true }
+    let remote = spec.children[0].text
+    if stmt.text.is_empty() {
+        if p.bindings.lookup(stmt.scope_id, remote) is .Some(key) {
+            return p.bindings.symbol(p.follow(key)).value
+        }
+    } else if p.dependency(p.file_of(stmt), stmt.text) is .Some(target) {
+        if p.exported(target, remote) is .Some(key) { return p.bindings.symbol(p.follow(key)).value }
+    }
+    true
+}
+
+fn emit_checked(p: Program, file: SourceFile) -> str {
+    let extra: Vec<Edit> = []
+    for stmt in file.tree.children {
+        if !(stmt.kind is .Import | .Export) || stmt.flags.type_only { continue }
+        let named: Vec<str> = []
+        let bindings: Vec<str> = []
+        let removed = false
+        for spec in stmt.children {
+            if !(spec.kind is .ImportSpecifier | .ExportSpecifier) { continue }
+            if !runtime_specifier(p, file, stmt, spec) { removed = true; continue }
+            let original = spec.children[0].text
+            if original == "default" && stmt.kind == .Import { bindings.push(spec.text.clone()) }
+            else if original == "*" {
+                if spec.text == "*" { bindings.push("*") } else { bindings.push("* as ${spec.text}") }
+            } else if original != spec.text { named.push("$original as ${spec.text}") }
+            else { named.push(original.clone()) }
+        }
+        if !removed { continue }
+        if !named.is_empty() { bindings.push("{ ${std.text.join(named, ", ")} }") }
+        let replacement = ""
+        if !bindings.is_empty() {
+            let keyword = if stmt.kind == .Import { "import" } else { "export" }
+            replacement = "$keyword ${std.text.join(bindings, ", ")}"
+            if stmt.child(.ModuleName) is .Some(module_name) {
+                replacement.push(" from ")
+                replacement.push(file.source[module_name.pos.offset..stmt.end])
+            } else { replacement.push(";") }
+        }
+        extra.push(Edit { start: stmt.pos.offset, end: stmt.end, replacement: move replacement })
+    }
+    if extra.is_empty() { return emit(file) }
+    extra.append_cloned(file.edits)
+    emit_edits(file, move extra)
+}

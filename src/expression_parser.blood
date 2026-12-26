@@ -1,0 +1,330 @@
+namespace tsblood
+
+priv fn precedence(op: str) -> u64 {
+    match op {
+        "," => 1,
+        "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "**=" | "&&=" | "||=" | "??=" |
+        "<<=" | ">>=" | ">>>=" | "&=" | "^=" | "|=" => 2,
+        "?" => 3,
+        "||" | "??" => 4,
+        "&&" => 5,
+        "|" => 6,
+        "^" => 7,
+        "&" => 8,
+        "==" | "!=" | "===" | "!==" => 9,
+        "<" | ">" | "<=" | ">=" | "in" | "instanceof" | "as" | "satisfies" => 10,
+        "<<" | ">>" | ">>>" => 11,
+        "+" | "-" => 12,
+        "*" | "/" | "%" => 13,
+        "**" => 14,
+        _ => 0,
+    }
+}
+
+fn Parser.expr(mut p: Parser, minimum: u64) -> Node {
+    if p.depth >= 128 { return p.too_deep() }
+    p.depth = p.depth + 1
+    let left = p.prefix()
+    let chain = 0u64
+    while !p.eof() {
+        let prec = precedence(p.look(0).text)
+        if prec < minimum || (p.no_in && p.at("in")) { break }
+        if chain >= 512 { left = p.too_deep(); break }
+        chain = chain + 1
+        if p.at("as") || p.at("satisfies") {
+            if p.line_before() { break }
+            let start = p.pos().offset
+            let kind: Kind = if p.at("as") { .AssertType } else { .Satisfies }
+            p.bump()
+            let n = wrap(kind, move left)
+            n.add(p.parse_type())
+            p.erase(start)
+            left = p.finish(move n)
+        } else if p.take("?") {
+            let n = wrap(.Conditional, move left)
+            n.add(p.expr(2))
+            p.expect(":")
+            n.add(p.expr(2))
+            left = p.finish(move n)
+        } else {
+            let right_assoc = prec == 2 || prec == 14
+            let n = p.leaf(.Binary)
+            n.add(move left)
+            n.add(p.expr(if right_assoc { prec } else { prec + 1 }))
+            left = p.finish(move n)
+        }
+    }
+    p.depth = p.depth - 1
+    move left
+}
+
+// Speculate with token indices only, so failed lookahead never leaves edits
+// or diagnostics behind. Ignore nested type parameter and argument brackets.
+fn Parser.after_angles(p: Parser, at: u64) -> u64 {
+    let depth = 0u64
+    for i in at..p.tokens.len() {
+        let text = p.tokens[i].text
+        if text == "<" { depth = depth + 1 }
+        else if text == ">" || text == ">>" || text == ">>>" {
+            if depth <= text.len() { return std.num.min(i + 1, p.tokens.len() - 1) }
+            depth = depth - text.len()
+        } else if text == ";" && depth == 1 { break }
+    }
+    p.tokens.len() - 1
+}
+
+fn Parser.is_arrow(p: Parser, at: u64) -> bool {
+    let i = at
+    if i + 1 >= p.tokens.len() { return false }
+    if p.tokens[i].text == "<" { i = p.after_angles(i) }
+    if i + 1 >= p.tokens.len() { return false }
+    if p.tokens[i].text != "(" {
+        return p.tokens[i].kind is .Keyword | .Identifier && p.tokens[i + 1].text == "=>"
+    }
+    i = p.after_balanced(i, "(", ")")
+    if p.tokens[i].text == "=>" { return true }
+    if p.tokens[i].text != ":" { return false }
+    i = i + 1
+    while i < p.tokens.len() {
+        let s = p.tokens[i].text
+        if s == "=>" { return true }
+        if s == ";" || s == "=" || s == "}" || s == "," || s == ")" { return false }
+        if s == "{" { i = p.after_balanced(i, "{", "}") }
+        else if s == "(" { i = p.after_balanced(i, "(", ")") }
+        else { i = i + 1 }
+    }
+    false
+}
+
+fn Parser.arrow(mut p: Parser, is_async: bool) -> Node {
+    let n = p.start(.Arrow)
+    n.flags.is_async = is_async
+    if is_async { p.bump() }
+    p.type_parameters(mut n)
+    if p.at("(") {
+        n.add(p.parameters())
+        p.annotation(mut n)
+    } else {
+        let params = p.start(.Parameters)
+        params.add(p.name(.Parameter))
+        n.add(p.finish(move params))
+    }
+    p.expect("=>")
+    if p.at("{") { n.add(p.block()) } else { n.add(wrap(.Initializer, p.expr(2))) }
+    p.finish(move n)
+}
+
+fn Parser.prefix(mut p: Parser) -> Node {
+    if p.at("async") && p.is_arrow(p.index + 1) { return p.arrow(true) }
+    if (p.at("(") || p.at("<") || p.next_is("=>")) && p.is_arrow(p.index) { return p.arrow(false) }
+    if p.at("<") && !p.tsx {
+        let pos = p.pos()
+        p.bump()
+        let ty = p.parse_type()
+        p.close_angle()
+        p.erase(pos.offset)
+        let n = Node { kind: .AssertType, pos }
+        n.add(p.expr(15))
+        n.add(move ty)
+        return p.finish(move n)
+    }
+    let unary = match p.look(0).text {
+        "!" | "~" | "+" | "-" | "typeof" | "void" | "delete" | "await" | "yield" |
+        "++" | "--" | "..." => true,
+        _ => false,
+    }
+    if unary {
+        let kind: Kind = if p.at("...") { .Spread } else if p.at("++") || p.at("--") { .Update } else { .Unary }
+        let n = p.leaf(kind)
+        n.add(p.expr(if kind == .Spread { 2 } else { 15 }))
+        return p.finish(move n)
+    }
+    let constructing = p.take("new")
+    let base = p.atom()
+    p.postfix(move base, constructing)
+}
+
+fn Parser.postfix(mut p: Parser, move base: Node, constructing: bool) -> Node {
+    let pending_new = constructing
+    let count = 0u64
+    while !p.eof() {
+        if count >= 512 { return p.too_deep() }
+        count = count + 1
+        let optional = p.take("?.")
+        if p.take(".") || (optional && p.is_name()) {
+            let n = p.name(.Member)
+            n.flags.optional = optional
+            n.add(move base)
+            base = p.finish(move n)
+        } else if p.take("[") {
+            let n = wrap(.Element, move base)
+            n.flags.optional = optional
+            n.add(p.expr(1))
+            p.expect("]")
+            base = p.finish(move n)
+        } else if p.at("(") || (p.at("<") && (pending_new || p.tokens[p.after_angles(p.index)].text == "(")) {
+            let kind: Kind = if pending_new { .New } else { .Call }
+            let n = wrap(kind, move base)
+            pending_new = false
+            n.flags.optional = optional
+            if p.at("<") { n.add(p.type_arguments()) }
+            if p.take("(") {
+                p.expr_list(mut n, ")")
+                p.expect(")")
+            }
+            base = p.finish(move n)
+        } else if p.at("!") && !p.line_before() {
+            p.skip_type_token()
+            base = wrap(.NonNull, move base)
+            base.end = p.end()
+        } else if (p.at("++") || p.at("--")) && !p.line_before() {
+            let n = p.leaf(.Update)
+            n.add(move base)
+            base = p.finish(move n)
+        } else if p.look(0).kind is .Template | .TemplateHead {
+            let n = wrap(.TaggedTemplate, move base)
+            n.add(p.template_expr(false))
+            base = p.finish(move n)
+        } else { break }
+    }
+    if pending_new { return wrap(.New, move base) }
+    move base
+}
+
+fn Parser.expr_list(mut p: Parser, mut n: Node, close: str) {
+    while !p.eof() && !p.at(close) {
+        let before = p.index
+        if p.at(",") && close == "]" { n.add(p.start(.Empty)) }
+        else { n.add(p.expr(2)) }
+        if !p.take(",") { break }
+        p.progress(before)
+    }
+}
+
+fn Parser.atom(mut p: Parser) -> Node {
+    let k = p.look(0).kind
+    if k == .String { return p.leaf(.String) }
+    if k == .Regex { return p.leaf(.Regex) }
+    if k == .Number { return p.leaf(.Number) }
+    if k == .BigInt { return p.leaf(.BigInt) }
+    if k is .Template | .TemplateHead { return p.template_expr(false) }
+    if p.at("true") || p.at("false") { return p.leaf(.Boolean) }
+    if p.at("null") { return p.leaf(.Null) }
+    if p.at("this") { return p.leaf(.This) }
+    if p.at("super") { return p.leaf(.Super) }
+    if p.at("function") || (p.at("async") && p.next_is("function")) {
+        let flags = Modifiers { is_async: p.take("async") }
+        return p.function_decl(flags, true)
+    }
+    if p.at("class") { return p.class_decl(Modifiers {}, true) }
+    if p.is_name() { return p.leaf(.Identifier) }
+    if p.at("(") {
+        let n = p.start(.Group)
+        p.bump()
+        let old = p.no_in
+        p.no_in = false
+        n.add(p.expr(1))
+        p.no_in = old
+        p.expect(")")
+        return p.finish(move n)
+    }
+    if p.at("[") {
+        let n = p.start(.Array)
+        p.bump()
+        p.expr_list(mut n, "]")
+        p.expect("]")
+        return p.finish(move n)
+    }
+    if p.at("{") { return p.object_expr() }
+    if p.at("<") && p.tsx { return p.jsx() }
+    p.error(1109, "Expression expected.")
+    p.start(.Missing)
+}
+
+fn Parser.object_expr(mut p: Parser) -> Node {
+    let n = p.start(.Object)
+    p.bump()
+    while !p.eof() && !p.at("}") {
+        let before = p.index
+        if p.at("...") { n.add(p.expr(2)) }
+        else {
+            let accessor = (p.at("get") || p.at("set") || p.at("async")) && p.look(1).kind is .Identifier | .Keyword
+            if accessor { p.bump() }
+            let item = p.property_name(.Field)
+            if p.take(":") { item.add(p.expr(2)) }
+            else if p.at("(") || p.at("<") {
+                item.kind = .Method
+                p.signature(mut item)
+                item.add(p.block())
+            } else {
+                item.add(Node { kind: .Identifier, pos: item.pos, text: item.text.clone(), end: item.end })
+                if p.take("=") { item.add(p.expr(2)) }
+            }
+            n.add(p.finish(move item))
+        }
+        p.progress(before)
+        if !p.take(",") { break }
+    }
+    p.expect("}")
+    p.finish(move n)
+}
+
+fn Parser.template_expr(mut p: Parser, as_type: bool) -> Node {
+    let n = p.start(if as_type { .TemplateType } else { .Template })
+    let head = p.look(0).kind == .TemplateHead
+    n.add(p.leaf(.TemplateText))
+    if head {
+        while !p.eof() {
+            if as_type { n.add(p.parse_type()) } else { n.add(p.expr(1)) }
+            let k = p.look(0).kind
+            if k != .TemplateMiddle && k != .TemplateTail { p.error(1005, "'}' expected."); break }
+            n.add(p.leaf(.TemplateText))
+            if k == .TemplateTail { break }
+        }
+    }
+    p.finish(move n)
+}
+
+fn Parser.jsx(mut p: Parser) -> Node {
+    if p.depth >= 128 { return p.too_deep() }
+    p.depth = p.depth + 1
+    let n = p.start(.JsxElement)
+    p.expect("<")
+    if !p.at(">") { n.text = p.qualified(.Identifier).text }
+    while !p.eof() && !p.at(">") && !p.at("/") {
+        let before = p.index
+        let field = p.start(.JsxAttribute)
+        if p.take("{") { field.add(p.expr(2)); p.expect("}") }
+        else {
+            field = p.name(.JsxAttribute)
+            if p.take("=") {
+                if p.take("{") { field.add(p.expr(2)); p.expect("}") }
+                else { field.add(p.atom()) }
+            }
+        }
+        n.add(p.finish(move field))
+        p.progress(before)
+    }
+    let single = p.take("/")
+    p.expect(">")
+    if !single {
+        while !p.eof() && !(p.at("<") && p.next_is("/")) {
+            if p.at("<") { n.add(p.jsx()) }
+            else if p.take("{") {
+                if !p.at("}") { n.add(p.expr(1)) }
+                p.expect("}")
+            } else { n.add(p.leaf(.JsxText)) }
+        }
+        let close_pos = p.pos()
+        p.expect("<")
+        p.expect("/")
+        if !p.at(">") {
+            let close = p.qualified(.Identifier)
+            if close.text != n.text { p.error(17002, "Expected corresponding JSX closing tag for '${n.text}'.") }
+            n.add(Node { kind: .JsxClose, text: close.text.clone(), pos: close_pos, end: close.end })
+        }
+        p.expect(">")
+    }
+    p.depth = p.depth - 1
+    p.finish(move n)
+}

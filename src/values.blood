@@ -1,0 +1,283 @@
+namespace tsblood
+
+fn Checker.identifier(mut c: Checker, p: Program, n: Node) -> Ty {
+    if n.text == "undefined" { return ty(.Undefined) }
+    if p.bindings.lookup(n.scope_id, n.text) is .Some(origin) {
+        let local = p.bindings.symbol(origin)
+        if !local.value && n.kind != .TypeQuery {
+            if local.module_name.is_empty() { c.error(p, n, 2693, "'${n.text}' only refers to a type, but is being used as a value here.") }
+            else { c.error(p, n, 1361, "'${n.text}' cannot be used as a value because it was imported using 'import type'.") }
+            return any_type()
+        }
+        if find_value(c.facts, origin) is .Some(value) { return move value }
+        let resolved = p.follow(origin)
+        if resolved != origin && !p.bindings.symbol(resolved).value && n.kind != .TypeQuery {
+            c.error(p, n, 2693, "'${n.text}' only refers to a type, but is being used as a value here.")
+            return any_type()
+        }
+        return c.value(p, resolved)
+    }
+    if global_value(n.text) is .Some(value) { return move value }
+    c.error(p, n, 2304, "Cannot find name '${n.text}'.")
+    any_type()
+}
+
+fn Checker.query(mut c: Checker, p: Program, n: Node) -> Ty {
+    if !n.text.contains(".") { return c.identifier(p, n) }
+    let parts = n.text.split(".")
+    let head = Node { kind: .TypeQuery, pos: n.pos, scope_id: n.scope_id, text: parts[0].clone() }
+    let t = c.identifier(p, head)
+    for i in 1..parts.len() {
+        if t.property(parts[i], c.strict) is .Some(found) { t = move found }
+        else { c.no_property(p, n, t, parts[i]); return any_type() }
+    }
+    move t
+}
+
+fn Checker.value(mut c: Checker, p: Program, key: SymbolRef) -> Ty {
+    if find_value(c.locals, key) is .Some(value) { return move value }
+    if c.evaluating.contains(key) || c.evaluating.len() > 64 { return any_type() }
+    let sym = p.bindings.symbol(key)
+    c.evaluating.push(key)
+    let result = any_type()
+    for site in sym.sites {
+        let decl = p.decl(site)
+        if decl.kind == .Function {
+            if !decl.has(.Annotation) && decl.has(.Block) { result = c.check_function(p, decl, any_type()) }
+            else { result = c.signature(p, decl, false) }
+            result.target = .Some(key)
+            break
+        } else if decl.kind == .Class {
+            result = c.class_value(p, decl, key)
+            break
+        } else if decl.kind == .ExpressionStatement && decl.flags.is_default {
+            result = c.expression(p, decl.children[0])
+            break
+        } else if decl.kind == .EnumMember {
+            if decl.child(.Initializer) is .Some(init) { result = c.expression(p, init.children[0]) }
+            else { result = ty(.Number) }
+            break
+        } else if decl.kind == .Enum {
+            result = enum_type(decl, key, true)
+            break
+        } else if decl.kind == .Namespace || decl.kind == .ImportSpecifier {
+            if decl.kind == .Namespace || decl.children[0].text == "*" {
+                result = Ty { kind: .Module, target: .Some(key), name: "typeof ${decl.text}" }
+            }
+            break
+        } else if decl.kind is .Variable | .Parameter | .BindingElement {
+            if decl.has(.Annotation) {
+                result = c.annotation(p, decl)
+                if c.strict && decl.flags.optional { result = either(move result, ty(.Undefined)) }
+            } else if decl.child(.Initializer) is .Some(init) {
+                result = c.expression(p, init.children[0])
+                if !decl.flags.constant { result = result.widen() }
+                result.fresh = false
+            }
+            break
+        }
+    }
+    c.evaluating.truncate(c.evaluating.len() - 1)
+    move result
+}
+
+fn Checker.module_property(mut c: Checker, p: Program, key: SymbolRef, name: str) -> Option<Ty> {
+    let sym = p.bindings.symbol(key)
+    for site in sym.sites {
+        let decl = p.decl(site)
+        if decl.kind == .ImportSpecifier {
+            let file = p.dependency(site.file, sym.module_name)?
+            let found = p.exported(file, name)?
+            return .Some(c.value(p, p.follow(found)))
+        }
+        if decl.kind == .Namespace && decl.child(.Block) is .Some(block) {
+            if p.bindings.local(block.scope_id, name) is .Some(found) {
+                if p.bindings.symbol(found).exported || decl.flags.ambient { return .Some(c.value(p, found)) }
+            }
+        }
+    }
+    .None
+}
+
+fn Checker.no_property(mut c: Checker, p: Program, n: Node, t: Ty, name: str) {
+    c.error(p, n, 2339, "Property '$name' does not exist on type '${t.display()}'.")
+}
+
+fn Checker.null_check(mut c: Checker, p: Program, n: Node, value: Ty) {
+    if !c.strict { return }
+    let nullable = value.has_kind(.Null)
+    let undef = value.has_kind(.Undefined)
+    if !nullable && !undef { return }
+    let what = if nullable && undef { "null or undefined" } else if nullable { "null" } else { "undefined" }
+    if n.kind is .Identifier | .Member {
+        let code = if nullable && undef { 18049u64 } else if nullable { 18047u64 } else { 18048u64 }
+        c.error(p, n, code, "'${n.text}' is possibly '$what'.")
+    } else {
+        let code = if nullable && undef { 2533u64 } else if nullable { 2531u64 } else { 2532u64 }
+        c.error(p, n, code, "Object is possibly '$what'.")
+    }
+}
+
+fn Checker.member(mut c: Checker, p: Program, n: Node) -> Ty {
+    let base = c.expression(p, n.children[0])
+    let nullish = base.has_kind(.Null) || base.has_kind(.Undefined)
+    let optional = n.flags.optional || chain_optional(n.children[0])
+    if nullish {
+        if !optional { c.null_check(p, n.children[0], base) }
+        base = base.non_nullable()
+        if base.kind == .Never { return any_type() }
+    }
+    if base.kind == .Deferred { base = c.demand(p, move base, n) }
+    if base.kind == .Unknown {
+        if n.children[0].kind == .Identifier { c.error(p, n.children[0], 18046, "'${n.children[0].text}' is of type 'unknown'.") }
+        else { c.error(p, n.children[0], 2571, "Object is of type 'unknown'.") }
+        return any_type()
+    }
+    let value = if n.kind == .Element {
+        let index = c.expression(p, n.children[1])
+        if base.indexed(index, c.strict) is .Some(found) { move found }
+        else {
+            if base.kind == .Tuple && index.kind == .NumberLiteral {
+                c.error(p, n.children[1], 2493, "Tuple type '${base.display()}' of length '${base.parts.len()}' has no element at index '${index.name}'.")
+            } else if c.strict && base.kind != .Any {
+                c.error(p, n, 7053, "Element implicitly has an 'any' type because expression of type '${index.display()}' can't be used to index type '${base.display()}'.")
+            }
+            any_type()
+        }
+    } else { c.read_property(p, n, base) }
+    if optional && nullish { return either(move value, ty(.Undefined)) }
+    move value
+}
+
+fn Checker.read_property(mut c: Checker, p: Program, n: Node, base: Ty) -> Ty {
+    if base.kind == .Module && base.target is .Some(key) {
+        if c.module_property(p, key, n.text) is .Some(found) { return move found }
+    }
+    if base.kind == .Class && base.target is .Some(key) {
+        let decl = p.decl(p.bindings.symbol(key).sites[0])
+        let static_members = ty(.Object)
+        c.fill_object(p, decl, mut static_members, true)
+        if static_members.property(n.text, c.strict) is .Some(found) { return move found }
+    }
+    if base.field(n.text) is .Some(field) && field.flags.visibility != .Public {
+        let inside = !c.receivers.is_empty() && (c.receivers[c.receivers.len() - 1].target == field.owner ||
+            (field.flags.visibility == .Protected && n.children[0].kind is .This | .Super))
+        if !inside {
+            if field.flags.visibility == .Private {
+                c.error(p, n, 2341, "Property '${n.text}' is private and only accessible within class '${base.display()}'.")
+            } else {
+                c.error(p, n, 2445, "Property '${n.text}' is protected and only accessible within class '${base.display()}' and its subclasses.")
+            }
+        }
+    }
+    if base.property(n.text, c.strict) is .Some(field) { return move field }
+    if builtin_property(base, n.text) is .Some(method) { return move method }
+    c.no_property(p, n, base, n.text)
+    any_type()
+}
+
+fn function_of(move result: Ty, move params: Vec<Ty>, required: u64) -> Ty {
+    let sig = unary_type(.Function, move result)
+    let i = 0u64
+    for param in move params {
+        sig.fields.push(Field { name: "arg$i", ty: move param, flags: Modifiers { optional: i >= required } })
+        i = i + 1
+    }
+    move sig
+}
+
+fn variadic_function(move result: Ty, move param: Ty) -> Ty {
+    let sig = function_of(move result, [unary_type(.Array, move param)], 0)
+    sig.fields[0].flags.rest = true
+    move sig
+}
+
+fn global_value(name: str) -> Option<Ty> {
+    match name {
+        "NaN" | "Infinity" => .Some(ty(.Number)),
+        "parseInt" | "parseFloat" => .Some(function_of(ty(.Number), [ty(.String), ty(.Number)], 1)),
+        "isNaN" | "isFinite" => .Some(function_of(ty(.Boolean), [ty(.Number)], 1)),
+        "String" => .Some(function_of(ty(.String), [any_type()], 0)),
+        "Number" => .Some(function_of(ty(.Number), [any_type()], 0)),
+        "Boolean" => .Some(function_of(ty(.Boolean), [any_type()], 0)),
+        "BigInt" => .Some(function_of(ty(.BigInt), [any_type()], 1)),
+        "Symbol" => .Some(function_of(ty(.Symbol), [ty(.String)], 0)),
+        "Date" | "Error" | "RegExp" | "URL" | "TypeError" | "RangeError" | "Map" | "Set" =>
+            .Some(variadic_function(Ty { kind: .Object, name: name.clone() }, any_type())),
+        "Math" | "JSON" | "console" | "Object" | "Array" | "Promise" | "Reflect" =>
+            .Some(Ty { kind: .Object, name: name.clone() }),
+        "globalThis" | "document" | "window" | "fetch" | "setTimeout" | "clearTimeout" | "setInterval" |
+        "clearInterval" | "queueMicrotask" | "import" | "arguments" | "eval" => .Some(any_type()),
+        _ => .None,
+    }
+}
+
+fn builtin_property(t: Ty, name: str) -> Option<Ty> {
+    if name == "toString" || name == "toLocaleString" { return .Some(function_of(ty(.String), [ty(.Number)], 0)) }
+    if name == "valueOf" { return .Some(function_of(t.widen(), [], 0)) }
+    if t.base() == .String {
+        return match name {
+            "toUpperCase" | "toLowerCase" | "trim" | "trimStart" | "trimEnd" => .Some(function_of(ty(.String), [], 0)),
+            "slice" | "substring" | "substr" | "charAt" => .Some(function_of(ty(.String), [ty(.Number), ty(.Number)], 0)),
+            "includes" | "startsWith" | "endsWith" => .Some(function_of(ty(.Boolean), [ty(.String), ty(.Number)], 1)),
+            "indexOf" | "lastIndexOf" => .Some(function_of(ty(.Number), [ty(.String), ty(.Number)], 1)),
+            "split" => .Some(function_of(unary_type(.Array, ty(.String)), [any_type(), ty(.Number)], 0)),
+            "replace" | "replaceAll" | "padStart" | "padEnd" | "repeat" | "concat" => .Some(variadic_function(ty(.String), any_type())),
+            _ => .None,
+        }
+    }
+    if t.base() == .Number && (name == "toFixed" || name == "toPrecision" || name == "toExponential") {
+        return .Some(function_of(ty(.String), [ty(.Number)], 0))
+    }
+    if t.kind is .Array | .Tuple {
+        let element = t.element()
+        return match name {
+            "map" | "filter" | "forEach" | "find" | "every" | "some" => {
+                let variable = Ty { kind: .Variable, name: "U" }
+                let callback = function_of(if name == "map" { variable.clone() } else { any_type() },
+                    [element.clone(), ty(.Number), t.clone()], 3)
+                let out = match name {
+                    "map" => unary_type(.Array, variable.clone()), "filter" => t.clone(),
+                    "forEach" => ty(.Void), "find" => either(element.clone(), ty(.Undefined)), _ => ty(.Boolean),
+                }
+                let sig = function_of(move out, [move callback], 1)
+                if name == "map" { sig.parts.push(move variable) }
+                .Some(move sig)
+            },
+            "join" => .Some(function_of(ty(.String), [ty(.String)], 0)),
+            "includes" => .Some(function_of(ty(.Boolean), [element.clone(), ty(.Number)], 1)),
+            "indexOf" => .Some(function_of(ty(.Number), [element.clone(), ty(.Number)], 1)),
+            "slice" => .Some(function_of(t.clone(), [ty(.Number), ty(.Number)], 0)),
+            "push" | "unshift" if !t.readonly => .Some(variadic_function(ty(.Number), element.clone())),
+            "pop" | "shift" if !t.readonly => .Some(function_of(either(element.clone(), ty(.Undefined)), [], 0)),
+            "concat" | "reverse" | "sort" | "flat" => .Some(variadic_function(t.clone(), any_type())),
+            "reduce" => {
+                let callback = function_of(element.clone(), [element.clone(), element.clone(), ty(.Number), t.clone()], 4)
+                .Some(function_of(element.clone(), [move callback, element.clone()], 1))
+            },
+            "flatMap" | "splice" => .Some(any_type()),
+            _ => .None,
+        }
+    }
+    if t.name == "Math" {
+        if name == "PI" || name == "E" { return .Some(ty(.Number)) }
+        return .Some(variadic_function(ty(.Number), ty(.Number)))
+    }
+    if t.name == "console" { return .Some(variadic_function(ty(.Void), any_type())) }
+    if t.name == "JSON" && name == "stringify" { return .Some(variadic_function(ty(.String), any_type())) }
+    if t.name == "Promise" && name == "resolve" {
+        let slot = Ty { kind: .Variable, name: "T" }
+        let sig = function_of(unary_type(.Promise, slot.clone()), [slot.clone()], 0)
+        sig.parts.push(move slot)
+        return .Some(move sig)
+    }
+    if t.name == "Date" {
+        if name == "toISOString" { return .Some(function_of(ty(.String), [], 0)) }
+        return .Some(variadic_function(ty(.Number), any_type()))
+    }
+    if t.name == "Error" && (name == "message" || name == "name") { return .Some(ty(.String)) }
+    if t.name == "Object" && name == "keys" { return .Some(function_of(unary_type(.Array, ty(.String)), [any_type()], 1)) }
+    if t.name == "Object" || t.name == "Array" || t.name == "JSON" || t.name == "Promise" ||
+        t.kind == .Promise || t.name == "RegExp" || t.name == "Map" || t.name == "Set" { return .Some(any_type()) }
+    .None
+}

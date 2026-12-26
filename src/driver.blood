@@ -1,0 +1,97 @@
+namespace tsblood
+
+pub struct Stats {
+    io: u64 = 0,
+    scan: u64 = 0,
+    parse: u64 = 0,
+    resolve: u64 = 0,
+    bind: u64 = 0,
+    check: u64 = 0,
+    emit: u64 = 0,
+    total: u64 = 0,
+    lines: u64 = 0,
+    types: u64 = 0,
+    instantiations: u64 = 0,
+    mapped_types: u64 = 0,
+    indexed_accesses: u64 = 0,
+    key_queries: u64 = 0,
+    check_allocations: u64 = 0,
+    check_allocated_bytes: u64 = 0,
+    check_copies: u64 = 0,
+}
+
+fn milliseconds(t: u64) -> str {
+    let fraction = (t / 1000) % 1000
+    let pad = if fraction < 10 { "00" } else if fraction < 100 { "0" } else { "" }
+    "${t / 1000000}.$pad$fraction"
+}
+
+fn Stats.format(s: Stats, p: Program) -> str {
+    let text = "files: ${p.files.len()}\nlines: ${s.lines}\nnodes: ${p.bindings.node_count}\n"
+    text.push("symbols: ${p.bindings.symbol_count}\ntypes: ${s.types}\n")
+    text.push("instantiations: ${s.instantiations}\nmapped_types: ${s.mapped_types}\n")
+    text.push("indexed_accesses: ${s.indexed_accesses}\nkey_queries: ${s.key_queries}\n")
+    text.push("check_allocations: ${s.check_allocations}\ncheck_allocated_bytes: ${s.check_allocated_bytes}\ncheck_copies: ${s.check_copies}\n")
+    text.push("io_ms: ${milliseconds(s.io)}\nscan_ms: ${milliseconds(s.scan)}\nparse_ms: ${milliseconds(s.parse)}\n")
+    text.push("bind_ms: ${milliseconds(s.bind)}\nresolve_ms: ${milliseconds(s.resolve)}\ncheck_ms: ${milliseconds(s.check)}\n")
+    text.push("emit_ms: ${milliseconds(s.emit)}\ntotal_ms: ${milliseconds(s.total)}\n")
+    move text
+}
+
+priv fn link_source(opt: Options, mut file: SourceFile, mut paths: Vec<str>) needs { std.sys.Fs } {
+    for stmt in file.tree.children {
+        if !(stmt.kind is .Import | .Export) || stmt.text.is_empty() { continue }
+        let .Some(dep) = resolve_module(opt, file.path, stmt.text) else { continue }
+        let target = paths.len()
+        for i in 0..paths.len() {
+            if paths[i] == dep { target = i; break }
+        }
+        if target == paths.len() { paths.push(dep.clone()) }
+        file.dependencies.push(Dependency { specifier: stmt.text.clone(), target })
+    }
+}
+
+// Read the transitive closure, not just roots matching include. Path indices
+// are assigned before loading children, so import cycles terminate naturally.
+pub fn load_program(move options: Options, mut stats: Stats, mut errors: Vec<Diagnostic>) -> Program needs { std.sys.Fs } {
+    let start = std.perf.now_ns()
+    let paths = try { discover(options)? } catch {
+        std.sys.IoError { path, .. } => {
+            report(mut errors, "", Position {}, 5083, "Cannot read file '$path'.")
+            Vec.new<str>()
+        },
+    }
+    if paths.is_empty() && errors.is_empty() {
+        report(mut errors, "", Position {}, 18003, "No inputs were found in config file.")
+    }
+    stats.io = stats.io + std.perf.now_ns() - start
+    let files: Vec<SourceFile> = []
+    let i = 0u64
+    while i < paths.len() {
+        start = std.perf.now_ns()
+        let path = paths[i].clone()
+        let source = try { std.sys.Fs.read_text(path)? } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => {
+                report(mut errors, "", Position {}, 6053, "File '$path' not found.")
+                ""
+            },
+        }
+        stats.io = stats.io + std.perf.now_ns() - start
+        start = std.perf.now_ns()
+        let tokens = scan(path, source)
+        stats.lines = stats.lines + tokens.lines
+        stats.scan = stats.scan + std.perf.now_ns() - start
+        start = std.perf.now_ns()
+        let file = parse(move path, move source, move tokens, mut errors)
+        stats.parse = stats.parse + std.perf.now_ns() - start
+        start = std.perf.now_ns()
+        link_source(options, mut file, mut paths)
+        stats.resolve = stats.resolve + std.perf.now_ns() - start
+        files.push(move file)
+        i = i + 1
+    }
+    start = std.perf.now_ns()
+    let bindings = bind(mut files, mut errors)
+    stats.bind = std.perf.now_ns() - start
+    Program { options: move options, files: move files, bindings: move bindings }
+}

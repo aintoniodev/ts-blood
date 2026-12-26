@@ -1,0 +1,109 @@
+namespace tsblood
+
+fn fixture(path: str, src: str, mut errors: Vec<Diagnostic>) -> SourceFile {
+    parse(path.clone(), src.clone(), scan(path, src), mut errors)
+}
+
+test "declarations, precedence, arrows and nested generic calls" {
+    let errors: Vec<Diagnostic> = []
+    let f = fixture("mod.ts", r#"
+        export interface Box<T> { readonly value?: T; map<U>(fn: (x: T) => U): Box<U> }
+        type Pair<T> = [left: T, right?: T];
+        const f = <T>(x: T): T => x;
+        let result = f<Box<Pair<number>>>({value: [2 + 3 * 4]});
+    "#, mut errors)
+    assert errors.is_empty()
+    assert f.tree.children.len() == 4
+    let box = f.tree.children[0]
+    assert box.kind == .Interface
+    assert box.flags.exported
+    assert box.children[1].flags.optional
+    assert box.children[1].flags.readonly
+    assert box.children[2].kind == .Method
+    assert f.tree.children[2].children[0].children[0].children[0].kind == .Arrow
+    let call = f.tree.children[3].children[0].children[0].children[0]
+    assert call.kind == .Call
+    assert call.has(.TypeArguments)
+    let add = call.children[2].children[0].children[0].children[0]
+    assert add.text == "+"
+    assert add.children[1].text == "*"
+}
+
+test "mapped modifiers, indexed access, intersections, and conditional inference" {
+    let errors: Vec<Diagnostic> = []
+    let f = fixture("types.ts", r#"
+        type M<T> = { -readonly [K in keyof T]-?: T[K] };
+        type R<T> = T extends Promise<infer U> ? U : T & { ok: true };
+        type Handler = (arg: string | null) => readonly number[];
+    "#, mut errors)
+    assert errors.is_empty()
+    let mapped = f.tree.children[0].children[1].children[0]
+    assert mapped.kind == .MappedType
+    assert mapped.flags.remove_optional
+    assert mapped.flags.remove_readonly
+    assert mapped.children[0].kind == .KeyOf
+    assert mapped.children[1].children[0].kind == .IndexedAccess
+    assert f.tree.children[1].children[1].children[0].kind == .ConditionalType
+}
+
+test "statement recovery makes progress and retains following declarations" {
+    let errors: Vec<Diagnostic> = []
+    let f = fixture("bad.ts", "const n: = 3; } let good = 4;", mut errors)
+    assert errors.len() >= 2
+    assert errors[0].code == 1110
+    assert f.tree.children[f.tree.children.len() - 1].children[0].text == "good"
+}
+
+test "imports, re-exports, classes, control flow and emit edits" {
+    let errors: Vec<Diagnostic> = []
+    let f = fixture("mod.ts", r#"import type { Foo } from "./foo";
+export { type Foo, run as go } from "./next";
+export class C<T> implements Foo {
+    constructor(private readonly value: T) {}
+    run(xs: number[]): T {
+        for (const x of xs) { if (x > 0) return this.value; }
+        try { throw 1; } catch (e: unknown) { return this.value as T; }
+    }
+}"#, mut errors)
+    assert errors.is_empty()
+    assert f.tree.children[1].children[1].text == "go"
+    let js = emit(f)
+    assert !js.contains("Foo")
+    assert js.contains("export class C")
+    assert js.contains("this.value = value;")
+    assert js.contains("catch (e)")
+    assert js.contains("return this.value ;")
+}
+
+test "JSX nesting and template expressions parse without consuming the next statement" {
+    let errors: Vec<Diagnostic> = []
+    let f = fixture("view.tsx", r#"const view = <section><i id={name}>${name}</i></section>; const id = `x-${n+1}`;"#, mut errors)
+    assert errors.is_empty()
+    assert f.tree.children.len() == 2
+}
+
+test "erasure consumes only the type portion of a maximal >= token" {
+    let errors: Vec<Diagnostic> = []
+    let f = fixture("example.ts", "type Box<T> = { n:T };\nconst cell:Box<number>={n:123};", mut errors)
+    assert errors.is_empty()
+    assert emit(f) == "\nconst cell={n:123};"
+}
+
+test "byte offsets survive erased comments and runtime enum expressions" {
+    let errors: Vec<Diagnostic> = []
+    let f = fixture("example.ts", "enum Access { Read=1, Write=Read << 1 }\nconst note: string = 'π';", mut errors)
+    assert errors.is_empty()
+    let js = emit(f)
+    assert js.contains("Access.Read << 1")
+    assert js.contains("const note = 'π';")
+}
+
+test "deeply nested types return a syntax error instead of exhausting the stack" {
+    let input = "type T = "
+    for _ in 0..180 { input.push("readonly ") }
+    input.push("string[];")
+    let errors: Vec<Diagnostic> = []
+    let _ = fixture("deep.ts", input, mut errors)
+    assert !errors.is_empty()
+    assert errors[0].code == 2321
+}

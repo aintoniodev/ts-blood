@@ -1,0 +1,185 @@
+namespace tsblood
+
+struct Substitution { name: str, value: Ty }
+struct Fact { key: SymbolRef, value: Ty }
+struct ReturnFrame { expected: Ty, inferred: Ty, annotated: bool, is_async: bool }
+
+struct Checker {
+    strict: bool,
+    errors: Vec<Diagnostic> = [],
+    type_count: u64 = 0,
+    instantiations: u64 = 0,
+    mapped_types: u64 = 0,
+    indexed_accesses: u64 = 0,
+    key_queries: u64 = 0,
+    substitutions: Vec<Substitution> = [],
+    facts: Vec<Fact> = [],
+    locals: Vec<Fact> = [],
+    receivers: Vec<Ty> = [],
+    returns: Vec<ReturnFrame> = [],
+    resolving: Vec<SymbolRef> = [],
+    expansion_start: u64 = 0,
+    evaluating: Vec<SymbolRef> = [],
+    depth: u64 = 0,
+    in_constructor: bool = false,
+}
+
+fn Checker.error(mut c: Checker, p: Program, n: Node, code: u64, move message: str) {
+    let file = p.files[p.file_of(n)]
+    if file.declaration && p.options.skip_lib_check { return }
+    report(mut c.errors, file.path, n.pos, code, move message)
+}
+
+fn Checker.bind_type(mut c: Checker, name: str, move value: Ty) {
+    c.substitutions.push(Substitution { name: name.clone(), value: move value })
+}
+
+fn Checker.substitution(c: Checker, name: str) -> Option<Ty> {
+    let i = c.substitutions.len()
+    while i > 0 {
+        i = i - 1
+        if c.substitutions[i].name == name { return .Some(c.substitutions[i].value.clone()) }
+    }
+    .None
+}
+
+fn find_value(values: Vec<Fact>, key: SymbolRef) -> Option<Ty> {
+    let i = values.len()
+    while i > 0 {
+        i = i - 1
+        if values[i].key == key { return .Some(values[i].value.clone()) }
+    }
+    .None
+}
+
+fn Checker.remember(mut c: Checker, p: Program, n: Node, move value: Ty) {
+    if p.bindings.lookup(n.scope_id, n.text) is .Some(key) {
+        c.locals.push(Fact { key, value: move value })
+    }
+}
+
+fn Checker.mismatch(mut c: Checker, p: Program, n: Node, source: Ty, target: Ty, code: u64) {
+    let actual = if source.is_literal() && !target.is_literal() && target.kind != .Union { source.widen().display() } else { source.display() }
+    let expected = target.display()
+    if code == 2322 && source.kind == .StringLiteral && target.kind == .Union {
+        for choice in target.parts {
+            if choice.kind == .StringLiteral && similar_spelling(source.name, choice.name) {
+                c.error(p, n, 2820, "Type '$actual' is not assignable to type '$expected'. Did you mean '${choice.display()}'?")
+                return
+            }
+        }
+    }
+    let message = match code {
+        2345 => "Argument of type '$actual' is not assignable to parameter of type '$expected'.",
+        1360 => "Type '$actual' does not satisfy the expected type '$expected'.",
+        _ => "Type '$actual' is not assignable to type '$expected'.",
+    }
+    c.error(p, n, code, move message)
+}
+
+fn Ty.recognizes(t: Ty, name: str) -> bool {
+    if t.kind == .Union {
+        for part in t.parts { if part.recognizes(name) { return true } }
+        return false
+    }
+    t.kind is .Any | .Unknown || t.field(name).is_some() || t.index_type(numeric_key(name)).is_some()
+}
+
+fn Checker.compare(mut c: Checker, p: Program, n: Node, source: Ty, target: Ty, code: u64) {
+    if source.fresh && source.kind == .Object && target.kind is .Object | .Union | .Intersection &&
+        (!target.fields.is_empty() || target.kind == .Union) {
+        for field in source.fields {
+            if !recognizes_literal(target, source, field.name) {
+                let at = Node { kind: .Field, pos: field.pos, scope_id: n.scope_id }
+                c.error(p, at, 2353, "Object literal may only specify known properties, and '${field.name}' does not exist in type '${target.display()}'.")
+                return
+            }
+        }
+    }
+    if assignable(source, target, c.strict) { return }
+    if target.recursive() && c.recursive_relation(p, source, target, n, 0) { return }
+    if target.kind is .Object | .Intersection && source.kind is .Object | .Intersection {
+        let missing: Vec<str> = []
+        for wanted in target.fields {
+            if !wanted.flags.optional && !wanted.index && source.field(wanted.name).is_none() {
+                missing.push(wanted.name.clone())
+            }
+        }
+        if code == 2322 && missing.len() == 1 {
+            c.error(p, n, 2741, "Property '${missing[0]}' is missing in type '${source.display()}' but required in type '${target.display()}'.")
+            return
+        }
+        if code == 2322 && missing.len() > 1 {
+            c.error(p, n, 2739, "Type '${source.display()}' is missing the following properties from type '${target.display()}': ${std.text.join(missing, ", ")}")
+            return
+        }
+        if source.fresh {
+            for field in source.fields {
+                if target.field(field.name) is .Some(wanted) {
+                    if !assignable(field.ty, wanted.ty, c.strict) && !(wanted.flags.optional && field.ty.kind == .Undefined) {
+                        let at = Node { kind: .Field, pos: field.pos, scope_id: n.scope_id }
+                        c.mismatch(p, at, field.ty, wanted.ty, 2322)
+                        return
+                    }
+                }
+            }
+        }
+    }
+    c.mismatch(p, n, source, target, code)
+}
+
+fn Checker.imports(mut c: Checker, p: Program, n: Node) {
+    let file = p.file_of(n)
+    if n.text.is_empty() {
+        for item in n.children {
+            if item.kind == .ExportSpecifier && p.bindings.lookup(n.scope_id, item.children[0].text).is_none() {
+                c.error(p, item.children[0], 2304, "Cannot find name '${item.children[0].text}'.")
+            }
+        }
+        return
+    }
+    let .Some(target) = p.dependency(file, n.text) else {
+        if p.bindings.local(0, n.text).is_none() && n.child(.ModuleName) is .Some(spec) {
+            c.error(p, spec, 2307, "Cannot find module '${n.text}' or its corresponding type declarations.")
+        }
+        return
+    }
+    if !p.files[target].is_module && n.child(.ModuleName) is .Some(spec) {
+        c.error(p, spec, 2306, "File '${p.files[target].path}' is not a module.")
+        return
+    }
+    for item in n.children {
+        if !(item.kind is .ImportSpecifier | .ExportSpecifier) { continue }
+        let name = item.children[0].text
+        if name == "*" { continue }
+        if p.exported(target, name).is_none() {
+            if name == "default" { c.error(p, item, 1192, "Module '${n.text}' has no default export.") }
+            else if p.bindings.local(p.files[target].tree.scope_id, name).is_some() {
+                c.error(p, item.children[0], 2459, "Module '\"${n.text}\"' declares '$name' locally, but it is not exported.")
+            } else { c.error(p, item.children[0], 2305, "Module '\"${n.text}\"' has no exported member '$name'.") }
+        }
+    }
+}
+
+// Declaration files are always scanned, parsed, bound and visited, including
+// under skipLibCheck. The switch suppresses their semantic diagnostics only.
+pub fn check_program(p: Program, mut stats: Stats, mut errors: Vec<Diagnostic>) {
+    let allocs = std.perf.heap_allocs()
+    let bytes = std.perf.heap_bytes()
+    let copies = std.perf.buffer_copies()
+    let c = Checker { strict: p.options.strict }
+    for file in p.files {
+        for statement in file.tree.children { c.check_statement(p, statement) }
+        c.locals.clear()
+        c.facts.clear()
+    }
+    stats.types = c.type_count
+    stats.instantiations = c.instantiations
+    stats.mapped_types = c.mapped_types
+    stats.indexed_accesses = c.indexed_accesses
+    stats.key_queries = c.key_queries
+    stats.check_allocations = std.perf.heap_allocs() - allocs
+    stats.check_allocated_bytes = std.perf.heap_bytes() - bytes
+    stats.check_copies = std.perf.buffer_copies() - copies
+    errors.append_move(move c.errors)
+}

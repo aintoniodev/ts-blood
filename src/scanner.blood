@@ -1,0 +1,461 @@
+namespace tsblood
+
+@derive(Copy, Eq)
+pub enum TokenKind {
+    Identifier, PrivateName, Keyword, Number, BigInt, String, Regex,
+    Template, TemplateHead, TemplateMiddle, TemplateTail,
+    JsxText, Operator, Punctuation, End,
+}
+
+pub struct Token {
+    kind: TokenKind,
+    text: str,
+    pos: Position,
+    end: u64,
+}
+
+pub struct Scan {
+    tokens: Vec<Token> = [],
+    errors: Vec<Diagnostic> = [],
+    lines: u64 = 1,
+}
+
+@derive(Copy, Eq)
+priv enum Mode { Normal, JsxTag, JsxText, Template }
+
+@derive(Copy)
+priv struct Resume { depth: u64, mode: Mode }
+
+priv struct Lexer {
+    source: view str,
+    file: str,
+    pos: Position = Position {},
+    result: Scan = Scan {},
+    braces: u64 = 0,
+    resume: Vec<Resume> = [],
+    tsx: bool,
+    mode: Mode = .Normal,
+    closing: bool = false,
+    elements: Vec<Mode> = [],
+}
+
+priv fn Lexer.byte(l: Lexer, delta: u64) -> u8 {
+    let i = l.pos.offset + delta
+    if i < l.source.len() { l.source.byte(i) } else { 0 }
+}
+
+priv fn Lexer.at(l: Lexer, word: str) -> bool {
+    let rest: view str = l.source[l.pos.offset..l.source.len()]
+    rest.starts_with(word)
+}
+
+priv fn Lexer.step(mut l: Lexer) {
+    let c = l.byte(0)
+    if c == 10 || c == 13 {
+        if c == 13 && l.byte(1) == 10 { l.pos.offset = l.pos.offset + 1 }
+        l.pos.line = l.pos.line + 1
+        l.pos.column = 1
+    } else if c >= 128 {
+        let d = std.text.decode_char(l.source, l.pos.offset)
+        l.pos.offset = l.pos.offset + d.len - 1
+        if d.c == 8232 || d.c == 8233 {
+            l.pos.line = l.pos.line + 1
+            l.pos.column = 1
+        } else {
+            l.pos.column = l.pos.column + if d.len == 4 { 2 } else { 1 }
+        }
+    } else {
+        l.pos.column = l.pos.column + 1
+    }
+    l.pos.offset = l.pos.offset + 1
+}
+
+priv fn Lexer.line_break(l: Lexer) -> bool {
+    let b = l.byte(0)
+    b == 10 || b == 13 || (b == 226 && l.byte(1) == 128 && (l.byte(2) == 168 || l.byte(2) == 169))
+}
+
+priv fn Lexer.trivia(mut l: Lexer) {
+    while l.pos.offset < l.source.len() {
+        let b = l.byte(0)
+        if b == 32 || (b >= 9 && b <= 13) {
+            l.step()
+        } else if b >= 128 && (std.text.is_whitespace(std.text.decode_char(l.source, l.pos.offset).c) || l.at("\u{feff}")) {
+            l.step()
+        } else if (b == 47 && l.byte(1) == 47) || (l.pos.offset == 0 && l.at("#!")) {
+            while l.pos.offset < l.source.len() && !l.line_break() { l.step() }
+        } else if b == 47 && l.byte(1) == 42 {
+            l.step()
+            l.step()
+            while l.pos.offset < l.source.len() && !(l.byte(0) == 42 && l.byte(1) == 47) { l.step() }
+            if l.pos.offset == l.source.len() {
+                report(mut l.result.errors, l.file, l.pos, 1010, "'*/' expected.")
+                return
+            }
+            l.step()
+            l.step()
+        } else { break }
+    }
+}
+
+priv fn keyword(s: str) -> bool {
+    match s {
+        "break" | "case" | "catch" | "class" | "const" | "continue" | "debugger" |
+        "default" | "delete" | "do" | "else" | "enum" | "export" | "extends" |
+        "false" | "finally" | "for" | "function" | "if" | "import" | "in" |
+        "instanceof" | "new" | "null" | "return" | "super" | "switch" | "this" |
+        "throw" | "true" | "try" | "typeof" | "var" | "void" | "while" | "with" |
+        "implements" | "interface" | "let" | "package" | "private" | "protected" |
+        "public" | "static" | "yield" | "abstract" | "accessor" | "as" | "asserts" |
+        "assert" | "any" | "async" | "await" | "boolean" | "constructor" | "declare" |
+        "get" | "infer" | "intrinsic" | "is" | "keyof" | "module" | "namespace" |
+        "never" | "out" | "readonly" | "require" | "number" | "object" | "satisfies" |
+        "set" | "string" | "symbol" | "type" | "undefined" | "unique" | "unknown" |
+        "using" | "from" | "global" | "bigint" | "override" | "of" | "defer" => true,
+        _ => false,
+    }
+}
+
+priv fn Lexer.ident(l: Lexer, first: bool) -> bool {
+    let b = l.byte(0)
+    if b < 128 {
+        return b == 36 || b == 95 || std.text.is_ascii_alpha(b) ||
+            (!first && std.text.is_ascii_digit(b)) || (b == 92 && l.byte(1) == 117)
+    }
+    let cp = std.text.decode_char(l.source, l.pos.offset).c
+    std.text.is_alphabetic(cp) || (!first && (std.text.is_alphanumeric(cp) ||
+        cp == 8204 || cp == 8205 || (cp >= 768 && cp <= 879)))
+}
+
+priv fn Lexer.word(mut l: Lexer) {
+    while l.ident(false) || (l.mode == .JsxTag && l.byte(0) == 45) {
+        if l.byte(0) == 92 {
+            let start = l.pos
+            l.step()
+            l.step()
+            let extended = l.byte(0) == 123
+            if extended { l.step() }
+            let digits = l.pos.offset
+            while std.text.is_ascii_hexdigit(l.byte(0)) && (extended || l.pos.offset - digits < 4) { l.step() }
+            if extended && l.byte(0) == 125 { l.step() }
+            else if extended || l.pos.offset - digits != 4 {
+                report(mut l.result.errors, l.file, start, 1125, "Hexadecimal digit expected.")
+            }
+        } else { l.step() }
+    }
+}
+
+priv fn valid_digit(b: u8, base: u8) -> bool {
+    (b >= 48 && b < 48 + std.num.min(base, 10u8)) || (base == 16 && std.text.is_ascii_hexdigit(b))
+}
+
+priv fn Lexer.digits(mut l: Lexer, base: u8) {
+    let first = l.pos.offset
+    let separator = false
+    while l.pos.offset < l.source.len() {
+        let b = l.byte(0)
+        if valid_digit(b, base) { separator = false }
+        else if b == 95 {
+            if separator { report(mut l.result.errors, l.file, l.pos, 6189, "Multiple consecutive numeric separators are not permitted.") }
+            else if l.pos.offset == first || (l.byte(1) != 95 && !valid_digit(l.byte(1), base)) {
+                report(mut l.result.errors, l.file, l.pos, 6188, "Numeric separators are not allowed here.")
+            }
+            separator = true
+        } else { break }
+        l.step()
+    }
+}
+
+priv fn Lexer.number(mut l: Lexer) -> TokenKind {
+    let pos = l.pos
+    let base: u8 = if l.byte(0) == 48 {
+        match l.byte(1) {
+            120 | 88 => 16, 111 | 79 => 8, 98 | 66 => 2, _ => 10,
+        }
+    } else { 10 }
+    let fraction = false
+    let exponent = false
+    let leading_zero = l.byte(0) == 48 && std.text.is_ascii_digit(l.byte(1))
+    if base != 10 {
+        l.step()
+        l.step()
+        let start = l.pos
+        l.digits(base)
+        if l.pos == start {
+            if base == 2 { report(mut l.result.errors, l.file, start, 1177, "Binary digit expected.") }
+            else if base == 8 { report(mut l.result.errors, l.file, start, 1178, "Octal digit expected.") }
+            else { report(mut l.result.errors, l.file, start, 1125, "Hexadecimal digit expected.") }
+        }
+    } else {
+        l.digits(10)
+        if leading_zero {
+            let digits = copy_range(l.source, pos.offset + 1, l.pos.offset)
+            if digits.contains("8") || digits.contains("9") {
+                report(mut l.result.errors, l.file, pos, 1489, "Decimals with leading zeros are not allowed.")
+            } else {
+                report(mut l.result.errors, l.file, pos, 1121, "Octal literals are not allowed. Use the syntax '0o$digits'.")
+            }
+        }
+        if l.byte(0) == 46 { fraction = true; l.step(); l.digits(10) }
+        if l.byte(0) == 101 || l.byte(0) == 69 {
+            exponent = true
+            l.step()
+            if l.byte(0) == 43 || l.byte(0) == 45 { l.step() }
+            if !std.text.is_ascii_digit(l.byte(0)) { report(mut l.result.errors, l.file, l.pos, 1124, "Digit expected.") }
+            l.digits(10)
+        }
+    }
+    if l.byte(0) == 110 && !leading_zero {
+        if fraction { report(mut l.result.errors, l.file, pos, 1353, "A bigint literal must be an integer.") }
+        else if exponent { report(mut l.result.errors, l.file, pos, 1352, "A bigint literal cannot use exponential notation.") }
+        l.step()
+        return .BigInt
+    }
+    if l.ident(true) && !leading_zero {
+        report(mut l.result.errors, l.file, l.pos, 1351, "An identifier or keyword cannot immediately follow a numeric literal.")
+        l.word()
+    }
+    .Number
+}
+
+priv fn Lexer.quoted(mut l: Lexer) -> TokenKind {
+    let quote = l.byte(0)
+    l.step()
+    while l.pos.offset < l.source.len() {
+        let c = l.byte(0)
+        if c == quote { l.step(); return .String }
+        if l.mode != .JsxTag {
+            if c == 10 || c == 13 { break }
+            if c == 92 {
+                l.step()
+                if l.pos.offset == l.source.len() { break }
+            }
+        }
+        l.step()
+    }
+    report(mut l.result.errors, l.file, l.pos, 1002, "Unterminated string literal.")
+    .String
+}
+
+// Interpolation resumes only after matching *its* brace, not an object literal's.
+priv fn Lexer.template(mut l: Lexer, head: bool) -> TokenKind {
+    l.step()
+    while l.pos.offset < l.source.len() {
+        let b = l.byte(0)
+        if b == 96 {
+            l.step()
+            return if head { .Template } else { .TemplateTail }
+        }
+        if b == 36 && l.byte(1) == 123 {
+            l.step()
+            l.step()
+            l.resume.push(Resume { depth: l.braces, mode: .Template })
+            return if head { .TemplateHead } else { .TemplateMiddle }
+        }
+        if b == 92 {
+            l.step()
+            if l.pos.offset == l.source.len() { break }
+        }
+        l.step()
+    }
+    report(mut l.result.errors, l.file, l.pos, 1160, "Unterminated template literal.")
+    if head { .Template } else { .TemplateTail }
+}
+
+priv fn Lexer.expression_start(l: Lexer) -> bool {
+    if l.result.tokens.is_empty() { return true }
+    let prev = l.result.tokens[l.result.tokens.len() - 1]
+    if prev.kind is .TemplateHead | .TemplateMiddle { return true }
+    if prev.text == ")" {
+        let i = l.result.tokens.len()
+        let depth = 0u64
+        while i > 0 {
+            i = i - 1
+            if l.result.tokens[i].text == ")" { depth = depth + 1 }
+            else if l.result.tokens[i].text == "(" {
+                depth = depth - 1
+                if depth == 0 && i > 0 {
+                    return match l.result.tokens[i - 1].text {
+                        "if" | "while" | "for" | "with" => true,
+                        _ => false,
+                    }
+                }
+            }
+        }
+        return false
+    }
+    match prev.text {
+        "(" | "[" | "{" | "," | ";" | ":" | "?" | "return" | "throw" | "case" | "delete" |
+        "void" | "typeof" | "in" | "of" | "yield" | "await" | "default" | "else" => true,
+        "++" | "--" | "." | "?." => false,
+        _ => prev.kind == .Operator,
+    }
+}
+
+priv fn Lexer.regex(mut l: Lexer) -> TokenKind {
+    let start = l.pos
+    l.step()
+    let in_set = false
+    while l.pos.offset < l.source.len() && !l.line_break() {
+        let b = l.byte(0)
+        l.step()
+        if b == 92 {
+            if l.pos.offset < l.source.len() && !l.line_break() { l.step() }
+        } else if b == 91 { in_set = true }
+        else if b == 93 { in_set = false }
+        else if b == 47 && !in_set { l.word(); return .Regex }
+    }
+    report(mut l.result.errors, l.file, start, 1161, "Unterminated regular expression literal.")
+    .Regex
+}
+
+priv fn Lexer.operator_width(l: Lexer) -> u64 {
+    let c = l.byte(0)
+    let n = l.byte(1)
+    if c == 62 && l.at(">>>=") { return 4 }
+    if c == n && (c == 62 || c == 60 || c == 38 || c == 124 || c == 63 || c == 42) {
+        if l.byte(2) == 61 || (c == 62 && l.byte(2) == 62) { return 3 }
+        return 2
+    }
+    if c == 46 && l.at("...") { return 3 }
+    if n == 61 {
+        if (c == 61 || c == 33) && l.byte(2) == 61 { return 3 }
+        if c == 61 || c == 33 || c == 60 || c == 62 || c == 43 || c == 45 ||
+            c == 42 || c == 47 || c == 37 || c == 124 || c == 38 || c == 94 { return 2 }
+    }
+    if (c == 61 && n == 62) || (c == n && (c == 43 || c == 45)) ||
+        (c == 63 && n == 46 && !std.text.is_ascii_digit(l.byte(2))) { return 2 }
+    1
+}
+
+priv fn Lexer.opens_element(l: Lexer) -> bool {
+    if !l.tsx { return false }
+    if l.mode == .JsxText { return true }
+    if l.mode != .Normal || !l.expression_start() { return false }
+    let n = l.byte(1)
+    if n == 62 { return true }
+    if !(std.text.is_ascii_alpha(n) || n == 95 || n == 36 || n >= 128) { return false }
+    // A trailing comma or constraint disambiguates a generic arrow in TSX.
+    let i = l.pos.offset + 1
+    while i < l.source.len() {
+        let b = l.source.byte(i)
+        if !std.text.is_ascii_alpha(b) && !std.text.is_ascii_digit(b) && b != 95 && b != 36 { break }
+        i = i + 1
+    }
+    let tail: view str = l.source[i..l.source.len()]
+    !tail.starts_with(",") && !tail.starts_with(" extends ") && !tail.starts_with(" = ")
+}
+
+priv fn Lexer.next_kind(mut l: Lexer) -> TokenKind {
+    let b = l.byte(0)
+    if l.mode == .JsxText && b != 60 && b != 123 {
+        while l.pos.offset < l.source.len() && l.byte(0) != 60 && l.byte(0) != 123 { l.step() }
+        return .JsxText
+    }
+    if b == 60 && l.opens_element() {
+        l.closing = l.byte(1) == 47
+        if !l.closing { l.elements.push(l.mode) }
+        l.mode = .JsxTag
+        l.step()
+        return .Punctuation
+    }
+    if l.mode == .JsxTag && b == 62 {
+        let self_closed = l.pos.offset > 0 && l.source.byte(l.pos.offset - 1) == 47
+        l.mode = if l.closing || self_closed { l.elements.pop() ?? Mode.Normal } else { .JsxText }
+        l.closing = false
+        l.step()
+        return .Punctuation
+    }
+    if b == 123 {
+        if l.mode != .Normal {
+            l.resume.push(Resume { depth: l.braces, mode: l.mode })
+            l.mode = .Normal
+        } else { l.braces = l.braces + 1 }
+    } else if b == 125 {
+        if !l.resume.is_empty() && l.resume[l.resume.len() - 1].depth == l.braces {
+            let frame = l.resume.pop() ?? Resume { depth: 0, mode: .Normal }
+            if frame.mode == .Template { return l.template(false) }
+            l.mode = frame.mode
+        } else if l.braces > 0 { l.braces = l.braces - 1 }
+    }
+    if l.ident(true) {
+        let start = l.pos.offset
+        l.word()
+        if keyword(l.source[start..l.pos.offset]) { return .Keyword }
+        return .Identifier
+    }
+    if b == 35 && l.byte(1) != 0 { l.step(); l.word(); return .PrivateName }
+    if std.text.is_ascii_digit(b) || (b == 46 && std.text.is_ascii_digit(l.byte(1))) { return l.number() }
+    if b == 39 || b == 34 { return l.quoted() }
+    if b == 96 { return l.template(true) }
+    if b == 47 && l.mode == .Normal && l.expression_start() { return l.regex() }
+    if b >= 128 || b < 32 || b == 92 {
+        report(mut l.result.errors, l.file, l.pos, 1127, "Invalid character.")
+    }
+    let width = l.operator_width()
+    for _ in 0..width { l.step() }
+    match b {
+        40 | 41 | 91 | 93 | 123 | 125 | 44 | 59 | 58 | 64 | 46 => .Punctuation,
+        _ => .Operator,
+    }
+}
+
+pub fn scan(file: str, source: str) -> Scan {
+    let l = Lexer { file: file.clone(), source, tsx: file.ends_with(".tsx") }
+    while l.pos.offset < source.len() {
+        if l.mode != .JsxText { l.trivia() }
+        if l.pos.offset == source.len() { break }
+        let pos = l.pos
+        let kind = l.next_kind()
+        let end = l.pos.offset
+        let raw: view str = source[pos.offset..end]
+        let text = raw.to_owned()
+        if kind is .Identifier | .PrivateName && text.contains("\\") { text = decode_escapes(text) }
+        l.result.tokens.push(Token { pos, end, kind, text: move text })
+    }
+    l.result.lines = l.pos.line
+    l.result.tokens.push(Token { kind: .End, text: "", pos: l.pos, end: l.pos.offset })
+    move l.result
+}
+
+priv fn hex_digit(b: u8) -> u32 {
+    if b >= 97 { return (b - 87).to_u32() }
+    if b >= 65 { return (b - 55).to_u32() }
+    (b - 48).to_u32()
+}
+
+// Semantic names and string values use cooked escapes. Source spans still
+// refer to raw input, including a multi-byte or escaped identifier.
+fn decode_escapes(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        i = i + 1
+        if b != 92 || i == s.len() { out.push_byte(b); continue }
+        let esc = s.byte(i)
+        i = i + 1
+        if esc == 117 || esc == 120 {
+            let braced = esc == 117 && i < s.len() && s.byte(i) == 123
+            if braced { i = i + 1 }
+            let start = i
+            let width = if braced { 6u64 } else if esc == 117 { 4u64 } else { 2u64 }
+            let cp = 0u32
+            while i < s.len() && i - start < width && std.text.is_ascii_hexdigit(s.byte(i)) {
+                cp = cp * 16 + hex_digit(s.byte(i))
+                i = i + 1
+            }
+            if braced && i < s.len() && s.byte(i) == 125 { i = i + 1 }
+            if std.text.Char.check(cp) is .Some(valid) { out.push_str(std.text.from_scalar(valid)) }
+            else { out.push_str("�") }
+        } else if esc == 13 || esc == 10 {
+            if esc == 13 && i < s.len() && s.byte(i) == 10 { i = i + 1 }
+        } else {
+            let value: u8 = match esc {
+                110 => 10, 114 => 13, 116 => 9, 118 => 11, 102 => 12, 98 => 8, 48 => 0, _ => esc,
+            }
+            out.push_byte(value)
+        }
+    }
+    out.to_str() ?? s.clone()
+}

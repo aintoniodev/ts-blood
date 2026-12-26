@@ -1,0 +1,272 @@
+namespace tsblood
+
+// Structural assignability, deliberately recomputed for each relation. The
+// active stack in the type resolver bounds recursive declarations, not a cache.
+pub fn assignable(source: Ty, target: Ty, strict: bool) -> bool {
+    if source.kind == .Never || target.kind is .Any | .Unknown { return true }
+    if target.kind == .Never { return false }
+    if source.kind == .Any { return true }
+    if !strict && source.is_nullish() { return true }
+    if source.kind == .Undefined && target.kind == .Void { return true }
+    if source.kind == .Union {
+        for part in source.parts { if !assignable(part, target, strict) { return false } }
+        return true
+    }
+    if target.kind == .Union {
+        for part in target.parts { if assignable(source, part, strict) { return true } }
+        return false
+    }
+    if target.kind == .Intersection {
+        for part in target.parts { if !assignable(source, part, strict) { return false } }
+        return true
+    }
+    if source.kind == .Intersection {
+        for part in source.parts { if assignable(part, target, strict) { return true } }
+    }
+    if source.kind == .Variable {
+        if target.kind == .Variable && source.name == target.name { return true }
+        return !source.parts.is_empty() && assignable(source.parts[0], target, strict)
+    }
+    if target.kind == .Variable { return false }
+    if source.kind == .Deferred || target.kind == .Deferred {
+        if source.target.is_some() && source.target == target.target { return true }
+        if target.kind == .Deferred { return source.kind == .Object && source.name == target.name }
+        return source.name == target.name
+    }
+    if source.kind == .Unknown { return false }
+    if target.kind == .Object {
+        if source.is_nullish() { return false }
+        if target.name == "object" && source.primitive() { return false }
+        return structural(source, target, strict)
+    }
+    if target.kind == .Array {
+        if source.readonly && !target.readonly { return false }
+        if source.kind == .Tuple {
+            for part in source.parts { if !assignable(part, target.parts[0], strict) { return false } }
+            return true
+        }
+        return source.kind == .Array && assignable(source.parts[0], target.parts[0], strict)
+    }
+    if target.kind == .Tuple {
+        if source.kind != .Tuple || (source.readonly && !target.readonly) { return false }
+        let count = target.parts.len()
+        let required = if target.fields.is_empty() { count } else { target.min_args() }
+        if source.parts.len() < required || (source.parts.len() > count && !target.variadic()) { return false }
+        for i in 0..source.parts.len() {
+            if target.variadic() && i + 1 >= count {
+                if !assignable(source.parts[i], target.parts[count - 1].element(), strict) { return false }
+            } else if !assignable(source.parts[i], target.parts[i], strict) { return false }
+        }
+        return true
+    }
+    if target.kind == .Function {
+        if source.kind != .Function || (source.min_args() > target.fields.len() && !target.variadic()) { return false }
+        for i in 0..std.num.min(source.fields.len(), target.fields.len()) {
+            if source.fields[i].flags.rest || target.fields[i].flags.rest {
+                let from = source.parameter(i)
+                let to = target.parameter(i)
+                if !assignable(to, from, strict) && (strict || !assignable(from, to, strict)) { return false }
+            } else {
+                let from = source.fields[i].ty
+                let to = target.fields[i].ty
+                if !assignable(to, from, strict) && (strict || !assignable(from, to, strict)) { return false }
+            }
+        }
+        return target.parts.is_empty() || target.parts[0].kind == .Void || source.parts.is_empty() ||
+            assignable(source.parts[0], target.parts[0], strict)
+    }
+    if target.kind == .Promise {
+        return source.kind == .Promise && assignable(source.parts[0], target.parts[0], strict)
+    }
+    if target.kind == .Enum {
+        if source.kind == .Enum { return source.target == target.target }
+        if source.kind == .Number && target.base() == .Number { return true }
+        if source.kind == .NumberLiteral {
+            for member in target.parts { if member.same(source) { return true } }
+        }
+        return false
+    }
+    if source.kind == .Enum && source.parts.len() == 1 && target.is_literal() {
+        return assignable(source.parts[0], target, strict)
+    }
+    if target.kind is .Class | .Module { return target.kind == source.kind && target.target == source.target }
+    if target.is_literal() { return source.kind == target.kind && source.name == target.name }
+    source.base() == target.kind
+}
+
+fn structural(source: Ty, target: Ty, strict: bool) -> bool {
+    for want in target.fields {
+        if want.index {
+            if source.index_type(want.name == "number") is .Some(idx) {
+                if !assignable(idx.ty, want.ty, strict) { return false }
+            }
+            for have in source.fields {
+                if have.index || (want.name == "number" && !numeric_key(have.name)) { continue }
+                if !assignable(have.ty, want.ty, strict) { return false }
+            }
+            continue
+        }
+        if source.field(want.name) is .Some(have) {
+            if have.flags.optional && !want.flags.optional { return false }
+            if (have.flags.visibility != .Public || want.flags.visibility != .Public) && have.owner != want.owner { return false }
+            if !assignable(have.ty, want.ty, strict) {
+                if !want.flags.optional || !assignable(have.ty, either(want.ty.clone(), ty(.Undefined)), strict) { return false }
+            }
+        } else if !want.flags.optional {
+            if want.name == "length" && source.kind is .Array | .Tuple | .String | .StringLiteral && want.ty.kind == .Number { continue }
+            return false
+        }
+    }
+    true
+}
+
+fn numeric_key(key: str) -> bool {
+    if key.is_empty() { return false }
+    for i in 0..key.len() { if !std.text.is_ascii_digit(key.byte(i)) { return false } }
+    true
+}
+
+fn Ty.property(t: Ty, name: str, strict: bool) -> Option<Ty> {
+    if t.kind == .Any { return .Some(any_type()) }
+    if t.kind == .Variable && !t.parts.is_empty() { return t.parts[0].property(name, strict) }
+    if t.kind == .Union {
+        let combined = ty(.Union)
+        for part in t.parts {
+            if part.is_nullish() && !strict { continue }
+            let .Some(prop) = part.property(name, strict) else { return .None }
+            combined.include(move prop)
+        }
+        return .Some(collapse(move combined))
+    }
+    if t.field(name) is .Some(f) {
+        if strict && f.flags.optional { return .Some(either(f.ty.clone(), ty(.Undefined))) }
+        return .Some(f.ty.clone())
+    }
+    if name == "length" && (t.kind is .Array | .Tuple || t.base() == .String) { return .Some(ty(.Number)) }
+    if numeric_key(name) {
+        if t.kind == .Tuple {
+            let i = std.num.parse_u64(name) ?? t.parts.len()
+            if i < t.parts.len() { return .Some(t.parts[i].clone()) }
+            return .None
+        }
+        if t.kind == .Array || t.base() == .String { return .Some(t.element()) }
+    }
+    if t.index_type(numeric_key(name)) is .Some(idx) { return .Some(idx.ty.clone()) }
+    .None
+}
+
+fn Ty.keys(t: Ty) -> Ty {
+    if t.kind == .Variable && !t.parts.is_empty() { return t.parts[0].keys() }
+    let result = ty(.Union)
+    if t.kind == .Any {
+        result.include(ty(.String))
+        result.include(ty(.Number))
+        result.include(ty(.Symbol))
+    } else if t.kind == .Union && !t.parts.is_empty() {
+        for f in t.parts[0].fields {
+            if t.property(f.name, true).is_some() { result.include(string_literal(f.name)) }
+        }
+    } else {
+        for f in t.fields {
+            if f.flags.visibility != .Public { continue }
+            if f.index {
+                if f.name == "string" { result.include(ty(.String)) }
+                result.include(ty(.Number))
+            } else { result.include(string_literal(f.name)) }
+        }
+        if t.kind is .Tuple | .Array {
+            result.include(ty(.Number))
+            result.include(string_literal("length"))
+        }
+    }
+    collapse(move result)
+}
+
+fn Ty.indexed(t: Ty, key: Ty, strict: bool) -> Option<Ty> {
+    if key.kind == .Never { return .Some(ty(.Never)) }
+    if key.kind == .Union {
+        let combined = ty(.Union)
+        for k in key.parts {
+            let .Some(prop) = t.indexed(k, strict) else { return .None }
+            combined.include(move prop)
+        }
+        return .Some(collapse(move combined))
+    }
+    if key.is_literal() { return t.property(key.name, strict) }
+    if key.kind == .Number && (t.kind is .Array | .Tuple || t.base() == .String) { return .Some(t.element()) }
+    if t.kind == .Any || key.kind == .Any || t.kind == .Variable || key.kind == .Variable { return .Some(any_type()) }
+    if t.index_type(key.kind == .Number) is .Some(f) { return .Some(f.ty.clone()) }
+    .None
+}
+
+fn Ty.contains_key(t: Ty, name: str) -> bool {
+    if t.kind == .Union {
+        for item in t.parts { if item.contains_key(name) { return true } }
+        return false
+    }
+    t.kind is .String | .Any || (t.kind == .Number && numeric_key(name)) || (t.is_literal() && t.name == name)
+}
+
+fn compatible_tag(candidate: Ty, literal: Ty) -> bool {
+    for f in candidate.fields {
+        if !f.ty.is_literal() { continue }
+        if literal.field(f.name) is .Some(actual) && actual.ty.is_literal() && !actual.ty.same(f.ty) { return false }
+    }
+    true
+}
+
+fn recognizes_literal(target: Ty, literal: Ty, name: str) -> bool {
+    if target.kind != .Union { return target.recognizes(name) }
+    let has_variant = false
+    for part in target.parts {
+        if compatible_tag(part, literal) {
+            has_variant = true
+            if part.recognizes(name) { return true }
+        }
+    }
+    !has_variant && target.recognizes(name)
+}
+
+fn Ty.recursive(t: Ty) -> bool {
+    if t.kind == .Deferred { return true }
+    for part in t.parts { if part.recursive() { return true } }
+    for field in t.fields { if field.ty.recursive() { return true } }
+    false
+}
+
+// Unfold a recursive reference only along the finite source value being
+// compared. In particular a recursive binary tree must not expand both
+// branches speculatively at every level.
+fn Checker.recursive_relation(mut c: Checker, p: Program, source: Ty, target: Ty, at: Node, depth: u64) -> bool {
+    if assignable(source, target, c.strict) { return true }
+    if depth >= 64 { return false }
+    if source.kind == .Union {
+        for item in source.parts {
+            if !c.recursive_relation(p, item, target, at, depth + 1) { return false }
+        }
+        return true
+    }
+    if target.kind == .Union {
+        for item in target.parts {
+            if c.recursive_relation(p, source, item, at, depth + 1) { return true }
+        }
+        return false
+    }
+    if target.kind == .Deferred && target.target.is_some() {
+        let expanded = c.demand(p, target.clone(), at)
+        if expanded.kind == .Deferred { return false }
+        return c.recursive_relation(p, source, expanded, at, depth + 1)
+    }
+    if target.kind == .Array && source.kind == .Array {
+        return c.recursive_relation(p, source.parts[0], target.parts[0], at, depth + 1)
+    }
+    if target.kind == .Object && source.kind == .Object {
+        for required in target.fields {
+            if source.field(required.name) is .Some(given) {
+                if !c.recursive_relation(p, given.ty, required.ty, at, depth + 1) { return false }
+            } else if !required.flags.optional { return false }
+        }
+        return true
+    }
+    false
+}

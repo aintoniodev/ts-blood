@@ -1,0 +1,15 @@
+{
+  "name": "ts-blood-tools",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "parity": "node bench/verify_parity.mjs",
+    "emit": "node bench/verify_emit.mjs",
+    "corpus": "node bench/generate_corpus.mjs",
+    "bench": "node bench/run.mjs"
+  },
+  "devDependencies": {
+    "tsrs": "7.1.0",
+    "typescript": "7.1.2"
+  }
+}

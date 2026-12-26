@@ -1,0 +1,246 @@
+namespace tsblood
+
+fn Checker.bind_pattern(mut c: Checker, p: Program, decl: Node, value: Ty) {
+    for pattern in decl.children {
+        if !(pattern.kind is .ObjectBinding | .ArrayBinding) { continue }
+        for i in 0..pattern.children.len() {
+            let item = pattern.children[i]
+            if item.kind == .Empty { continue }
+            let name = if pattern.kind == .ArrayBinding { "$i" } else { item.text.clone() }
+            let prop = if item.flags.rest { value.clone() } else if value.property(name, c.strict) is .Some(field) { move field }
+            else {
+                c.no_property(p, item, value, name)
+                any_type()
+            }
+            if item.child(.Initializer) is .Some(init) {
+                prop = either(prop.without_undefined(), c.expression(p, init.children[0]))
+            }
+            if item.child(.BindingElement) is .Some(alias) {
+                c.bind_pattern(p, alias, prop)
+                c.remember(p, alias, move prop)
+            } else { c.remember(p, item, move prop) }
+        }
+    }
+}
+
+fn Checker.variable(mut c: Checker, p: Program, n: Node) {
+    let annotated = n.has(.Annotation)
+    let target = c.annotation(p, n)
+    if n.child(.Initializer) is .Some(init) {
+        let value = c.contextual(p, init.children[0], target)
+        if annotated {
+            c.compare(p, n, value, target, 2322)
+            if target.kind == .Union && value.kind != .Any && assignable(value, target, c.strict) {
+                if p.bindings.lookup(n.scope_id, n.text) is .Some(key) {
+                    let chosen = initial_flow_type(target, value, c.strict)
+                    if chosen.kind != .Never { c.facts.push(Fact { key, value: move chosen }) }
+                }
+            }
+        } else {
+            if !n.flags.constant { value = value.widen() }
+            value.fresh = false
+            target = move value
+        }
+    } else if n.flags.constant && !n.flags.ambient && !p.files[p.file_of(n)].declaration {
+        c.error(p, n, 1155, "'const' declarations must be initialized.")
+    }
+    c.bind_pattern(p, n, target)
+    // Ambient variables have no runtime state to track. Their annotations
+    // are checked above; subsequent reads resolve the declaration by site.
+    if !n.flags.ambient && !p.files[p.file_of(n)].declaration { c.remember(p, n, move target) }
+}
+
+fn Checker.check_statement(mut c: Checker, p: Program, n: Node) {
+    match n.kind {
+        .Block | .SourceFile | .Namespace | .Try | .Finally => {
+            let locals = c.locals.len()
+            let facts = c.facts.len()
+            for item in n.children { c.check_statement(p, item) }
+            c.locals.truncate(locals)
+            c.facts.truncate(facts)
+        },
+        .Catch => {
+            let saved = c.locals.len()
+            for item in n.children {
+                if item.kind == .Parameter {
+                    let t = if item.has(.Annotation) { c.annotation(p, item) } else if c.strict { ty(.Unknown) } else { any_type() }
+                    c.remember(p, item, move t)
+                } else { c.check_statement(p, item) }
+            }
+            c.locals.truncate(saved)
+        },
+        .Import | .Export => c.imports(p, n),
+        .VariableList => { for item in n.children { c.variable(p, item) } },
+        .ExpressionStatement | .Throw => { if !n.children.is_empty() { c.evaluate(p, n.children[0]) } },
+        .Function => {
+            let sig = c.check_function(p, n, any_type())
+            c.remember(p, n, move sig)
+        },
+        .Class | .Interface | .Alias => c.check_declaration(p, n),
+        .Return => {
+            if n.children.is_empty() { c.return_value(p, n, n) }
+            else { c.return_value(p, n, n.children[0]) }
+        },
+        .If => c.branch(p, n),
+        .For | .ForIn | .ForOf | .While | .DoWhile => c.check_loop(p, n),
+        .Switch => c.check_switch(p, n),
+        .Label => c.check_statement(p, n.children[0]),
+        .Enum => {
+            for item in n.children {
+                if item.child(.Initializer) is .Some(init) && init.children[0].kind != .Identifier { c.evaluate(p, init.children[0]) }
+            }
+        },
+        _ => {},
+    }
+}
+
+fn Checker.branch(mut c: Checker, p: Program, n: Node) {
+    let condition = n.children[0]
+    c.evaluate(p, condition)
+    let saved = c.facts.len()
+    c.narrow(p, condition, true)
+    c.check_statement(p, n.children[1])
+    c.facts.truncate(saved)
+    if n.children.len() == 3 {
+        c.narrow(p, condition, false)
+        c.check_statement(p, n.children[2])
+        c.facts.truncate(saved)
+    }
+    if always_exits(n.children[1]) { c.narrow(p, condition, false) }
+    else if n.children.len() == 3 && always_exits(n.children[2]) { c.narrow(p, condition, true) }
+}
+
+fn Checker.check_switch(mut c: Checker, p: Program, n: Node) {
+    let subject = n.children[0]
+    c.evaluate(p, subject)
+    let saved = c.facts.len()
+    for i in 1..n.children.len() {
+        let clause = n.children[i]
+        let before = c.facts.len()
+        if clause.text != "default" {
+            c.evaluate(p, clause.children[0])
+            c.equality_guard(p, subject, clause.children[0], true, "===")
+        }
+        let body = clause.children[clause.children.len() - 1]
+        c.check_statement(p, body)
+        c.facts.truncate(before)
+        if clause.text != "default" && always_exits(body) { c.equality_guard(p, subject, clause.children[0], false, "===") }
+    }
+    c.facts.truncate(saved)
+}
+
+fn Checker.check_loop(mut c: Checker, p: Program, n: Node) {
+    let saved = c.facts.len()
+    let locals = c.locals.len()
+    let first = n.children[0]
+    if n.kind is .ForIn | .ForOf {
+        let collection = c.expression(p, n.children[1])
+        let item = if n.kind == .ForIn { ty(.String) } else { collection.element() }
+        if first.kind == .VariableList {
+            for decl in first.children { c.bind_pattern(p, decl, item); c.remember(p, decl, item.clone()) }
+        } else { c.evaluate(p, first) }
+        c.check_statement(p, n.children[2])
+    } else if n.kind == .For {
+        if first.kind == .VariableList { c.check_statement(p, first) } else { c.evaluate(p, first) }
+        c.evaluate(p, n.children[1])
+        c.narrow(p, n.children[1], true)
+        c.check_statement(p, n.children[3])
+        c.evaluate(p, n.children[2])
+    } else if n.kind == .While {
+        c.evaluate(p, first)
+        c.narrow(p, first, true)
+        c.check_statement(p, n.children[1])
+    } else {
+        c.check_statement(p, first)
+        c.evaluate(p, n.children[1])
+    }
+    c.locals.truncate(locals)
+    c.facts.truncate(saved)
+}
+
+fn writes_property(n: Node, name: str) -> bool {
+    if n.kind == .Binary && n.text == "=" && n.children[0].kind == .Member &&
+        n.children[0].text == name && n.children[0].children[0].kind == .This { return true }
+    for item in n.children { if writes_property(item, name) { return true } }
+    false
+}
+
+fn Checker.check_declaration(mut c: Checker, p: Program, n: Node) {
+    let saved = c.substitutions.len()
+    c.type_params(p, n, [], n, false)
+    let key = p.bindings.lookup(n.scope_id, n.text)
+    let resolving = c.resolving.len()
+    if resolving == 0 { c.expansion_start = c.type_count }
+    if key is .Some(sym) { c.resolving.push(sym) }
+    if n.kind == .Alias {
+        let _ = c.annotation(p, n)
+    } else {
+        let instance = Ty { kind: .Object, name: n.text.clone(), target: key }
+        c.fill_object(p, n, mut instance, false)
+        c.check_heritage(p, n, instance)
+        if n.kind == .Class {
+            c.receivers.push(instance.clone())
+            for member in n.children {
+                if member.kind == .Implements {
+                    let contract = c.type_of(p, member)
+                    if !assignable(instance, contract, c.strict) {
+                        c.error(p, n, 2420, "Class '${n.text}' incorrectly implements interface '${contract.display()}'.")
+                    }
+                } else if member.kind == .Property {
+                    if member.child(.Initializer) is .Some(init) {
+                        let annotation = c.annotation(p, member)
+                        let actual = c.contextual(p, init.children[0], annotation)
+                        c.compare(p, member, actual, annotation, 2322)
+                    } else if c.strict && !member.flags.optional && !member.flags.definite && !member.flags.ambient && !member.flags.is_static &&
+                        !member.flags.is_abstract && !n.flags.ambient && !p.files[p.file_of(n)].declaration &&
+                        member.has(.Annotation) && !writes_property(n, member.text) {
+                        let field_type = c.annotation(p, member)
+                        if !assignable(ty(.Undefined), field_type, true) {
+                            c.error(p, member, 2564, "Property '${member.text}' has no initializer and is not definitely assigned in the constructor.")
+                        }
+                    }
+                } else if member.kind is .Method | .Constructor {
+                    if member.flags.is_static {
+                        let receiver = Ty { kind: .Object, name: "typeof ${n.text}", target: key }
+                        c.fill_object(p, n, mut receiver, true)
+                        c.receivers.push(move receiver)
+                    }
+                    let _ = c.check_function(p, member, any_type())
+                    if member.flags.is_static { c.receivers.truncate(c.receivers.len() - 1) }
+                } else if member.kind == .Block { c.check_statement(p, member) }
+            }
+            c.receivers.truncate(c.receivers.len() - 1)
+        }
+    }
+    c.resolving.truncate(resolving)
+    c.substitutions.truncate(saved)
+}
+
+fn initial_flow_type(declared: Ty, initializer: Ty, strict: bool) -> Ty {
+    let result = ty(.Union)
+    for part in declared.parts {
+        if assignable(initializer, part, strict) || assignable(part, initializer, strict) {
+            result.include(part.clone())
+        }
+    }
+    collapse(move result)
+}
+
+fn Checker.check_heritage(mut c: Checker, p: Program, decl: Node, instance: Ty) {
+    for base in decl.children {
+        if base.kind != .Heritage { continue }
+        let parent = c.type_of(p, base)
+        if assignable(instance, parent, c.strict) { continue }
+        if decl.kind == .Interface {
+            c.error(p, decl, 2430, "Interface '${decl.text}' incorrectly extends interface '${parent.display()}'.")
+        } else {
+            for member in decl.children {
+                if !(member.kind is .Property | .Method) { continue }
+                if parent.field(member.text) is .Some(inherited) && instance.field(member.text) is .Some(current) &&
+                    !assignable(current.ty, inherited.ty, c.strict) {
+                    c.error(p, member, 2416, "Property '${member.text}' in type '${decl.text}' is not assignable to the same property in base type '${parent.display()}'.")
+                }
+            }
+        }
+    }
+}

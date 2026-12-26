@@ -1,0 +1,330 @@
+namespace tsblood
+
+// One cursor per file. Every list checks progress, including on malformed input.
+// The EOF sentinel is never advanced, so lookahead is bounded during recovery.
+struct Parser {
+    file: str,
+    tokens: Vec<Token>,
+    source: str,
+    split_end: u64 = 0,
+    index: u64 = 0,
+    errors: Vec<Diagnostic> = [],
+    edits: Vec<Edit> = [],
+    is_module: bool = false,
+    tsx: bool = false,
+    no_in: bool = false,
+    depth: u64 = 0,
+}
+
+fn Parser.look(p: Parser, ahead: u64) -> view Token {
+    p.tokens[std.num.min(p.index + ahead, p.tokens.len() - 1)]
+}
+
+fn Parser.pos(p: Parser) -> Position { p.tokens[p.index].pos }
+fn Parser.end(p: Parser) -> u64 {
+    if p.index == 0 { return 0 }
+    std.num.max(p.tokens[p.index - 1].end, p.split_end)
+}
+fn Parser.eof(p: Parser) -> bool { p.tokens[p.index].kind == .End }
+fn Parser.at(p: Parser, s: str) -> bool { p.tokens[p.index].text == s }
+fn Parser.next_is(p: Parser, s: str) -> bool { p.look(1).text == s }
+fn Parser.is_name(p: Parser) -> bool { p.tokens[p.index].kind is .Identifier | .PrivateName | .Keyword }
+fn Parser.line_before(p: Parser) -> bool { p.index > 0 && p.tokens[p.index - 1].pos.line < p.pos().line }
+
+fn Parser.bump(mut p: Parser) {
+    if !p.eof() { p.index = p.index + 1 }
+}
+
+fn Parser.take(mut p: Parser, s: str) -> bool {
+    if !p.at(s) { return false }
+    p.bump()
+    true
+}
+
+fn Parser.word(mut p: Parser) -> str {
+    let s = p.tokens[p.index].text.clone()
+    p.bump()
+    move s
+}
+
+fn Parser.error(mut p: Parser, code: u64, move message: str) {
+    let here = p.pos()
+    if !p.errors.is_empty() && p.errors[p.errors.len() - 1].pos.offset == here.offset { return }
+    report(mut p.errors, p.file, here, code, move message)
+}
+
+fn Parser.expect(mut p: Parser, s: str) {
+    if !p.take(s) { p.error(1005, "'$s' expected.") }
+}
+
+fn Parser.progress(mut p: Parser, before: u64) {
+    if p.index == before && !p.eof() {
+        p.error(1128, "Declaration or statement expected.")
+        p.bump()
+    }
+}
+
+fn Parser.semi(mut p: Parser) {
+    if p.take(";") || p.at("}") || p.eof() || p.line_before() { return }
+    p.error(1005, "';' expected.")
+}
+
+fn Parser.start(p: Parser, kind: Kind) -> Node { Node { kind, pos: p.pos() } }
+
+fn Parser.leaf(mut p: Parser, kind: Kind) -> Node {
+    let pos = p.pos()
+    let text = p.word()
+    Node { kind, pos, end: p.end(), text: move text }
+}
+
+fn Parser.name(mut p: Parser, kind: Kind) -> Node {
+    if p.is_name() || p.look(0).kind is .String | .Number {
+        let n = p.leaf(kind)
+        n.text = unquote(n.text)
+        return move n
+    }
+    p.error(1003, "Identifier expected.")
+    p.start(kind)
+}
+
+fn Parser.finish(p: Parser, move n: Node) -> Node {
+    n.end = p.end()
+    move n
+}
+
+fn Parser.erase(mut p: Parser, start: u64) {
+    let end = p.end()
+    if end > start { p.edits.push(Edit { start, end }) }
+}
+
+fn Parser.skip_type_token(mut p: Parser) {
+    let start = p.pos().offset
+    p.bump()
+    p.erase(start)
+}
+
+// In a type argument list >>, >>> and >= close the current list one '>' at
+// a time. Elsewhere they remain shift/comparison operators.
+fn Parser.angle_end(p: Parser) -> bool { p.tokens[p.index].text.starts_with(">") }
+
+fn Parser.close_angle(mut p: Parser) {
+    if !p.angle_end() || p.at(">") { p.expect(">"); return }
+    let i = p.index
+    let s = p.tokens[i].text.clone()
+    p.tokens[i].text = copy_range(s, 1, s.len())
+    p.tokens[i].pos.column = p.tokens[i].pos.column + 1
+    p.tokens[i].pos.offset = p.tokens[i].pos.offset + 1
+    p.split_end = p.tokens[i].pos.offset
+}
+
+fn Parser.after_balanced(p: Parser, at: u64, open: str, close: str) -> u64 {
+    let depth = 0u64
+    for i in at..p.tokens.len() {
+        let tok = p.tokens[i]
+        if tok.text == open { depth = depth + 1 }
+        else if tok.text == close {
+            if depth <= 1 { return std.num.min(i + 1, p.tokens.len() - 1) }
+            depth = depth - 1
+        }
+    }
+    p.tokens.len() - 1
+}
+
+fn wrap( kind: Kind, move inner: Node) -> Node {
+    let n = Node { kind, pos: inner.pos, end: inner.end }
+    n.add(move inner)
+    move n
+}
+
+fn Parser.too_deep(mut p: Parser) -> Node {
+    p.error(2321, "Excessive nesting in source file.")
+    p.index = p.tokens.len() - 1
+    p.start(.Missing)
+}
+
+fn Parser.block(mut p: Parser) -> Node {
+    let block = p.start(.Block)
+    p.expect("{")
+    p.statements(mut block, false)
+    p.expect("}")
+    p.finish(move block)
+}
+
+fn Parser.statements(mut p: Parser, mut owner: Node, cases: bool) {
+    while !p.eof() && (owner.kind == .SourceFile || !p.at("}")) {
+        if cases && (p.at("case") || p.at("default")) { break }
+        let before = p.index
+        owner.add(p.statement())
+        p.progress(before)
+    }
+}
+
+fn Parser.statement(mut p: Parser) -> Node {
+    if p.depth >= 128 { return p.too_deep() }
+    p.depth = p.depth + 1
+    let n = p.statement_inner()
+    p.depth = p.depth - 1
+    move n
+}
+
+fn Parser.statement_inner(mut p: Parser) -> Node {
+    if p.at(";") { return p.leaf(.Empty) }
+    if p.at("{") { return p.block() }
+    if p.at("import") && !p.next_is("(") && !p.next_is(".") { return p.import_decl() }
+    if p.at("if") || p.at("while") || p.at("do") || p.at("switch") || p.at("for") || p.at("try") {
+        return p.control()
+    }
+    if p.at("return") || p.at("throw") || p.at("break") || p.at("continue") || p.at("debugger") {
+        let kind: Kind = match p.look(0).text {
+            "return" => .Return, "throw" => .Throw, "break" => .Break, "continue" => .Continue, _ => .Debugger,
+        }
+        let n = p.leaf(kind)
+        if !p.at(";") && !p.at("}") && !p.eof() && !p.line_before() {
+            n.add(p.expr(1))
+        }
+        p.semi()
+        return p.finish(move n)
+    }
+    if p.is_name() && p.next_is(":") {
+        let n = p.leaf(.Label)
+        p.bump()
+        n.add(p.statement())
+        return p.finish(move n)
+    }
+    let start = p.pos()
+    let flags = Modifiers {}
+    if p.take("export") {
+        if p.depth == 1 { p.is_module = true }
+        if p.depth > 1 { p.erase(start.offset) }
+        flags.exported = true
+        flags.is_default = p.take("default")
+        if !flags.is_default && (p.at("{") || p.at("*") || (p.at("type") && (p.next_is("{") || p.next_is("*")))) {
+            return p.export_list(start)
+        }
+    }
+    if p.at("declare") && p.look(1).kind is .Keyword | .Identifier { flags.ambient = true; p.bump() }
+    if p.at("abstract") && p.next_is("class") { flags.is_abstract = true; p.skip_type_token() }
+    if p.at("async") && p.next_is("function") { flags.is_async = true; p.bump() }
+    if p.at("const") && p.next_is("enum") { flags.constant = true; p.skip_type_token() }
+    let result = if p.at("class") || (p.at("interface") && !p.next_is("=")) { p.class_decl(flags, false) }
+    else if p.at("type") && p.look(1).kind is .Identifier | .Keyword { p.alias_decl(flags) }
+    else if p.at("enum") { p.enum_decl(flags) }
+    else if p.at("function") { p.function_decl(flags, false) }
+    else if p.at("let") || p.at("const") || p.at("var") || (p.at("using") && p.look(1).kind == .Identifier) {
+        let n = p.variable_list(flags)
+        p.semi()
+        p.finish(move n)
+    } else if (p.at("namespace") || p.at("module")) && !p.next_is(".") || (flags.ambient && p.at("global")) {
+        p.namespace_decl(flags)
+    } else {
+        let n = p.start(.ExpressionStatement)
+        n.flags = flags
+        n.add(p.expr(1))
+        p.semi()
+        p.finish(move n)
+    }
+    if result.kind is .Interface | .Alias || result.flags.ambient { p.erase(start.offset) }
+    move result
+}
+
+fn Parser.parens(mut p: Parser) -> Node {
+    p.expect("(")
+    let n = p.expr(1)
+    p.expect(")")
+    move n
+}
+
+fn Parser.control(mut p: Parser) -> Node {
+    if p.at("for") { return p.for_statement() }
+    if p.at("try") {
+        let n = p.leaf(.Try)
+        n.add(p.block())
+        if p.at("catch") {
+            let handler = p.leaf(.Catch)
+            if p.take("(") {
+                let param = p.binding(.Parameter)
+                p.annotation(mut param)
+                handler.add(p.finish(move param))
+                p.expect(")")
+            }
+            handler.add(p.block())
+            n.add(p.finish(move handler))
+        }
+        if p.at("finally") {
+            let tail = p.leaf(.Finally)
+            tail.add(p.block())
+            n.add(p.finish(move tail))
+        } else if !n.has(.Catch) { p.error(1472, "'catch' or 'finally' expected.") }
+        return p.finish(move n)
+    }
+    if p.at("do") {
+        let n = p.leaf(.DoWhile)
+        n.add(p.statement())
+        p.expect("while")
+        n.add(p.parens())
+        if p.at(";") { p.bump() }
+        return p.finish(move n)
+    }
+    let kind: Kind = if p.at("if") { .If } else if p.at("switch") { .Switch } else { .While }
+    let n = p.leaf(kind)
+    n.add(p.parens())
+    if kind == .Switch {
+        p.expect("{")
+        while !p.eof() && !p.at("}") {
+            let before = p.index
+            let clause = p.start(.Case)
+            if p.take("case") { clause.add(p.expr(1)) }
+            else { p.expect("default"); clause.text = "default" }
+            p.expect(":")
+            let body = p.start(.Block)
+            p.statements(mut body, true)
+            clause.add(p.finish(move body))
+            n.add(p.finish(move clause))
+            p.progress(before)
+        }
+        p.expect("}")
+    } else {
+        n.add(p.statement())
+        if kind == .If && p.take("else") { n.add(p.statement()) }
+    }
+    p.finish(move n)
+}
+
+fn Parser.for_statement(mut p: Parser) -> Node {
+    let n = p.leaf(.For)
+    n.flags.is_async = p.take("await")
+    p.expect("(")
+    let old = p.no_in
+    p.no_in = true
+    if p.at("const") || p.at("let") || p.at("var") { n.add(p.variable_list(Modifiers {})) }
+    else if p.at(";") { n.add(p.start(.Empty)) }
+    else { n.add(p.expr(1)) }
+    p.no_in = old
+    if p.at("of") || p.at("in") {
+        n.kind = if p.at("of") { .ForOf } else { .ForIn }
+        p.bump()
+        n.add(p.expr(1))
+    } else {
+        p.expect(";")
+        if p.at(";") { n.add(p.start(.Empty)) } else { n.add(p.expr(1)) }
+        p.expect(";")
+        if p.at(")") { n.add(p.start(.Empty)) } else { n.add(p.expr(1)) }
+    }
+    p.expect(")")
+    n.add(p.statement())
+    p.finish(move n)
+}
+
+pub fn parse(move path: str, move source: str, move scanned: Scan, mut errors: Vec<Diagnostic>) -> SourceFile {
+    let declaration = path.ends_with(".d.ts") || path.ends_with(".d.mts") || path.ends_with(".d.cts")
+    let p = Parser {
+        file: path.clone(), source: move source, tokens: move scanned.tokens, errors: move scanned.errors, tsx: path.ends_with(".tsx"),
+    }
+    let tree = Node { kind: .SourceFile, pos: Position {}, end: p.source.len() }
+    p.statements(mut tree, false)
+    errors.append_move(move p.errors)
+    SourceFile {
+        path: move path, source: move p.source, tree: move tree, edits: move p.edits,
+        lines: scanned.lines, is_module: p.is_module, declaration,
+    }
+}

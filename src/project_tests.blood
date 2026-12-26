@@ -1,0 +1,96 @@
+namespace tsblood
+
+test "JSONC options keep globs, trailing commas, and literal slashes" {
+    let errors: Vec<Diagnostic> = []
+    let config = parse_config("pkg/tsconfig.json", r#"{
+        // an ordinary configuration
+        "compilerOptions": {"strict": false, "noEmit": true, "target":"es2022",
+            "rootDir":"src", "outDir": "dist", "paths": {"@lib/*": ["./src/lib/*",]},},
+        "include":["src/**/*.ts", "src/**/*.tsx"], /* c */ "exclude":["**/*.test.ts"],
+    }"#, mut errors)
+    assert errors.is_empty()
+    assert !config.strict
+    assert config.no_emit
+    assert config.target == "es2022"
+    assert config.root_dir == "pkg/src"
+    assert config.out_dir == "pkg/dist"
+    assert matches_path(config.include, "src/app.ts")
+    assert matches_path(config.include, "src/views/home.tsx")
+    assert !matches_path(config.include, "src/views/home.js")
+    assert matches_path(config.exclude, "src/foo.test.ts")
+    assert alias_capture(config.aliases[0].pattern, "@lib/foo") == .Some("foo")
+}
+
+test "resolver loads aliased imports and reexports outside the include set once, even in cycles" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("app/src")?
+        std.sys.Fs.make_dir_all("app/lib")?
+        std.sys.write_text("app/tsconfig.json", r#"{"include":["src"], "compilerOptions":{"paths":{"@lib/*":["./lib/*"]}}}"#)?
+        std.sys.write_text("app/src/main.ts", r#"import {Thing as Item} from "@lib/index"; export const a: Item = {value: 1};"#)?
+        std.sys.write_text("app/lib/index.ts", r#"export type {Box as Thing} from "./data.js";"#)?
+        std.sys.write_text("app/lib/data.ts", r#"import {a} from "../src/main"; export interface Box {value: number}"#)?
+        std.sys.write_text("app/lib/unused.ts", "bad syntax here")?
+        let errors: Vec<Diagnostic> = []
+        let stats = Stats {}
+        let opt = load_config("app", mut errors)
+        let p = load_program(move opt, mut stats, mut errors)
+        assert errors.is_empty()
+        assert p.files.len() == 3
+        assert p.files[2].dependencies[0].target == 0
+        let key = p.bindings.lookup(p.files[0].tree.scope_id, "Item") ?? SymbolRef { scope_id: 0, index: 0 }
+        let origin = p.bindings.symbol(p.follow(key))
+        assert origin.name == "Box"
+        assert p.decl(origin.sites[0]).kind == .Interface
+    }
+}
+
+test "binder distinguishes shadowed variables, tracks guard exits, merges interfaces" {
+    let errors: Vec<Diagnostic> = []
+    let files: Vec<SourceFile> = [fixture("foo.ts", r#"
+        interface A {a:string}
+        interface A {b:number}
+        const x = 1;
+        function read(x: string | null) { if (x != null) return x; return ""; }
+    "#, mut errors)]
+    let b = bind(mut files, mut errors)
+    assert errors.is_empty()
+    assert b.scopes[0].symbols[0].sites.len() == 2
+    let body = files[0].tree.children[3].children[1]
+    let key = b.lookup(body.scope_id, "x") ?? SymbolRef { scope_id: 0, index: 0 }
+    assert b.symbol(key).sites[0].kind == .Parameter
+    assert b.flow.len() == 3
+    assert b.flow[0].kind == .Branch
+}
+
+test "merged namespace declarations share exported members only" {
+    let errors = codes(r#"
+        namespace Models { export interface Item { id: number } const local = 1; }
+        namespace Models { export interface Item { value: string } }
+        namespace Models {
+            export function name(item: Item): string { return item.value; }
+            export const hidden = local;
+        }
+        const item: Models.Item = { id: 1, value: "a" };
+        const wrong: number = Models.name(item);
+    "#)
+    assert errors.len() == 2
+    assert errors[0] == 2304
+    assert errors[1] == 2322
+}
+
+test "star-reexport cycles terminate without masking later exports" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("a.ts", r#"export * from "./b"; export * from "./leaf";"#)?
+        std.sys.write_text("b.ts", r#"export * from "./a";"#)?
+        std.sys.write_text("leaf.ts", r#"export const answer = 42;"#)?
+        std.sys.write_text("main.ts", r#"import { answer, missing } from "./a"; const n: number = answer;"#)?
+        let errors: Vec<Diagnostic> = []
+        let stats = Stats {}
+        let program = load_program(Options { files: ["main.ts"] }, mut stats, mut errors)
+        check_program(program, mut stats, mut errors)
+        assert program.files.len() == 4
+        assert errors.len() == 1
+        assert errors[0].code == 2305
+        assert errors[0].message.contains("missing")
+    }
+}

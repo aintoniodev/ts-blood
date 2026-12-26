@@ -1,0 +1,115 @@
+namespace tsblood
+
+// Owned, ordered syntax tree. Declaration children are labelled groups (e.g.
+// TypeParameters, Parameters, Annotation, Initializer, Block). Expression
+// children are in evaluation order. No interned names or shared node arena.
+@derive(Copy, Eq)
+pub enum Kind {
+    SourceFile, Missing, Empty, Block, ExpressionStatement,
+    Import, ImportSpecifier, Export, ExportSpecifier, ModuleName,
+    Namespace, Interface, Alias, Class, Enum, EnumMember, Heritage, Implements,
+    Function, Method, Constructor, Parameter, Parameters, Property, IndexSignature,
+    VariableList, Variable, ObjectBinding, ArrayBinding, BindingElement,
+    Return, Throw, If, While, DoWhile, For, ForIn, ForOf, Switch, Case,
+    Try, Catch, Finally, Break, Continue, Label, Debugger,
+    Identifier, This, Super, String, Number, BigInt, Boolean, Null, Regex,
+    Array, Object, Field, Spread, Template, TemplateText,
+    Binary, Unary, Update, Conditional, Call, New, Member, Element, Arrow,
+    Group, AssertType, Satisfies, NonNull, TaggedTemplate, JsxElement, JsxAttribute, JsxText, JsxClose,
+    TypeParameters, TypeParameter, TypeArguments, Annotation, Initializer,
+    Reference, LiteralType, ObjectType, TupleType, TupleElement, ArrayType,
+    FunctionType, ConstructorType, Union, Intersection, KeyOf, IndexedAccess,
+    ConditionalType, MappedType, ReadonlyType, TypeQuery, Infer, Predicate,
+    TemplateType, ImportType, Constraint, DefaultType, Remap,
+}
+
+@derive(Copy, Eq)
+pub enum Visibility { Public, Private, Protected }
+
+@derive(Copy)
+pub struct Modifiers {
+    exported: bool = false,
+    is_default: bool = false,
+    ambient: bool = false,
+    type_only: bool = false,
+    optional: bool = false,
+    readonly: bool = false,
+    remove_optional: bool = false,
+    remove_readonly: bool = false,
+    is_static: bool = false,
+    is_async: bool = false,
+    is_abstract: bool = false,
+    rest: bool = false,
+    constant: bool = false,
+    parameter_property: bool = false,
+    definite: bool = false,
+    getter: bool = false,
+    setter: bool = false,
+    visibility: Visibility = .Public,
+}
+
+pub struct Node {
+    kind: Kind,
+    pos: Position,
+    end: u64 = 0,
+    text: str = "",
+    flags: Modifiers = Modifiers {},
+    children: Vec<Node> = [],
+    scope_id: u64 = 0,
+}
+
+pub fn Node.child(n: Node, kind: Kind) -> Option<view Node> {
+    for i in 0..n.children.len() { if n.children[i].kind == kind { return .Some(n.children[i]) } }
+    .None
+}
+
+pub fn Node.count(n: Node) -> u64 {
+    let count = 1u64
+    for c in n.children { count = count + c.count() }
+    count
+}
+
+pub fn Node.has(n: Node, kind: Kind) -> bool {
+    n.child(kind).is_some()
+}
+
+pub fn Node.add(mut n: Node, move child: Node) {
+    n.children.push(move child)
+}
+
+pub struct Edit {
+    start: u64,
+    end: u64,
+    replacement: str = "",
+}
+
+pub struct SourceFile {
+    path: str,
+    source: str,
+    tree: Node,
+    edits: Vec<Edit>,
+    lines: u64,
+    is_module: bool,
+    declaration: bool,
+    dependencies: Vec<Dependency> = [],
+}
+
+pub struct Dependency {
+    specifier: str,
+    target: u64,
+}
+
+pub fn unquote(text: str) -> str {
+    if text.len() >= 2 && (text.byte(0) == 39 || text.byte(0) == 34 || text.byte(0) == 96) &&
+        text.byte(text.len() - 1) == text.byte(0) {
+        let value = copy_range(text, 1, text.len() - 1)
+        if value.contains("\\") { return decode_escapes(value) }
+        return move value
+    }
+    text.clone()
+}
+
+fn copy_range(s: str, a: u64, b: u64) -> str {
+    let v: view str = s[a..b]
+    v.to_owned()
+}

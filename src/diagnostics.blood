@@ -1,0 +1,47 @@
+namespace tsblood
+
+// Offsets are bytes for slicing; line and UTF-16 column are one-based as in tsc.
+@derive(Copy, Eq)
+pub struct Position {
+    offset: u64 = 0,
+    line: u64 = 1,
+    column: u64 = 1,
+}
+
+pub struct Diagnostic {
+    file: str,
+    pos: Position,
+    code: u64,
+    message: str,
+}
+
+pub fn Diagnostic.format(d: Diagnostic) -> str {
+    let prefix = if d.file.is_empty() { "" } else { "${d.file}(${d.pos.line},${d.pos.column}): " }
+    "${prefix}error TS${d.code}: ${d.message}"
+}
+
+pub fn report(mut errors: Vec<Diagnostic>, file: str, pos: Position, code: u64, move message: str) {
+    errors.push(Diagnostic { file: file.clone(), pos, code, message: move message })
+}
+
+fn sort_diagnostics(mut errors: Vec<Diagnostic>) {
+    errors.sort_by { (a: Diagnostic, b: Diagnostic) -> std.Ordering =>
+        if a.file != b.file { a.file.cmp(b.file) }
+        else if a.pos.offset != b.pos.offset { a.pos.offset.cmp(b.pos.offset) }
+        else if a.code != b.code { a.code.cmp(b.code) }
+        else { a.message.cmp(b.message) }
+    }
+}
+
+fn duplicate(a: Diagnostic, b: Diagnostic) -> bool {
+    a.file == b.file && a.pos.offset == b.pos.offset && a.code == b.code && a.message == b.message
+}
+
+fn similar_spelling(a: str, b: str) -> bool {
+    if a.len() < 3 || a.len() != b.len() { return false }
+    let differences = 0u64
+    for i in 0..a.len() {
+        if a.byte(i) != b.byte(i) { differences = differences + 1 }
+    }
+    differences == 1
+}

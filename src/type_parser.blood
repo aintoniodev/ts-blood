@@ -1,0 +1,235 @@
+namespace tsblood
+
+fn Parser.type_parameters(mut p: Parser, mut owner: Node) {
+    if !p.at("<") { return }
+    let params = p.start(.TypeParameters)
+    let start = p.pos().offset
+    p.bump()
+    while !p.eof() && !p.angle_end() {
+        let before = p.index
+        let is_const = p.take("const")
+        if (p.at("in") || p.at("out")) && p.look(1).kind == .Identifier { p.bump() }
+        let item = p.name(.TypeParameter)
+        item.flags.constant = is_const
+        if p.take("extends") { item.add(wrap(.Constraint, p.parse_type())) }
+        if p.take("=") { item.add(wrap(.DefaultType, p.parse_type())) }
+        params.add(p.finish(move item))
+        p.progress(before)
+        if !p.take(",") { break }
+    }
+    p.close_angle()
+    p.erase(start)
+    owner.add(p.finish(move params))
+}
+
+fn Parser.type_arguments(mut p: Parser) -> Node {
+    let args = p.start(.TypeArguments)
+    let start = p.pos().offset
+    p.expect("<")
+    while !p.eof() && !p.angle_end() {
+        let before = p.index
+        args.add(p.parse_type())
+        p.progress(before)
+        if !p.take(",") { break }
+    }
+    p.close_angle()
+    p.erase(start)
+    p.finish(move args)
+}
+
+fn Parser.annotation(mut p: Parser, mut owner: Node) {
+    let start = p.pos().offset
+    if !p.take(":") { return }
+    owner.add(wrap(.Annotation, p.parse_type()))
+    p.erase(start)
+}
+
+fn Parser.parse_type(mut p: Parser) -> Node {
+    if p.depth >= 128 { return p.too_deep() }
+    p.depth = p.depth + 1
+    let pos = p.pos()
+    let node = p.union_type()
+    if p.take("extends") {
+        let conditional = Node { kind: .ConditionalType, pos }
+        conditional.add(move node)
+        conditional.add(p.union_type())
+        p.expect("?")
+        conditional.add(p.parse_type())
+        p.expect(":")
+        conditional.add(p.parse_type())
+        node = p.finish(move conditional)
+    } else if p.take("is") {
+        let pred = Node { kind: .Predicate, pos, text: node.text.clone() }
+        pred.add(p.parse_type())
+        node = p.finish(move pred)
+    }
+    p.depth = p.depth - 1
+    move node
+}
+
+fn Parser.union_type(mut p: Parser) -> Node {
+    if p.at("|") { p.bump() }
+    let first = p.intersection_type()
+    if !p.at("|") { return move first }
+    let result = wrap(.Union, move first)
+    while p.take("|") { result.add(p.intersection_type()) }
+    p.finish(move result)
+}
+
+fn Parser.intersection_type(mut p: Parser) -> Node {
+    if p.at("&") { p.bump() }
+    let first = p.postfix_type()
+    if !p.at("&") { return move first }
+    let result = wrap(.Intersection, move first)
+    while p.take("&") { result.add(p.postfix_type()) }
+    p.finish(move result)
+}
+
+fn Parser.postfix_type(mut p: Parser) -> Node {
+    let ty = p.primary_type()
+    while p.at("[") && !p.line_before() {
+        p.bump()
+        if p.take("]") { ty = wrap(.ArrayType, move ty) }
+        else {
+            ty = wrap(.IndexedAccess, move ty)
+            ty.add(p.parse_type())
+            p.expect("]")
+        }
+        ty.end = p.end()
+    }
+    move ty
+}
+
+fn Parser.primary_type(mut p: Parser) -> Node {
+    let pos = p.pos()
+    if p.at("keyof") || p.at("readonly") || p.at("unique") {
+        let kind: Kind = if p.at("keyof") { .KeyOf } else { .ReadonlyType }
+        let n = p.leaf(kind)
+        if p.depth >= 128 { return p.too_deep() }
+        p.depth = p.depth + 1
+        n.add(p.postfix_type())
+        p.depth = p.depth - 1
+        return p.finish(move n)
+    }
+    if p.take("typeof") {
+        let ty = p.qualified(.TypeQuery)
+        ty.pos = pos
+        return p.finish(move ty)
+    }
+    if p.take("infer") {
+        let ty = p.name(.Infer)
+        if p.take("extends") { ty.add(wrap(.Constraint, p.union_type())) }
+        return p.finish(move ty)
+    }
+    if p.take("asserts") {
+        let ty = p.name(.Predicate)
+        if p.take("is") { ty.add(p.parse_type()) }
+        return p.finish(move ty)
+    }
+    if p.at("{") { return p.object_type() }
+    if p.at("[") { return p.tuple_type() }
+    if p.at("(") && p.tokens[p.after_balanced(p.index, "(", ")")].text != "=>" {
+        p.bump()
+        let inner = p.parse_type()
+        p.expect(")")
+        return move inner
+    }
+    if p.at("(") || p.at("<") || p.at("new") || (p.at("abstract") && p.next_is("new")) {
+        let n = p.start(.FunctionType)
+        n.flags.is_abstract = p.take("abstract")
+        if p.take("new") { n.kind = .ConstructorType }
+        p.type_parameters(mut n)
+        n.add(p.parameters())
+        p.expect("=>")
+        n.add(wrap(.Annotation, p.parse_type()))
+        return p.finish(move n)
+    }
+    if p.at("-") && p.look(1).kind is .Number | .BigInt {
+        p.bump()
+        let n = p.leaf(.LiteralType)
+        n.text = "-${n.text}"
+        n.pos = pos
+        return move n
+    }
+    if p.look(0).kind is .String | .Number | .BigInt | .Template || p.at("true") || p.at("false") {
+        return p.leaf(.LiteralType)
+    }
+    if p.look(0).kind == .TemplateHead { return p.template_expr(true) }
+    if p.at("import") && p.next_is("(") {
+        p.bump()
+        p.bump()
+        let n = p.name(.ImportType)
+        p.expect(")")
+        if p.take(".") { n.add(p.qualified(.Reference)) }
+        return p.finish(move n)
+    }
+    if !p.is_name() {
+        p.error(1110, "Type expected.")
+        return p.start(.Missing)
+    }
+    let n = p.qualified(.Reference)
+    if p.at("<") && !p.line_before() { n.add(p.type_arguments()) }
+    p.finish(move n)
+}
+
+fn Parser.qualified(mut p: Parser, kind: Kind) -> Node {
+    let n = p.name(kind)
+    while p.take(".") {
+        let name = p.name(.Identifier)
+        n.text.push(".")
+        n.text.push(name.text)
+    }
+    p.finish(move n)
+}
+
+fn Parser.tuple_type(mut p: Parser) -> Node {
+    let n = p.start(.TupleType)
+    p.bump()
+    while !p.eof() && !p.at("]") {
+        let before = p.index
+        let item = p.start(.TupleElement)
+        item.flags.rest = p.take("...")
+        if p.is_name() && (p.next_is(":") || (p.next_is("?") && p.look(2).text == ":")) {
+            item.text = p.word()
+            item.flags.optional = p.take("?")
+            p.expect(":")
+        }
+        item.add(p.parse_type())
+        if p.take("?") { item.flags.optional = true }
+        n.add(p.finish(move item))
+        p.progress(before)
+        if !p.take(",") { break }
+    }
+    p.expect("]")
+    p.finish(move n)
+}
+
+fn Parser.object_type(mut p: Parser) -> Node {
+    let n = p.start(.ObjectType)
+    p.expect("{")
+    let at = p.index
+    let minus = p.take("-")
+    if p.at("+") { p.bump() }
+    let ro = p.take("readonly")
+    if p.at("[") && p.look(2).text == "in" {
+        n.kind = .MappedType
+        n.flags.readonly = ro && !minus
+        n.flags.remove_readonly = minus
+        p.bump()
+        n.text = p.name(.Identifier).text
+        p.expect("in")
+        n.add(p.parse_type())
+        if p.take("as") { n.add(wrap(.Remap, p.parse_type())) }
+        p.expect("]")
+        n.flags.remove_optional = p.take("-")
+        if p.at("+") { p.bump() }
+        n.flags.optional = p.take("?") && !n.flags.remove_optional
+        p.annotation(mut n)
+        if p.at(";") || p.at(",") { p.bump() }
+    } else {
+        p.index = at
+        p.members(mut n, false)
+    }
+    p.expect("}")
+    p.finish(move n)
+}
