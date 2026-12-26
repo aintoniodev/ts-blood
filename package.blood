@@ -1,4 +1,6 @@
 Package {
     name: "tsblood"
     entry: "tsblood.main"
+    // std.os.exit only; no C symbols are declared.
+    ffi: .Some { value: Ffi { symbols: [] } },
 }
