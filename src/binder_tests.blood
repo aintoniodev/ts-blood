@@ -1,0 +1,116 @@
+namespace tsblood
+
+// Resolve `name` as exported by files[0], as "path:declared name", or "-".
+fn export_origin(p: Program, name: str) -> str {
+    let .Some(key) = p.exported(0, name) else { return "-" }
+    let origin = p.bindings.symbol(p.follow(key))
+    "${p.files[origin.sites[0].file].path}:${origin.name}"
+}
+
+fn load_entry(entry: str, mut errors: Vec<Diagnostic>) -> Program needs { std.sys.Fs } {
+    let stats = Stats {}
+    load_program(Options { files: [entry.clone()] }, mut stats, mut errors)
+}
+
+test "large scopes keep declaration order, merging and duplicate diagnostics" {
+    let src = "interface Shared { a: string }\nfunction Shared() {}\n"
+    for i in 0..40 { src.push("const v$i = $i;\n") }
+    src.push("interface Shared { b: number }\nconst v0 = 1;\nconst v39 = 1;\nexport {};\n")
+    let errors: Vec<Diagnostic> = []
+    let files: Vec<SourceFile> = [fixture("big.ts", src, mut errors)]
+    let b = bind(mut files, mut errors)
+    let root = files[0].tree.scope_id
+    assert b.scopes[root].index.is_some()
+    assert b.symbol_count == 41
+    for i in 0..40 {
+        let key = b.local(root, "v$i") ?? SymbolRef { scope_id: 0, index: 0 }
+        assert key == SymbolRef { scope_id: root, index: i + 1 }
+        assert b.symbol(key).name == "v$i"
+    }
+    let shared = b.lookup(root, "Shared") ?? SymbolRef { scope_id: 0, index: 0 }
+    assert b.symbol(shared).sites.len() == 3
+    assert b.symbol(shared).value && b.symbol(shared).type_name
+    assert b.local(root, "v40").is_none()
+    assert errors.len() == 4
+    for e in errors { assert e.code == 2451 }
+    assert errors[0].pos.line < errors[1].pos.line
+    assert errors[1].pos.line < errors[3].pos.line
+}
+
+test "barrels forward names in statement order and let own exports win" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("a.ts", "export const one = 1; export const both = 1; const hidden = 1; export default one;")?
+        std.sys.write_text("b.ts", "export const both = 2; export const two = 2; export const own = 2;")?
+        std.sys.write_text("mid.ts", r#"export * from "./b"; export { one as uno } from "./a";"#)?
+        std.sys.write_text("index.ts", r#"
+            export * from "./a"; export * from "./mid"; export const own = 0;
+            export { two as renamed, missing } from "./b"; export { default as first } from "./a";
+            const local = 1; export { local as shown };"#)?
+        let errors: Vec<Diagnostic> = []
+        let p = load_entry("index.ts", mut errors)
+        assert errors.is_empty()
+        assert export_origin(p, "one") == "a.ts:one"
+        assert export_origin(p, "both") == "a.ts:both"
+        assert export_origin(p, "own") == "index.ts:own"
+        assert export_origin(p, "two") == "b.ts:two"
+        assert export_origin(p, "uno") == "a.ts:one"
+        assert export_origin(p, "renamed") == "b.ts:two"
+        assert export_origin(p, "first") == "a.ts:default"
+        assert export_origin(p, "shown") == "index.ts:local"
+        for name in ["hidden", "local", "missing", "default", "absent"] { assert export_origin(p, name) == "-" }
+    }
+}
+
+test "a local export of an unknown name hides later star exports" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("a.ts", "export const x = 1; export const y = 1;")?
+        std.sys.write_text("inner.ts", r#"export { x }; export * from "./a";"#)?
+        std.sys.write_text("index.ts", r#"export * from "./inner";"#)?
+        let errors: Vec<Diagnostic> = []
+        let p = load_entry("index.ts", mut errors)
+        assert export_origin(p, "x") == "-"
+        assert export_origin(p, "y") == "a.ts:y"
+    }
+}
+
+test "export cycles terminate and still reach names outside the cycle" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("index.ts", r#"export * from "./left"; export { ghost } from "./left"; export const top = 1;"#)?
+        std.sys.write_text("left.ts", r#"export * from "./right"; export { ghost } from "./right"; export const l = 1;"#)?
+        std.sys.write_text("right.ts", r#"export * from "./left"; export { ghost } from "./left"; export * from "./leaf"; export const r = 1;"#)?
+        std.sys.write_text("leaf.ts", "export const deep = 1;")?
+        let errors: Vec<Diagnostic> = []
+        let p = load_entry("index.ts", mut errors)
+        assert errors.is_empty()
+        assert export_origin(p, "top") == "index.ts:top"
+        assert export_origin(p, "l") == "left.ts:l"
+        assert export_origin(p, "r") == "right.ts:r"
+        assert export_origin(p, "deep") == "leaf.ts:deep"
+        assert export_origin(p, "ghost") == "-"
+        assert export_origin(p, "absent") == "-"
+    }
+}
+
+test "namespace exports resolve through star imports, barrels and merged blocks" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("shapes.ts", r#"
+            export namespace Shape { export interface Box { size: number } }
+            export namespace Shape { export interface Disc { radius: number } }
+            export const unit = 1;"#)?
+        std.sys.write_text("index.ts", r#"export * from "./shapes"; export * as all from "./shapes";"#)?
+        std.sys.write_text("main.ts", r#"
+            import { Shape } from "./index"; import * as api from "./index";
+            const a: api.Shape.Box = { size: 1 }; const b: api.Shape.Disc = { radius: 1 };
+            const c: number = api.unit; const d: api.Shape.Disc = { radius: "bad" };"#)?
+        let errors: Vec<Diagnostic> = []
+        let stats = Stats {}
+        let p = load_program(Options { files: ["main.ts"] }, mut stats, mut errors)
+        check_program(p, mut stats, mut errors)
+        assert errors.len() == 1
+        assert errors[0].code == 2322
+        let key = p.bindings.lookup(p.files[0].tree.scope_id, "Shape") ?? SymbolRef { scope_id: 0, index: 0 }
+        assert p.bindings.symbol(p.follow(key)).sites.len() == 2
+        let star = p.bindings.lookup(p.files[0].tree.scope_id, "api") ?? SymbolRef { scope_id: 0, index: 0 }
+        assert p.follow(star) == star
+    }
+}
