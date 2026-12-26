@@ -107,3 +107,22 @@ test "deeply nested types return a syntax error instead of exhausting the stack"
     assert !errors.is_empty()
     assert errors[0].code == 2321
 }
+
+test "long child lists and long literals keep order, text and spans" {
+    let src = "const a = ['a string literal longer than inline storage'"
+    for i in 0..40 { src.push(", $i") }
+    src.push("]; type M = { [K in keyof T]: T[K] }; type O = { readonly a: 1 };")
+    let errors: Vec<Diagnostic> = []
+    let f = fixture("list.ts", src, mut errors)
+    assert errors.is_empty()
+    assert f.tree.children.len() == 3
+    let list = f.tree.children[0].children[0].children[0].children[0]
+    assert list.children.len() == 41
+    assert list.children[0].text == "'a string literal longer than inline storage'"
+    for i in 1..41 { assert list.children[i].text == "${i - 1}" }
+    assert src[list.children[40].pos.offset..list.children[40].end] == "39"
+    let object = f.tree.children[2].children[0].children[0]
+    assert object.kind == .ObjectType
+    assert object.children[0].text == "a"
+    assert object.children[0].flags.readonly
+}

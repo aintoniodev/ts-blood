@@ -63,3 +63,53 @@ test "malformed numeric separators, radix prefixes and fractional bigints" {
     assert s.errors[5].code == 1353
     assert s.errors[6].code == 1352
 }
+
+fn token_at(s: Scan, i: u64, line: u32, column: u32, text: str) -> bool {
+    let t = s.tokens[i]
+    t.pos.line == line && t.pos.column == column && t.text == text
+}
+
+test "columns count UTF-16 units around non-ASCII runs in comments, strings and names" {
+    let s = scan("a.ts", "/* é𝄞 */ aπb = '𝄞x' // 𝄞\r\n\tcafé;\rz\u{2028}w")
+    assert s.errors.is_empty()
+    assert token_at(s, 0, 1, 11, "aπb")
+    assert token_at(s, 1, 1, 15, "=")
+    assert token_at(s, 2, 1, 17, "'𝄞x'")
+    assert token_at(s, 3, 2, 2, "café")
+    assert token_at(s, 4, 2, 6, ";")
+    assert token_at(s, 5, 3, 1, "z")
+    assert token_at(s, 6, 4, 1, "w")
+    assert s.lines == 4
+}
+
+test "block comments end only at a real terminator and keep line counts" {
+    let s = scan("a.ts", "/** a * b\r\n * / 𝄞 **/ x /***/ y // end")
+    assert s.errors.is_empty()
+    assert token_at(s, 0, 2, 13, "x")
+    assert token_at(s, 1, 2, 21, "y")
+    assert s.tokens[2].kind == .End
+}
+
+test "templates and JSX text track lines, escapes and lone dollars" {
+    let t = scan("a.ts", "`$$a \\` 𝄞\n$${x}$$` + y")
+    assert t.errors.is_empty()
+    assert t.tokens[0].kind == .TemplateHead
+    assert token_at(t, 1, 2, 3, "x")
+    assert t.tokens[2].kind == .TemplateTail
+    assert token_at(t, 3, 2, 8, "+")
+    let j = scan("a.tsx", "<a t=\"x\ny\">𝄞 hi\n  there{v}</a>")
+    assert j.errors.is_empty()
+    assert token_at(j, 6, 2, 4, "𝄞 hi\n  there")
+    assert token_at(j, 8, 3, 9, "v")
+}
+
+test "keywords are matched whole, and escaped names are cooked per token" {
+    let s = scan("a.ts", "constructor instanceof in i constructors as asx \\u0061s b #\\u0063")
+    let kinds = [t.kind for t in s.tokens]
+    assert s.errors.is_empty()
+    for i in [0u64, 1, 2, 5] { assert kinds[i] == .Keyword }
+    for i in [3u64, 4, 6, 7, 8] { assert kinds[i] == .Identifier }
+    assert s.tokens[7].text == "as"
+    assert s.tokens[8].text == "b"
+    assert s.tokens[9].text == "#c"
+}

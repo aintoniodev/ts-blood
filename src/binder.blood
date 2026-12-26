@@ -140,7 +140,7 @@ priv fn Binder.declare(mut b: Binder, n: Node, id: u64, module_name: str) {
     let symbol = Symbol {
         name: move name, value, type_name, module_name: module_name.clone(),
         exported: public_member || (b.declaration && id == b.root && !b.global_script),
-        is_default: n.flags.is_default,
+        is_default: n.flags.is_default, sites: Vec.with_capacity(1),
     }
     symbol.sites.push(move site)
     b.bindings.scopes[table].symbols.push(move symbol)
@@ -201,7 +201,12 @@ priv fn Binder.visit(mut b: Binder, mut n: Node, outer: u64, parent: Kind, conte
 }
 
 pub fn bind(mut files: Vec<SourceFile>, mut errors: Vec<Diagnostic>) -> Bindings {
-    let b = Binder { bindings: Bindings {} }
+    // About one scope and one flow marker per 80 to 100 bytes of source.
+    let bytes = 0u64
+    for file in files { bytes = bytes + file.source.len() }
+    let b = Binder {
+        bindings: Bindings { scopes: Vec.with_capacity(files.len() + 1 + bytes / 64), flow: Vec.with_capacity(bytes / 64) },
+    }
     b.root = b.bindings.enter(0, 0, .SourceFile)
     for i in 0..files.len() {
         b.file = i
