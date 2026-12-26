@@ -34,6 +34,7 @@ priv fn SourceFile.checked(file: SourceFile, check_js: bool) -> bool {
 
 fn checked_files(files: Vec<SourceFile>, opt: Options) -> Vec<u64> {
     let checked: Vec<u64> = []
+    if opt.no_check { return move checked }
     for i in 0..files.len() {
         if files[i].library || (files[i].declaration && opt.skip_lib_check) || !files[i].checked(opt.check_js) { continue }
         checked.push(i)
@@ -84,6 +85,7 @@ fn check_shard(p: Program, shard: Shard) -> ShardResult {
     let files: Vec<FileDiagnostics> = []
     for file in shard.files {
         for statement in p.files[file].tree.children { c.check_statement(p, statement) }
+        c.check_grammar(p, p.files[file])
         c.locals.clear()
         c.memo.clear()
         c.local_values.clear()
@@ -163,6 +165,7 @@ fn check_with(p: Program, workers: u64, mut stats: Stats, mut errors: Vec<Diagno
     let shards = plan_shards(p.files, checked_files(p.files, p.options), workers)
     let results = std.tasks.for_n_bounded(shards.len(), workers) { i => check_shard(p, shards[i]) }
     merge_shards(move results, mut stats, mut errors)
+    check_unused(p, mut errors)
 }
 
 // Diagnostics are appended in file order, whichever shard finished first.

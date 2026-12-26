@@ -1,0 +1,435 @@
+namespace tsblood
+
+// `noUnusedLocals` and `noUnusedParameters`. The first pass over a file marks
+// the declarations it reads, the second reports the rest. Only names and scopes
+// count, except for private members: any read of the name marks those.
+
+priv struct Usage {
+    read: std.Set<SymbolRef> = std.Set.new<SymbolRef>(),
+    // Property names read, and those only written.
+    members: std.Set<str> = std.Set.new<str>(),
+    written: std.Set<str> = std.Set.new<str>(),
+    // The declarations around the current node; one that uses itself stays unused.
+    owners: Vec<Position> = [],
+    // The method around it, which does not count as a reader of itself.
+    method: str = "",
+    class_name: str = "",
+    // What JSX in this file calls, as `React` in `React.createElement`.
+    factories: Vec<str> = [],
+}
+
+@derive(Copy)
+priv enum Access { Read, Write, Statement }
+
+priv fn note(mut names: std.Set<str>, move name: str) { let _ = names.insert(move name) }
+
+priv fn head_of(name: str) -> str { name.split(".")[0].clone() }
+
+priv fn Usage.mark(mut u: Usage, p: Program, scope_id: u64, name: str, types: bool) {
+    let b = p.bindings
+    let found = Option<SymbolRef>.None
+    let id = scope_id
+    while true {
+        if b.local(id, name) is .Some(key) {
+            let sym = b.symbol(key)
+            if sym.alias || (if types { sym.type_name } else { sym.value }) { found = .Some(key); break }
+            if found.is_none() { found = .Some(key) }
+        }
+        if id == 0 { break }
+        id = b.scopes[id].parent
+    }
+    let .Some(key) = found else { return }
+    let file = b.scopes[scope_id].file
+    for site in b.symbol(key).sites {
+        if site.file == file { for owner in u.owners { if owner.offset == site.pos.offset { return } } }
+    }
+    let _ = u.read.insert(key)
+}
+
+// `this.m` and `C.m` inside the method `m` of a class C.
+priv fn Usage.recursive(u: Usage, target: Node, name: str) -> bool {
+    u.method == name && (target.kind == .This || (target.kind == .Identifier && !u.class_name.is_empty() && target.text == u.class_name))
+}
+
+priv fn name_after(text: str) -> str {
+    let end = 0u64
+    while end < text.len() && (word_byte(text.byte(end)) || text.byte(end) == 35) { end = end + 1 }
+    let name: view str = text[0..end]
+    name.clone()
+}
+
+priv fn word_byte(b: u8) -> bool {
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95 || b == 36 || b >= 128
+}
+
+// The names that follow a tag such as `@link ` in the comments of a file.
+priv fn tagged(source: str, tag: str) -> Vec<str> {
+    let names: Vec<str> = []
+    if !source.contains(tag) { return names }
+    let parts = source.split(tag)
+    for i in 1..parts.len() {
+        let name = name_after(parts[i].trim())
+        if !name.is_empty() { names.push(move name) }
+    }
+    move names
+}
+
+priv fn Usage.file(mut u: Usage, p: Program, file: SourceFile) {
+    u.factories = tagged(file.source, "@jsx ")
+    u.factories.append_move(tagged(file.source, "@jsxFrag "))
+    if !p.options.jsx.starts_with("react-jsx") {
+        for name in p.options.jsx_factories { u.factories.push(head_of(name)) }
+        if p.options.jsx_factories.is_empty() { u.factories.push("React") }
+    }
+    let scope = file.tree.children
+    if !scope.is_empty() {
+        for tag in ["@link ", "@linkcode ", "@linkplain ", "@see "] {
+            for name in tagged(file.source, tag) { u.mark(p, scope[0].scope_id, name, true); u.mark(p, scope[0].scope_id, name, false) }
+        }
+    }
+    u.children(p, file.tree)
+}
+
+priv fn Usage.children(mut u: Usage, p: Program, n: Node) {
+    for item in n.children { u.visit(p, item, .Read) }
+}
+
+priv fn Usage.visit(mut u: Usage, p: Program, n: Node, access: Access) {
+    match n.kind {
+        .Identifier => {
+            if access is .Write { return }
+            if n.text.starts_with("#") { note(mut u.members, n.text.clone()) } else { u.mark(p, n.scope_id, n.text, false) }
+        },
+        .Reference | .Implements => { u.mark(p, n.scope_id, head_of(n.text), true); u.children(p, n) },
+        .Heritage => {
+            if !n.text.is_empty() { u.mark(p, n.scope_id, head_of(n.text), p.bindings.scopes[n.scope_id].kind != .Class) }
+            u.children(p, n)
+        },
+        .TypeQuery => {
+            let parts = n.text.split(".")
+            if parts[0] != "this" { u.mark(p, n.scope_id, parts[0], false) }
+            for i in 1..parts.len() { note(mut u.members, parts[i].clone()) }
+            u.children(p, n)
+        },
+        .Predicate => { u.mark(p, n.scope_id, n.text, false); u.children(p, n) },
+        // The name after `import("m").` belongs to the module.
+        .ImportType => { for item in n.children { u.children(p, item) } },
+        .Import => {},
+        .Export => {
+            if !n.text.is_empty() { return }
+            for item in n.children {
+                u.mark(p, n.scope_id, item.children[0].text, false)
+                u.mark(p, n.scope_id, item.children[0].text, true)
+            }
+        },
+        .String | .LiteralType => { note(mut u.members, unquote(n.text)) },
+        .Member => {
+            // Writing to a private member is no use of it, nor is calling it from itself.
+            if access is .Write { note(mut u.written, n.text.clone()) }
+            else if !u.recursive(n.children[0], n.text) { note(mut u.members, n.text.clone()) }
+            u.visit(p, n.children[0], .Read)
+        },
+        .Element => {
+            u.visit(p, n.children[0], .Read)
+            if n.children[1].kind != .String || !u.recursive(n.children[0], unquote(n.children[1].text)) { u.visit(p, n.children[1], .Read) }
+        },
+        .Group | .NonNull | .Spread | .AssertType | .Satisfies => {
+            for item in n.children { u.visit(p, item, access) }
+        },
+        .ExpressionStatement => { for item in n.children { u.visit(p, item, .Statement) } },
+        .Update => u.visit(p, n.children[0], if access is .Statement { .Write } else { .Read }),
+        .Binary => {
+            if precedence(n.text) == 2 {
+                u.visit(p, n.children[0], if n.text == "=" || access is .Statement { .Write } else { .Read })
+                u.visit(p, n.children[1], .Read)
+            } else { u.children(p, n) }
+        },
+        .ForIn | .ForOf => {
+            for i in 0..n.children.len() { u.visit(p, n.children[i], if i == 0 { .Write } else { .Read }) }
+        },
+        .Array => { for item in n.children { u.visit(p, item, if access is .Write { .Write } else { .Read }) } },
+        .Object => {
+            for item in n.children { u.visit(p, item, if access is .Write { .Write } else { .Read }) }
+        },
+        .Field => {
+            if access is .Write {
+                // `{ a = 1 } = value` keeps its target first, `{ a: target }` last.
+                note(mut u.members, n.text.clone())
+                let short = !n.children.is_empty() && n.children[0].kind == .Identifier && n.children[0].pos.offset == n.pos.offset
+                let target = if short || n.children.is_empty() { 0u64 } else { n.children.len() - 1 }
+                for i in 0..n.children.len() { u.visit(p, n.children[i], if i == target { .Write } else { .Read }) }
+            } else { u.children(p, n) }
+        },
+        .BindingElement => { note(mut u.members, n.text.clone()); u.children(p, n) },
+        .JsxElement => {
+            let head = head_of(n.text)
+            for name in u.factories.clone() { u.mark(p, n.scope_id, name, false) }
+            if !head.is_empty() { u.mark(p, n.scope_id, head, false) }
+            u.children(p, n)
+        },
+        .Function | .Class | .Interface | .Enum | .Alias | .Namespace => {
+            let method = u.method.clone()
+            let class_name = u.class_name.clone()
+            if n.kind == .Function { u.method = "" }
+            if n.kind == .Class { u.class_name = n.text.clone() }
+            u.owners.push(n.pos)
+            u.children(p, n)
+            u.owners.truncate(u.owners.len() - 1)
+            u.method = move method
+            u.class_name = move class_name
+        },
+        .Method | .Constructor | .Arrow => {
+            let method = u.method.clone()
+            u.method = if n.kind == .Method { n.text.clone() } else { "" }
+            u.children(p, n)
+            u.method = move method
+        },
+        _ => u.children(p, n),
+    }
+}
+
+// Declarations reported together: the names of one import, pattern or list.
+priv struct Group { at: Vec<u64>, unused: Vec<Unused> = [] }
+
+priv struct Unused { name: str, pos: Position, code: u64 }
+
+priv struct Report {
+    path: str,
+    locals: bool,
+    parameters: bool,
+    errors: Vec<Diagnostic> = [],
+}
+
+priv fn Report.add(mut r: Report, pos: Position, code: u64, name: str) {
+    let message = match code {
+        6138 => "Property '$name' is declared but its value is never read.",
+        6192 => "All imports in import declaration are unused.",
+        6196 => "'$name' is declared but never used.",
+        6198 => "All destructured elements are unused.",
+        6199 => "All variables are unused.",
+        6205 => "All type parameters are unused.",
+        _ => "'$name' is declared but its value is never read.",
+    }
+    report(mut r.errors, r.path, pos, code, move message)
+}
+
+// One error when nothing in a group of `total` is used, or one for each.
+priv fn Report.group(mut r: Report, group: Group, pos: Position, total: u64, whole: u64) {
+    if group.unused.len() == total && total > 1 { r.add(pos, whole, ""); return }
+    for item in group.unused { r.add(item.pos, if total == 1 && whole != 6205 { 6133 } else { item.code }, item.name) }
+}
+
+priv fn put(mut groups: Vec<Group>, at: Vec<u64>, move item: Unused) {
+    for i in 0..groups.len() { if groups[i].at == at { groups[i].unused.push(move item); return } }
+    groups.push(Group { at: at.clone(), unused: [move item] })
+}
+
+priv fn outer_site(trail: Vec<u64>, levels: u64) -> Vec<u64> {
+    let up = trail.clone()
+    up.truncate(trail.len() - levels)
+    move up
+}
+
+priv fn hidden(name: str) -> bool { name.starts_with("_") }
+
+// Ambient code declares what exists elsewhere, used here or not. A function
+// without a body carries the same flag, so the caller looks at those itself.
+priv fn ambient_at(n: Node, trail: Vec<u64>, level: u64) -> bool {
+    if n.flags.ambient && !(n.kind is .Function | .Method) { return true }
+    level < trail.len() && ambient_at(n.children[trail[level]], trail, level + 1)
+}
+
+priv fn root_kind(tree: Node, trail: Vec<u64>) -> Kind {
+    let up = trail.clone()
+    while !up.is_empty() {
+        let kind = follow_site(tree, up, 0).kind
+        if !(kind is .BindingElement | .ObjectBinding | .ArrayBinding) { return kind }
+        up.truncate(up.len() - 1)
+    }
+    .SourceFile
+}
+
+// Whether the names a scope holds are local to code that runs.
+priv fn holds_locals(p: Program, scope: u64) -> bool {
+    let s = p.bindings.scopes[scope]
+    match s.kind {
+        .SourceFile => p.files[s.file].is_module && scope > 0,
+        .Namespace | .Block | .Switch | .For | .ForIn | .ForOf | .Arrow => true,
+        .Function | .Method | .Constructor => p.node_at(scope).has(.Block),
+        _ => false,
+    }
+}
+
+priv fn Report.scope_locals(mut r: Report, p: Program, u: Usage, scope: u64) {
+    let tree = p.files[p.bindings.scopes[scope].file].tree
+    let imports: Vec<Group> = []
+    let patterns: Vec<Group> = []
+    let lists: Vec<Group> = []
+    let table = p.bindings.scopes[scope]
+    for index in 0..table.symbols.len() {
+        let sym = table.symbols[index]
+        if sym.exported || u.read.contains(SymbolRef { scope_id: scope, index }) { continue }
+        for site in sym.sites {
+            let n = follow_site(tree, site.trail, 0)
+            if site.kind == .TypeParameter || site.trail.is_empty() || site.trail == table.trail || ambient_at(tree, site.trail, 0) { continue }
+            let up = outer_site(site.trail, 1)
+            let parent = follow_site(tree, up, 0)
+            let item = Unused { name: sym.name.clone(), pos: n.pos, code: 6133 }
+            match n.kind {
+                .ImportSpecifier => {
+                    if hidden(sym.name) { continue }
+                    if n.flags.type_only { item.code = 6196 }
+                    put(mut imports, up, move item)
+                },
+                .BindingElement => {
+                    let renamed = parent.kind == .BindingElement
+                    let at = if renamed { outer_site(up, 1) } else { move up }
+                    let pattern = follow_site(tree, at, 0)
+                    let parameter = root_kind(tree, at) == .Parameter
+                    if pattern.kind == .ObjectBinding {
+                        let last = pattern.children[pattern.children.len() - 1]
+                        if (renamed && hidden(sym.name)) || (last.flags.rest && last.pos.offset != n.pos.offset) { continue }
+                        put(mut patterns, at, move item)
+                    } else if hidden(sym.name) { continue }
+                    else if parameter { put(mut patterns, at, move item) }
+                    else if r.locals { r.add(item.pos, 6133, item.name) }
+                },
+                .Variable => {
+                    if hidden(sym.name) && (parent.text == "using" || follow_site(tree, outer_site(up, 1), 0).kind is .ForIn | .ForOf) { continue }
+                    put(mut lists, up, move item)
+                },
+                .Parameter => {
+                    if r.parameters && !n.flags.parameter_property && sym.name != "this" && !hidden(sym.name) { r.add(item.pos, 6133, item.name) }
+                },
+                .Function => {
+                    // Overloads are reported with their implementation.
+                    if r.locals && (n.has(.Block) || (sym.sites.len() > 1 && follow_site(tree, sym.sites[sym.sites.len() - 1].trail, 0).has(.Block))) {
+                        r.add(item.pos, 6133, item.name)
+                    }
+                },
+                .Class | .Interface | .Alias | .Enum => { if r.locals { r.add(item.pos, 6196, item.name) } },
+                .Namespace => { if r.locals && !sym.name.starts_with("\"") { r.add(item.pos, 6133, item.name) } },
+                .ImportEquals => { if r.locals { r.add(item.pos, 6133, item.name) } },
+                _ => {},
+            }
+        }
+    }
+    if r.locals {
+        for group in imports {
+            let n = follow_site(tree, group.at, 0)
+            let total = 0u64
+            for item in n.children { if item.kind == .ImportSpecifier { total = total + 1 } }
+            r.group(group, n.pos, total, 6192)
+        }
+    }
+    for group in patterns {
+        let n = follow_site(tree, group.at, 0)
+        let parameter = root_kind(tree, group.at) == .Parameter
+        let up = outer_site(group.at, 1)
+        if group.unused.len() == 1 && n.children.len() == 1 && follow_site(tree, up, 0).kind == .Variable {
+            put(mut lists, outer_site(up, 1), group.unused[0].clone())
+        } else if if parameter { r.parameters } else { r.locals } { r.group(group, n.pos, n.children.len(), 6198) }
+    }
+    if r.locals {
+        for group in lists {
+            let n = follow_site(tree, group.at, 0)
+            r.group(group, n.pos, n.children.len(), 6199)
+        }
+    }
+}
+
+priv fn Report.type_parameters(mut r: Report, p: Program, u: Usage, scope: u64) {
+    let table = p.bindings.scopes[scope]
+    let tree = p.files[table.file].tree
+    let owner = p.node_at(scope)
+    let blocks: Vec<u64> = [scope]
+    if owner.kind is .Interface | .Class && !owner.text.is_empty() && p.bindings.lookup(owner.scope_id, owner.text) is .Some(key) {
+        // Every block of a merged declaration has the same parameters.
+        for site in p.bindings.symbol(key).sites {
+            if !(site.kind is .Interface | .Class) || site.pos.offset == owner.pos.offset { continue }
+            if site.file != table.file || site.pos.offset > owner.pos.offset { return }
+            blocks.push(inner_scope(follow_site(tree, site.trail, 0)))
+        }
+    }
+    if owner.kind == .Function && !owner.has(.Block) { return }
+    if owner.kind == .Method && !owner.text.is_empty() {
+        for item in follow_site(tree, outer_site(table.trail, 1), 0).children {
+            if item.kind == .Method && item.text == owner.text && item.pos.offset > owner.pos.offset { return }
+        }
+    }
+    let group = Group { at: [] }
+    let total = 0u64
+    let inferred = table.kind == .ConditionalType
+    for sym in table.symbols {
+        if sym.sites[0].kind != .TypeParameter || ambient_at(tree, sym.sites[0].trail, 0) { continue }
+        total = total + 1
+        if hidden(sym.name) { continue }
+        let used = false
+        for block in blocks { if p.bindings.own(block, sym.name) is .Some(key) && u.read.contains(key) { used = true } }
+        if used { continue }
+        if inferred { r.add(sym.sites[0].pos, 6196, sym.name) }
+        else { group.unused.push(Unused { name: sym.name.clone(), pos: sym.sites[0].pos, code: 6196 }) }
+    }
+    if !inferred && !group.unused.is_empty() { r.group(group, group.unused[0].pos, total, 6205) }
+}
+
+priv fn private_member(n: Node) -> bool { n.flags.visibility == .Private || n.text.starts_with("#") }
+
+priv fn Report.class_members(mut r: Report, p: Program, u: Usage, scope: u64) {
+    let table = p.bindings.scopes[scope]
+    if ambient_at(p.files[table.file].tree, table.trail, 0) { return }
+    let n = p.node_at(scope)
+    for i in 0..n.children.len() {
+        let item = n.children[i]
+        if item.kind == .Constructor && item.child(.Parameters) is .Some(params) {
+            for param in params.children {
+                if param.flags.visibility == .Private && !u.members.contains(param.text) { r.add(param.pos, 6138, param.text) }
+            }
+        }
+        if !(item.kind is .Property | .Method) || !private_member(item) || item.flags.computed || (item.kind == .Property && item.flags.ambient) { continue }
+        if u.members.contains(item.text) { continue }
+        let paired = false
+        let has_setter = item.flags.setter
+        for other in n.children {
+            if other.text == item.text && other.pos.offset != item.pos.offset {
+                if other.flags.getter && item.flags.setter { paired = true }
+                if other.flags.setter { has_setter = true }
+            }
+        }
+        if !paired && !(has_setter && u.written.contains(item.text)) { r.add(item.pos, 6133, item.text) }
+    }
+}
+
+fn check_unused(p: Program, mut errors: Vec<Diagnostic>) {
+    let opt = p.options
+    if !opt.unused_locals && !opt.unused_parameters { return }
+    let u = Usage {}
+    let reports: std.Map<u64, Report> = std.Map.new<u64, Report>()
+    for file in checked_files(p.files, opt) {
+        let source = p.files[file]
+        if source.declaration || javascript(source.path) { continue }
+        u.file(p, source)
+        reports.insert(file, Report { path: source.path.clone(), locals: opt.unused_locals, parameters: opt.unused_parameters })
+    }
+    for scope in 1..p.bindings.scopes.len() {
+        let file = p.bindings.scopes[scope].file
+        if reports.remove(file) is .Some(owned) {
+            let r = move owned
+            let kind = p.bindings.scopes[scope].kind
+            // A namespace's shared exports have no syntax of their own.
+            if holds_locals(p, scope) { r.scope_locals(p, u, scope) }
+            if opt.unused_parameters && kind is .Function | .Arrow | .Method | .Constructor | .Class | .Interface | .Alias | .FunctionType | .ConstructorType | .ConditionalType {
+                r.type_parameters(p, u, scope)
+            }
+            if opt.unused_locals && kind == .Class { r.class_members(p, u, scope) }
+            reports.insert(file, move r)
+        }
+    }
+    for file in 0..p.files.len() {
+        if reports.remove(file) is .Some(owned) {
+            let r = move owned
+            p.files[file].apply_directives(mut r.errors)
+            errors.append_move(move r.errors)
+        }
+    }
+}

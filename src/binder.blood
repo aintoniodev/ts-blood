@@ -184,7 +184,7 @@ priv fn conflicts(old: Site, new_site: Site) -> bool {
 
 priv fn names_type(kind: Kind) -> bool { kind is .Alias | .Interface | .Class | .Enum | .TypeParameter }
 
-priv fn block_scoped(site: Site) -> bool { site.kind is .Variable | .BindingElement && !site.function_scoped }
+fn block_scoped(site: Site) -> bool { site.kind is .Variable | .BindingElement && !site.function_scoped }
 
 priv fn clash_code(old: Site, new_site: Site) -> u64 {
     if old.kind == .ExpressionStatement && new_site.kind == .ExpressionStatement { return 2528 }

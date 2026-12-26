@@ -15,6 +15,39 @@ const MAX_PENDING: u64 = 160
 // Members of a union a waiting conditional type is compared with one by one.
 priv const MAX_CHOICES: u64 = 64
 
+// Every relation keeps its answers apart; the one in use is in `relations`.
+priv fn Checker.swap_answers(mut c: Checker, relation: Relation) {
+    match relation {
+        .Assign => {},
+        .Subtype => { let kept = std.mem.take(mut c.subtypes); c.subtypes = std.mem.replace(mut c.relations, move kept) },
+        .Strict => { let kept = std.mem.take(mut c.cases); c.cases = std.mem.replace(mut c.relations, move kept) },
+        .Compare => { let kept = std.mem.take(mut c.overlapping); c.overlapping = std.mem.replace(mut c.relations, move kept) },
+    }
+}
+
+priv fn Checker.switch_relation(mut c: Checker, relation: Relation) {
+    c.swap_answers(c.relation)
+    c.relation = relation
+    c.swap_answers(relation)
+}
+
+// Whether `source` relates to `target` in a relation other than the current one.
+fn Checker.related(mut c: Checker, p: Program, source: TyId, target: TyId, relation: Relation) -> bool {
+    if c.relation == relation { return c.assignable(p, source, target) }
+    let before = c.relation
+    let pending = std.mem.take(mut c.pending)
+    let assumed = std.mem.take(mut c.assumed)
+    let lowest = c.lowest
+    c.lowest = NOTHING_ASSUMED
+    c.switch_relation(relation)
+    let result = c.assignable(p, source, target)
+    c.switch_relation(before)
+    c.pending = move pending
+    c.assumed = move assumed
+    c.lowest = lowest
+    result
+}
+
 fn Checker.assignable(mut c: Checker, p: Program, source: TyId, target: TyId) -> bool {
     if source == target { return true }
     let s = c.force(p, source)
@@ -24,10 +57,12 @@ fn Checker.assignable(mut c: Checker, p: Program, source: TyId, target: TyId) ->
     let to = c.pool.kind(t)
     if from == .Never || to is .Any | .Unknown { return true }
     if to == .Never { return false }
-    if from == .Any { return true }
+    if from == .Any { return !(c.relation is .Subtype | .Strict) }
     if from.is_nullish() && !c.nulls { return true }
     if from == .Undefined && to == .Void { return true }
-    if from.primitive() && to.primitive() { return c.relate_primitives(p, s, t) }
+    // Simple types are comparable whichever of the two is the wider.
+    if c.relation == .Compare && ((s == TY_UNKNOWN || from == .Variable && c.constraint_of(p, s) == TY_UNKNOWN) && to != .Never || from == .NonPrimitive && to.object_like()) { return true }
+    if from.primitive() && to.primitive() { return c.relate_primitives(p, s, t) || (c.relation == .Compare && c.relate_primitives(p, t, s)) }
     if t == TY_EMPTY && !(c.pool.get(s).open || from is .Union | .Unknown) { return !from.is_nullish() }
     if to == .Union && c.pool.contains(t, s) { return true }
     let pair = TypePair { left: s, right: t }
@@ -44,6 +79,7 @@ fn Checker.assignable(mut c: Checker, p: Program, source: TyId, target: TyId) ->
     let own = c.pending.len()
     let outer = c.lowest
     let first = c.assumed.len()
+    let cycles = c.cycles
     c.lowest = NOTHING_ASSUMED
     c.pending.push(pair)
     let related = c.relate(p, s, t)
@@ -51,12 +87,12 @@ fn Checker.assignable(mut c: Checker, p: Program, source: TyId, target: TyId) ->
     if !related {
         // Failing in spite of an assumption is final.
         c.assumed.truncate(first)
-        if !c.overflowed() { c.relations.insert(pair, false) }
+        if !c.overflowed() && c.cycles == cycles { c.relations.insert(pair, false) }
         c.lowest = outer
         return false
     }
     if c.lowest >= own {
-        if !c.overflowed() {
+        if !c.overflowed() && c.cycles == cycles {
             for j in first..c.assumed.len() { c.relations.insert(c.assumed[j], true) }
             c.relations.insert(pair, true)
         }
@@ -77,6 +113,8 @@ priv fn Checker.identity(c: Checker, t: TyId) -> u64 {
     0
 }
 
+priv const MAX_NESTED_CONDITIONS: u64 = 10
+
 priv fn Checker.nested(c: Checker, s: TyId, t: TyId) -> bool {
     if c.pending.len() < MAX_NESTING { return false }
     let left = c.identity(s)
@@ -93,6 +131,8 @@ priv fn Checker.nested(c: Checker, s: TyId, t: TyId) -> bool {
         if pair.left != last_a && c.identity(pair.left) == left { a = a + 1; last_a = pair.left }
         if pair.right != last_b && c.identity(pair.right) == right { b = b + 1; last_b = pair.right }
         if a >= MAX_NESTING && b >= MAX_NESTING { return true }
+        // A conditional type this deep inside itself expands forever.
+        if a >= MAX_NESTED_CONDITIONS && c.pool.kind(s) == .Conditional { return true }
     }
     false
 }
@@ -138,9 +178,18 @@ priv fn Checker.relate(mut c: Checker, p: Program, s: TyId, t: TyId) -> bool {
     let from = c.pool.kind(s)
     let to = c.pool.kind(t)
     if from == .Union {
-        for i in 0..c.pool.arity(s) { if !c.assignable(p, c.pool.part(s, i), t) { return false } }
-        return true
+        // Types overlap as soon as one member does.
+        let any_of = c.relation == .Compare
+        for i in 0..c.pool.arity(s) { if c.assignable(p, c.pool.part(s, i), t) == any_of { return any_of } }
+        return !any_of
     }
+    if c.relation == .Strict && from == .Object && c.pool.get(s).fresh && to is .Object | .Union | .Intersection {
+        // A literal with more members than the other type is not a case of it.
+        for i in 0..c.pool.get(s).fields.len() { let field = c.pool.get(s).fields[i]; if !field.index && !c.known_property(p, t, field.name) { return false } }
+        return c.assignable(p, c.pool.regular(s), t)
+    }
+    // `{}` as a literal says less than a type with members, not more.
+    if c.relation == .Strict && to == .Object && from == .Object && c.pool.get(t).fresh && c.pool.get(t).fields.is_empty() && !c.pool.get(c.shape(p, s)).fields.is_empty() { return false }
     if to == .Intersection {
         // Only the whole can be too weak to say anything about `s`.
         if from == .Object && c.unlike_weak(p, s, t) { return false }
@@ -151,7 +200,7 @@ priv fn Checker.relate(mut c: Checker, p: Program, s: TyId, t: TyId) -> bool {
         return true
     }
     if to == .Union { return c.relate_to_union(p, s, t) }
-    if from == .Unknown { return false }
+    if from == .Unknown { return to is .Indexed | .Conditional && c.relate_to_open(p, s, t) }
     if from is .Indexed | .KeyOf | .Conditional || to is .Indexed | .KeyOf | .Conditional || c.pool.get(s).open && from == .Object || c.pool.get(t).open && to == .Object { c.operator_seen = true }
     if from == .Conditional && to == .Conditional && c.same_conditional(p, s, t) { return true }
     if to is .Variable | .Indexed | .KeyOf | .Conditional && c.relate_to_open(p, s, t) { return true }
@@ -162,6 +211,13 @@ priv fn Checker.relate(mut c: Checker, p: Program, s: TyId, t: TyId) -> bool {
             for i in 0..c.pool.arity(s) { bound = c.pool.intersect(bound, c.apparent(p, c.pool.part(s, i))) }
             if bound != s && bound != TY_UNKNOWN && c.assignable(p, bound, t) { return true }
         }
+        // The members of an object never add up to a primitive.
+        else if to.primitive() { return false }
+    }
+    if from == .KeyOf && c.renamed_keys(p, c.pool.part(s, 0)) is .Some(names) && names != s && c.assignable(p, names, t) { return true }
+    if from == .Indexed {
+        let spread = c.spread_index(p, s)
+        if spread != s && spread != TY_UNKNOWN && c.assignable(p, spread, t) { return true }
     }
     if from is .Variable | .Indexed | .Conditional | .KeyOf {
         if from == to && from != .Variable && c.pool.arity(s) == c.pool.arity(t) && from != .Conditional {
@@ -297,18 +353,28 @@ priv fn Checker.relate_to_open(mut c: Checker, p: Program, s: TyId, t: TyId) -> 
     }
 }
 
+// `{ [K in C as N]: V }` that still waits for a type parameter has the keys N.
+priv fn Checker.renamed_keys(mut c: Checker, p: Program, t: TyId) -> Option<TyId> {
+    if c.pool.kind(t) != .Object || !c.pool.get(t).open { return .None }
+    let scope = c.pool.get(t).node
+    let n = p.node_at(scope)
+    let written = n.child(.Remap)?
+    let frame = c.enter_env(t)
+    // Its own parameter ranges over C as it reads here, not in the alias.
+    let own = p.bindings.parameter_key(scope, n.text)
+    c.bind_type(own, c.pool.alloc(TyData { kind: .Variable, name: c.pool.intern(n.text), target: .Some(own), env: c.pool.get(t).env.clone() }))
+    let names = c.type_of(p, written.children[0])
+    c.close_env(frame)
+    .Some(c.force(p, names))
+}
+
 // Whichever way a waiting conditional type turns out, its value fits.
 priv fn Checker.branches_fit(mut c: Checker, p: Program, s: TyId, t: TyId) -> bool {
     let scope = c.pool.get(s).node
     let n = p.node_at(scope)
     let frame = c.enter_env(s)
     let no = c.type_of(p, n.children[3])
-    if p.distributes(n) is .Some(key) && c.bound(key) is .Some(value) && p.bindings.scopes[scope].symbols.is_empty() {
-        // What was tested is also what it extends there.
-        let limit = c.type_of(p, n.children[1])
-        c.bind_type(key, c.pool.intersect(value, limit))
-    }
-    let yes = c.type_of(p, n.children[2])
+    let yes = c.true_branch(p, scope)
     c.close_env(frame)
     c.assignable(p, no, t) && c.assignable(p, yes, t)
 }
@@ -317,8 +383,7 @@ priv fn Checker.same_conditional(mut c: Checker, p: Program, s: TyId, t: TyId) -
     let left = c.pool.get(s).node
     let right = c.pool.get(t).node
     if left == right && c.pool.get(s).env.len() == c.pool.get(t).env.len() {
-        let all = true
-        for i in 0..c.pool.get(s).env.len() { all = all && c.identical(p, c.pool.bound(s, i), c.pool.bound(t, i)) }
+        let all = for i in 0..c.pool.get(s).env.len() { if !c.by_capture(p, s, t, i) { break false } } else { true }
         if all { return true }
     }
     // `infer` types of two conditionals are never the same ones.
@@ -330,17 +395,79 @@ priv fn Checker.same_conditional(mut c: Checker, p: Program, s: TyId, t: TyId) -
     (c.assignable(p, own[0], other[0]) || c.assignable(p, other[0], own[0])) && c.assignable(p, own[2], other[2]) && c.assignable(p, own[3], other[3])
 }
 
+// Compare what two uses of one conditional type hold for a type parameter, the
+// way the parameter is used in it.
+priv fn Checker.by_capture(mut c: Checker, p: Program, s: TyId, t: TyId, i: u64) -> bool {
+    let a = c.pool.bound(s, i)
+    let b = c.pool.bound(t, i)
+    if a == b { return true }
+    let how = c.capture_variance(p, s, i)
+    // The two types being measured themselves have to be compared in full.
+    if how == MEASURING { if c.pending.len() < 3 { return false }; c.lowest = 0; return true }
+    how & 3 == 3 || (how & 3 == 2 || c.assignable(p, a, b)) && (how & 3 == 1 || c.assignable(p, b, a))
+}
+
+priv fn Checker.capture_variance(mut c: Checker, p: Program, sample: TyId, i: u64) -> u64 {
+    let scope = c.pool.get(sample).node
+    let key = SymbolRef { scope_id: scope, index: i }
+    if c.scope_variances.lookup(key) is .Some(known) { return known }
+    c.scope_variances.insert(key, MEASURING)
+    let env = c.pool.get(sample).env.clone()
+    for item in mut env {
+        let name = if item.key.scope_id < p.bindings.scopes.len() { p.bindings.symbol(item.key).name.clone() } else { "this" }
+        item.value = c.pool.variable(item.key, name)
+    }
+    let frame = c.start_measuring()
+    env[i].value = c.pool.variable(MARKER_WIDE, "Wide")
+    let upper = c.conditional_in(p, scope, env)
+    env[i].value = c.pool.variable(MARKER_NARROW, "Narrow")
+    let lower = c.conditional_in(p, scope, env)
+    let result = (if c.assignable(p, lower, upper) { 1u64 } else { 0 }) | (if c.assignable(p, upper, lower) { 2u64 } else { 0 })
+    c.stop_measuring(move frame)
+    if !c.overflowed() { c.scope_variances.insert(key, result) } else { let _ = c.scope_variances.remove(key) }
+    result
+}
+
+priv struct Measuring { pending: Vec<TypePair>, assumed: Vec<TypePair>, lowest: u64, relation: Relation }
+
+// Variances answer for assignment. The first pending pair never succeeds, so
+// an answer that relied on a variance still being measured is not kept.
+priv fn Checker.start_measuring(mut c: Checker) -> Measuring {
+    let wide = c.pool.variable(MARKER_WIDE, "Wide")
+    let narrow = c.pool.variable(MARKER_NARROW, "Narrow")
+    c.constraints.insert(narrow, wide)
+    c.constraints.insert(wide, TY_UNKNOWN)
+    let frame = Measuring { pending: std.mem.replace(mut c.pending, [TypePair { left: TY_NEVER, right: TY_NEVER }]), assumed: std.mem.take(mut c.assumed), lowest: c.lowest, relation: c.relation }
+    c.switch_relation(.Assign)
+    c.lowest = NOTHING_ASSUMED
+    move frame
+}
+
+priv fn Checker.stop_measuring(mut c: Checker, move frame: Measuring) {
+    c.switch_relation(frame.relation)
+    c.lowest = frame.lowest
+    let Measuring { pending, assumed, .. } = move frame
+    c.pending = move pending
+    c.assumed = move assumed
+}
+
 priv fn names(n: Node, text: str) -> bool {
     if n.kind == .Reference && n.text == text { return true }
     for child in n.children { if names(child, text) { return true } }
     false
 }
 
-priv fn Checker.conditional_parts(mut c: Checker, p: Program, t: TyId) -> Vec<TyId> {
+fn Checker.conditional_parts(mut c: Checker, p: Program, t: TyId) -> Vec<TyId> {
     let n = p.node_at(c.pool.get(t).node)
+    let scope = c.pool.get(t).node
     let frame = c.enter_env(t)
+    // The same `infer V` is one parameter in every use of the type.
+    for i in 0..p.bindings.scopes[scope].symbols.len() {
+        let key = SymbolRef { scope_id: scope, index: i }
+        c.bind_type(key, c.pool.variable(key, p.bindings.symbol(key).name))
+    }
     let out: Vec<TyId> = []
-    for part in n.children { out.push(c.type_of(p, part)) }
+    for i in 0..n.children.len() { out.push(if i == 2 { c.true_branch(p, c.pool.get(t).node) } else { c.type_of(p, n.children[i]) }) }
     c.close_env(frame)
     move out
 }
@@ -388,6 +515,13 @@ priv fn Checker.exactly(mut c: Checker, p: Program, left: TyId, right: TyId, mut
             }
             true
         },
+        .Template => {
+            if c.pool.get(a).name != c.pool.get(b).name || c.pool.get(a).fields.len() != c.pool.get(b).fields.len() { return false }
+            for i in 0..c.pool.get(a).fields.len() {
+                if c.pool.get(a).fields[i].name != c.pool.get(b).fields[i].name || !c.exactly(p, c.pool.field_type(a, i), c.pool.field_type(b, i), mut seen) { return false }
+            }
+            true
+        },
         .Function | .Construct => {
             if count != c.pool.arity(b) || c.pool.get(a).fields.len() != c.pool.get(b).fields.len() { return false }
             let other = b
@@ -409,7 +543,7 @@ priv fn Checker.exactly(mut c: Checker, p: Program, left: TyId, right: TyId, mut
             true
         },
         .Object => {
-            if c.pool.get(a).open || c.pool.get(b).open { return c.pool.same(a, b) }
+            if c.pool.get(a).open || c.pool.get(b).open { return c.pool.same(a, b) || c.same_capture(p, a, b, mut seen) }
             if c.pool.get(a).target.is_some() && c.pool.get(a).target == c.pool.get(b).target && c.pool.get(a).node == c.pool.get(b).node && count == c.pool.arity(b) && count > 0 {
                 let all = true
                 let known = seen.len()
@@ -431,12 +565,24 @@ priv fn Checker.exactly(mut c: Checker, p: Program, left: TyId, right: TyId, mut
                 let theirs = c.pool.get(other).fields[j]
                 if mine.flags.optional != theirs.flags.optional || mine.flags.readonly != theirs.flags.readonly || mine.flags.visibility != theirs.flags.visibility { return false }
                 if mine.flags.visibility != .Public && mine.owner != theirs.owner { return false }
-                if !c.exactly(p, mine.ty, theirs.ty, mut seen) { return false }
+                // An optional member may be undefined whether or not that is written.
+                let implied = mine.flags.optional && c.nulls && !mine.index
+                let mine_whole = if implied { c.pool.either(c.force(p, mine.ty), TY_UNDEFINED) } else { mine.ty }
+                let their_whole = if implied { c.pool.either(c.force(p, theirs.ty), TY_UNDEFINED) } else { theirs.ty }
+                if !c.exactly(p, mine_whole, their_whole, mut seen) { return false }
             }
             true
         },
+        .Conditional => c.same_capture(p, a, b, mut seen),
         _ => c.pool.same(a, b),
     }
+}
+
+// Two waiting types written in one place whose type parameters stand for the same.
+priv fn Checker.same_capture(mut c: Checker, p: Program, a: TyId, b: TyId, mut seen: Vec<TypePair>) -> bool {
+    if c.pool.get(a).node == 0 || c.pool.get(a).node != c.pool.get(b).node || c.pool.get(a).env.len() != c.pool.get(b).env.len() { return false }
+    for i in 0..c.pool.get(a).env.len() { if !c.exactly(p, c.pool.bound(a, i), c.pool.bound(b, i), mut seen) { return false } }
+    true
 }
 
 fn Checker.identical(mut c: Checker, p: Program, a: TyId, b: TyId) -> bool {
@@ -507,7 +653,9 @@ priv fn Checker.relate_to_object(mut c: Checker, p: Program, s: TyId, t: TyId) -
             if c.pool.arity(s) > 0 {
                 if c.by_variance(p, key, s, t) { return true }
                 // The arguments decide, unless some operator hides how.
-                if c.variance(p, key, s) & UNRELIABLE == 0 { return false }
+                let node = c.pool.get(s).node
+                let mapped = node > 0 && p.bindings.scopes[node].kind == .MappedType
+                if !mapped && c.variance(p, key, s) & UNRELIABLE == 0 { return false }
             }
         }
     }
@@ -573,15 +721,11 @@ priv const UNRELIABLE: u64 = 4611686018427387904
 priv fn Checker.variance(mut c: Checker, p: Program, key: SymbolRef, sample: TyId) -> u64 {
     if c.variances.lookup(key) is .Some(known) { return known }
     c.variances.insert(key, MEASURING)
+    let frame = c.start_measuring()
     let count = c.pool.arity(sample)
     let wide = c.pool.variable(MARKER_WIDE, "Wide")
     let narrow = c.pool.variable(MARKER_NARROW, "Narrow")
-    c.constraints.insert(narrow, wide)
-    c.constraints.insert(wide, TY_UNKNOWN)
     let result = 0u64
-    let pending = std.mem.take(mut c.pending)
-    let assumed = std.mem.take(mut c.assumed)
-    let lowest = c.lowest
     let outer = c.operator_seen
     c.operator_seen = false
     let alias = c.pool.get(sample).node > 0
@@ -597,9 +741,7 @@ priv fn Checker.variance(mut c: Checker, p: Program, key: SymbolRef, sample: TyI
         if c.structural(p, lower, upper) { result = result | (1u64 << (i * 2)) }
         if c.structural(p, upper, lower) { result = result | (2u64 << (i * 2)) }
     }
-    c.pending = move pending
-    c.assumed = move assumed
-    c.lowest = lowest
+    c.stop_measuring(move frame)
     if c.operator_seen { result = result | UNRELIABLE }
     c.operator_seen = outer || c.operator_seen
     c.variances.insert(key, result)
@@ -640,7 +782,7 @@ priv fn Checker.bases_of(mut c: Checker, p: Program, t: TyId) -> Vec<TyId> {
 }
 
 // `t` as the declaration `wanted` that it extends.
-priv fn Checker.as_base(mut c: Checker, p: Program, t: TyId, wanted: SymbolRef, depth: u64) -> Option<TyId> {
+fn Checker.as_base(mut c: Checker, p: Program, t: TyId, wanted: SymbolRef, depth: u64) -> Option<TyId> {
     if depth > 24 { return .None }
     for base in c.bases_of(p, t) {
         if c.pool.get(base).target == .Some(wanted) { return .Some(base) }
@@ -662,7 +804,7 @@ priv fn Checker.own_arguments(mut c: Checker, p: Program, key: SymbolRef, count:
 
 priv fn Checker.by_variance(mut c: Checker, p: Program, key: SymbolRef, s: TyId, t: TyId) -> bool {
     let variance = c.variance(p, key, s)
-    if variance == MEASURING { return true }
+    if variance == MEASURING { c.lowest = 0; return true }
     for i in 0..std.num.min(c.pool.arity(s), 30) {
         let a = c.pool.part(s, i)
         let b = c.pool.part(t, i)
@@ -679,19 +821,21 @@ priv fn Checker.by_variance(mut c: Checker, p: Program, key: SymbolRef, s: TyId,
 priv fn Checker.structural(mut c: Checker, p: Program, s: TyId, t: TyId) -> bool {
     let from = c.pool.kind(s)
     let want = c.shape(p, t)
+    // With `[key: string]: any` beside it, no index signature of any asks for anything.
+    let everything = for field in c.pool.get(want).fields { if field.index && field.name == NAME_STRING { break true } } else { false }
     for i in 0..c.pool.get(want).fields.len() {
         let field = c.pool.get(want).fields[i]
-        if field.index { if !c.relate_index(p, s, field) { return false }; continue }
+        if field.index { if !(everything && c.relation != .Strict && from.object_like() && c.force(p, field.ty) == TY_ANY) && !c.relate_index(p, s, field) { return false }; continue }
         if field.name == NAME_CALL || field.name == NAME_NEW {
             if !c.has_signatures(p, s, t, field.ty, field.name == NAME_NEW) { return false }
             continue
         }
         if from == .Class && field.name == NAME_PROTOTYPE { continue }
         let .Some(have) = c.find_field(p, s, field.name) else {
-            if field.flags.optional { continue }
+            if field.flags.optional && (!(c.relation is .Subtype | .Strict) || c.pool.get(s).literal || from == .Tuple || from == .Array && c.pool.part(s, 0) == TY_NEVER) { continue }
             return false
         }
-        if have.flags.optional && !field.flags.optional { return false }
+        if have.flags.optional && !field.flags.optional && c.relation != .Compare { return false }
         if (have.flags.visibility != .Public || field.flags.visibility != .Public) && have.owner != field.owner {
             // A subclass may redeclare what is protected in its base.
             if have.flags.visibility == .Private || field.flags.visibility != .Protected { return false }
@@ -708,12 +852,12 @@ priv fn Checker.structural(mut c: Checker, p: Program, s: TyId, t: TyId) -> bool
 
 priv fn Checker.relate_index(mut c: Checker, p: Program, s: TyId, want: FieldData) -> bool {
     let wanted = c.force(p, want.ty)
-    if wanted == TY_ANY && want.name == NAME_STRING && c.pool.kind(s).object_like() { return true }
+    if wanted == TY_ANY && want.name == NAME_STRING && c.pool.kind(s).object_like() && c.relation != .Strict { return true }
     if c.index_of(p, s, want.name) is .Some(own) { return c.assignable(p, own.ty, wanted) }
     let kind = c.pool.kind(s)
     // Only an anonymous type is known to have no other members.
     let anonymous = kind is .Module | .Intersection || (kind == .Object && (c.pool.get(s).target.is_none() || c.pool.get(s).node > 0))
-    if !anonymous { return false }
+    if !anonymous || (c.relation == .Strict && !c.pool.get(s).literal && kind != .Intersection) { return false }
     if kind == .Intersection {
         for i in 0..c.pool.arity(s) { if !c.relate_index(p, c.force(p, c.pool.part(s, i)), want) { return false } }
         return true
@@ -722,7 +866,7 @@ priv fn Checker.relate_index(mut c: Checker, p: Program, s: TyId, want: FieldDat
     for i in 0..c.pool.get(whole).fields.len() {
         let have = c.pool.get(whole).fields[i]
         if have.index || (want.name == NAME_NUMBER && !numeric_key(c.pool.text(have.name))) { continue }
-        if (want.name == NAME_SYMBOL) != c.pool.text(have.name).starts_with("[") { continue }
+        if (want.name == NAME_SYMBOL) != symbol_name(c.pool.text(have.name)) { continue }
         if !(want.name == NAME_STRING || want.name == NAME_NUMBER || want.name == NAME_SYMBOL) { continue }
         let value = c.force(p, have.ty)
         if have.flags.optional { value = c.without_undefined(p, value) }
@@ -754,14 +898,14 @@ priv fn Checker.has_signatures(mut c: Checker, p: Program, s: TyId, t: TyId, ask
             return true
         }
     }
-    for one in wanted { if !c.has_signature(p, s, one, construct) { return false } }
+    for one in wanted { if !c.has_signature(p, s, one, construct, wanted.len() > 1) { return false } }
     true
 }
 
-priv fn Checker.has_signature(mut c: Checker, p: Program, s: TyId, wanted: TyId, construct: bool) -> bool {
+priv fn Checker.has_signature(mut c: Checker, p: Program, s: TyId, wanted: TyId, construct: bool, overloaded: bool) -> bool {
     let own = c.signatures_of(p, s, construct)
     // Overloads are compared without their type parameters.
-    let erase = own.len() > 1
+    let erase = overloaded || own.len() > 1 || c.relation == .Compare
     for one in own { if c.relate_signatures(p, one, wanted, erase, .No) { return true } }
     own.is_empty() && c.apparent(p, s) == TY_ANY
 }
@@ -822,7 +966,7 @@ priv fn Checker.relate_plain(mut c: Checker, p: Program, s: TyId, t: TyId, callb
     let given = c.pool.get(s).fields.len()
     let wanted = c.pool.get(t).fields.len()
     let rest = c.pool.get(t).variadic()
-    if c.required_count(p, s) > wanted && !rest { return false }
+    if (if c.relation == .Strict { given } else { c.required_count(p, s) }) > wanted && !rest { return false }
     let loose = c.pool.get(t).bivariant || c.pool.get(s).bivariant || !c.strict
     for i in 0..if c.pool.get(s).variadic() { std.num.max(given, wanted) } else { given } {
         if i >= wanted && !rest { break }
@@ -840,7 +984,7 @@ priv fn Checker.relate_plain(mut c: Checker, p: Program, s: TyId, t: TyId, callb
     c.assignable(p, actual, expected) || (callback == .Loose && c.assignable(p, expected, actual))
 }
 
-priv fn Checker.erased(mut c: Checker, p: Program, sig: TyId) -> TyId {
+fn Checker.erased(mut c: Checker, p: Program, sig: TyId) -> TyId {
     let args: Vec<TyId> = []
     for _ in 1..c.pool.arity(sig) { args.push(TY_ANY) }
     c.explicit(p, sig, args)
@@ -881,41 +1025,6 @@ fn Checker.parameter_at(mut c: Checker, p: Program, sig: TyId, i: u64) -> Option
 fn Checker.comparable(mut c: Checker, p: Program, a: TyId, b: TyId) -> bool {
     let left = c.apparent(p, a)
     let right = c.apparent(p, b)
-    if c.assignable(p, left, right) || c.assignable(p, right, left) { return true }
     if (left == TY_UNKNOWN || left == TY_ANY) || (right == TY_UNKNOWN || right == TY_ANY) { return true }
-    for pair in [(left, right), (right, left)] {
-        if c.pool.kind(pair.0) != .Union { continue }
-        for i in 0..c.pool.arity(pair.0) { if c.comparable(p, c.pool.part(pair.0, i), pair.1) { return true } }
-        return false
-    }
-    let from = c.pool.kind(left)
-    let to = c.pool.kind(right)
-    if from.primitive() && to.primitive() {
-        if from == .Enum || to == .Enum { return c.pool.base(left) == c.pool.base(right) && c.pool.get(left).target != c.pool.get(right).target && (from != .Enum || to != .Enum) }
-        return c.pool.base(left) == c.pool.base(right) && !(from.unit() && to.unit())
-    }
-    if from.primitive() || to.primitive() { return false }
-    if to == .Intersection && from is .Array | .Tuple { return c.comparable(p, right, left) }
-    if from == .Intersection && to is .Array | .Tuple {
-        for i in 0..c.pool.arity(left) { if c.pool.kind(c.pool.part(left, i)) is .Array | .Tuple && c.comparable(p, c.pool.part(left, i), right) { return true } }
-        return false
-    }
-    if from is .Array | .Tuple && to is .Array | .Tuple { return c.comparable(p, c.element_of(p, left) ?? TY_ANY, c.element_of(p, right) ?? TY_ANY) }
-    if from is .Function | .Overloads && to is .Function | .Overloads { return from == to }
-    if !(from is .Object | .Intersection | .Function | .Overloads) || !(to is .Object | .Intersection | .Function | .Overloads) { return false }
-    // Shared members must not exclude each other.
-    let names: Vec<Name> = []
-    c.property_names(p, right, mut names)
-    for name in names {
-        let .Some(want) = c.find_own(p, right, name) else { continue }
-        let .Some(have) = c.find_own(p, left, name) else {
-            if want.flags.optional { continue }
-            return false
-        }
-        if have.ty != want.ty && !c.assignable(p, have.ty, want.ty) && !c.assignable(p, want.ty, have.ty) {
-            if c.pool.kind(have.ty).primitive() || c.pool.kind(want.ty).primitive() || c.pending.len() > 0 { return false }
-            if !c.comparable(p, have.ty, want.ty) { return false }
-        }
-    }
-    true
+    c.assignable(p, left, right) || c.related(p, left, right, .Compare) || c.related(p, right, left, .Compare)
 }

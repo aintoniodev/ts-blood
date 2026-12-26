@@ -111,7 +111,7 @@ fn Parser.prefix(mut p: Parser) -> Node {
     }
     if p.is_yield() {
         let n = p.leaf(.Unary)
-        if p.at("*") && !p.line_before() { p.bump(); n.add(p.expr(2)) }
+        if p.at("*") && !p.line_before() { p.bump(); n.flags.generator = true; n.add(p.expr(2)) }
         else if !p.line_before() && p.starts_expression(p.index) { n.add(p.expr(2)) }
         return p.finish(move n)
     }

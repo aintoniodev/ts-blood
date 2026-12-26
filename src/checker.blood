@@ -6,7 +6,22 @@ namespace tsblood
 struct Fact { key: SymbolRef, path: Name = NO_NAME, value: TyId, killed: bool = false, hash: u64 = 0 }
 
 // `inferred` is the union of the returned types while it is still being built.
-struct ReturnFrame { expected: TyId, inferred: TyData, yielded: TyData, annotated: bool, is_async: bool, generator: bool }
+@derive(Copy)
+struct Deciding { pair: TypePair, at: u64 }
+
+struct ReturnFrame {
+    expected: TyId,
+    inferred: TyData,
+    yielded: TyData,
+    annotated: bool,
+    is_async: bool,
+    generator: bool,
+    // What a generator is expected to yield, and what it is sent back.
+    yields: TyId = TY_ANY,
+    sent: TyId = TY_ANY,
+    // Whether some `return` has a value.
+    valued: bool = false,
+}
 
 // An expression's type depends on what is expected of it and on the names in view.
 @derive(Copy, Eq, Hash)
@@ -17,6 +32,11 @@ struct LocalKey { symbol: SymbolRef, context: u64 }
 
 @derive(Copy, Eq, Hash)
 struct MemberKey { symbol: SymbolRef, name: Name }
+
+// Which question a comparison of two types answers: may one be assigned to the
+// other, is it a special case that a union can leave out, or can they overlap.
+@derive(Copy, Eq)
+enum Relation { Assign, Subtype, Strict, Compare }
 
 // Library declarations the language itself refers to.
 struct Globals {
@@ -77,6 +97,10 @@ struct Checker {
     free_spans: Map<u64, Span> = Map.new<u64, Span>(),
     // Aliases being resolved, and the one found to contain itself.
     resolving: Vec<InstanceKey> = [],
+    // The members a type declares itself, while those it inherits are found.
+    outlines: Vec<TypePair> = [],
+    // How many types were having their members listed when each began.
+    resolving_at: Vec<u64> = [],
     circular: Option<SymbolRef> = .None,
     instances: Map<InstanceKey, TyId> = Map.new<InstanceKey, TyId>(),
     replaced: Map<TypePair, TyId> = Map.new<TypePair, TyId>(),
@@ -86,10 +110,17 @@ struct Checker {
     shaping: Vec<TyId> = [],
     // Shapes that mention `this`, which a subtype has to rebuild for itself.
     self_typed: Map<TyId, bool> = Map.new<TyId, bool>(),
+    // Members of such types as seen by another receiver.
+    received: Map<TypePair, TyId> = Map.new<TypePair, TyId>(),
     signatures: Map<TyId, TyId> = Map.new<TyId, TyId>(),
     constraints: Map<TyId, TyId> = Map.new<TyId, TyId>(),
     constructors: Map<SymbolRef, TyId> = Map.new<SymbolRef, TyId>(),
     relations: Map<TypePair, bool> = Map.new<TypePair, bool>(),
+    relation: Relation = .Assign,
+    // Answers of the relations not in use at the moment.
+    subtypes: Map<TypePair, bool> = Map.new<TypePair, bool>(),
+    cases: Map<TypePair, bool> = Map.new<TypePair, bool>(),
+    overlapping: Map<TypePair, bool> = Map.new<TypePair, bool>(),
     // Comparisons in progress count as true; `lowest` is the oldest one relied on.
     pending: Vec<TypePair> = [],
     lowest: u64 = NOTHING_ASSUMED,
@@ -108,13 +139,33 @@ struct Checker {
     initializing: Option<Initializing> = .None,
     reversing: u64 = 0,
     variances: Map<SymbolRef, u64> = Map.new<SymbolRef, u64>(),
+    // The same for conditional types, by scope and position in what they capture.
+    scope_variances: Map<SymbolRef, u64> = Map.new<SymbolRef, u64>(),
     values: Map<SymbolRef, TyId> = Map.new<SymbolRef, TyId>(),
     local_values: Map<LocalKey, TyId> = Map.new<LocalKey, TyId>(),
     evaluating: Vec<SymbolRef> = [],
+    // How often a variable was read while its own type was being worked out.
+    cycles: u64 = 0,
+    // The same for types being forced; both stacks share one count of depth,
+    // and this is the depth of the oldest that was led back to.
+    oldest_cycle: u64 = NOTHING_ASSUMED,
+    // The tests of conditional types being answered.
+    deciding: Vec<Deciding> = [],
+    evaluating_at: Vec<u64> = [],
+    forcing_at: Vec<u64> = [],
     memo: Map<MemoKey, TyId> = Map.new<MemoKey, TyId>(),
     facts: Vec<Fact> = [],
     locals: Vec<Fact> = [],
     receivers: Vec<TyId> = [],
+    shells: Vec<Shell> = [],
+    // Code that cannot run was reported since control last got through.
+    dead_noted: bool = false,
+    // What `this` is in the functions of the object literal being typed.
+    literal_this: TyId = TY_ANY,
+    // What a ThisType<> around says it is for the literals inside.
+    marked_this: TyId = TY_ANY,
+    // `noImplicitThis`.
+    untyped_this: bool = true,
     returns: Vec<ReturnFrame> = [],
     in_constructor: bool = false,
     // Whether the code reached so far cannot run on.
@@ -123,16 +174,27 @@ struct Checker {
     groups: Vec<PatternGroup> = [],
     group_of: Map<SymbolRef, u64> = Map.new<SymbolRef, u64>(),
     aliasing: bool = false,
+    // The variable or member a pattern is about to take apart.
+    taken_from: Option<Path> = .None,
     jumps: Vec<JumpTarget> = [],
     // While a callback is typed for a call: its type parameters as known so far.
     unsolved: TyId = TY_NEVER,
+    // What a call knows so far of its type parameters, for the calls among its
+    // arguments; never when there is none.
+    learned: TyId = TY_NEVER,
     // The type parameters of the calls being worked out.
     solving: Vec<SymbolRef> = [],
+    // The object of the member about to be read is written to.
+    writing: bool = false,
+    // Type parameters made for one call each, and the signatures using them.
+    fresh: Vec<FreshSlot> = [],
+    renames: Map<TypePair, TyId> = Map.new<TypePair, TyId>(),
 }
 
 fn new_checker(p: Program) -> Checker {
     let opt = p.options
     Checker {
+        untyped_this: opt.implicit_this ?? opt.strict,
         strict: opt.strict, nulls: opt.strict_nulls ?? opt.strict, implicit: opt.implicit_any ?? opt.strict,
         pool: TyPool.new(), globals: p.globals(),
     }
@@ -186,7 +248,7 @@ fn Checker.context(c: Checker) -> u64 {
     let facts = if c.facts.is_empty() { 0u64 } else { c.facts[c.facts.len() - 1].hash }
     let locals = if c.locals.is_empty() { 0u64 } else { c.locals[c.locals.len() - 1].hash }
     let receiver = if c.receivers.is_empty() { 0u64 } else { c.receivers[c.receivers.len() - 1].id.to_u64() + 1 }
-    let hash = mix(mix(mix(facts, locals), receiver), c.unsolved.id.to_u64())
+    let hash = mix(mix(mix(facts, locals), receiver), mix(c.unsolved.id.to_u64(), c.learned.id.to_u64()))
     for i in c.barrier..c.env.len() { hash = mix(hash, c.env[i].value.id.to_u64()) }
     hash
 }
@@ -230,7 +292,9 @@ fn Checker.known_property(mut c: Checker, p: Program, t: TyId, name: Name) -> bo
     if !(kind is .Object | .Array | .Tuple) || c.pool.get(t).open || t == TY_EMPTY { return true }
     let whole = c.shape(p, t)
     if c.pool.get(whole).fields.is_empty() || c.pool.get(t).target.is_some() && c.pool.get(t).target == c.globals.object { return true }
-    c.find_own(p, t, name).is_some() || c.index_for(p, t, name).is_some()
+    if c.find_own(p, t, name).is_some() || c.index_for(p, t, name).is_some() { return true }
+    // A string index takes a member named by a symbol too.
+    symbol_name(c.pool.text(name)) && c.index_of(p, t, NAME_STRING).is_some()
 }
 
 // The members of a union a literal can still mean, going by its unit properties.
@@ -263,7 +327,7 @@ priv fn Checker.overlaps(mut c: Checker, p: Program, from: TyId, to: TyId) -> bo
 }
 
 // Report the first property of an object literal its target does not declare.
-priv fn Checker.excess(mut c: Checker, p: Program, n: Node, source: TyId, wanted: TyId) -> bool {
+fn Checker.excess(mut c: Checker, p: Program, n: Node, source: TyId, wanted: TyId) -> bool {
     let from = c.pool.kind(source)
     let target = c.force(p, wanted)
     let to = c.pool.kind(target)
@@ -281,7 +345,7 @@ priv fn Checker.excess(mut c: Checker, p: Program, n: Node, source: TyId, wanted
     let choices = c.discriminated(p, target, source)
     for i in 0..c.pool.get(source).fields.len() {
         let field = c.pool.get(source).fields[i]
-        if field.index { continue }
+        if field.index || field.pos.offset == 0 { continue }
         let at = field_at(field.pos, n.scope_id)
         if !c.known_property(p, choices, field.name) {
             c.error(p, at, 2353, "Object literal may only specify known properties, and '${c.pool.text(field.name)}' does not exist in type '${c.show(target)}'.")
@@ -358,6 +422,7 @@ fn Checker.weak(mut c: Checker, p: Program, t: TyId) -> bool {
 }
 
 fn Checker.unlike_weak(mut c: Checker, p: Program, source: TyId, target: TyId) -> bool {
+    if c.relation == .Compare { return false }
     let kind = c.pool.kind(source)
     if !(kind.primitive() || kind.object_like() || kind == .Intersection) || kind.is_nullish() || kind == .NonPrimitive || source == TY_EMPTY { return false }
     if !c.weak(p, target) { return false }
@@ -419,7 +484,7 @@ fn Checker.missing_module(mut c: Checker, p: Program, at: Node, spec: str) {
     if p.files[p.file_of(at)].untyped.get_cloned_str(spec) is .Some(path) {
         if path.ends_with(".json") {
             if !p.options.resolve_json { c.error(p, at, 2732, "Cannot find module '$spec'. Consider using '--resolveJsonModule' to import module with '.json' extension.") }
-        } else if c.implicit { c.error(p, at, 7016, "Could not find a declaration file for module '$spec'. '$path' implicitly has an 'any' type.") }
+        } else if c.implicit && !p.options.allow_js { c.error(p, at, 7016, "Could not find a declaration file for module '$spec'. '$path' implicitly has an 'any' type.") }
         return
     }
     c.error(p, at, 2307, "Cannot find module '$spec' or its corresponding type declarations.")
@@ -428,7 +493,7 @@ fn Checker.missing_module(mut c: Checker, p: Program, at: Node, spec: str) {
 fn Checker.import_equals(mut c: Checker, p: Program, n: Node) {
     if n.child(.ModuleName) is .Some(spec) {
         if p.dependency(p.file_of(n), spec.text) is .Some(target) {
-            if !p.files[target].is_module { c.error(p, spec, 2306, "File '${p.files[target].path}' is not a module.") }
+            if !p.files[target].is_module && !javascript(p.files[target].path) && p.bindings.ambient_module(spec.text).is_none() { c.error(p, spec, 2306, "File '${p.files[target].path}' is not a module.") }
         } else if p.bindings.ambient_module(spec.text).is_none() { c.missing_module(p, spec, spec.text) }
         return
     }
@@ -449,14 +514,19 @@ fn Checker.imports(mut c: Checker, p: Program, n: Node) {
         }
         return
     }
+    // `import "x"` runs the module and asks nothing of it.
+    let bare = n.kind == .Import && n.children.len() == 1
     let .Some(target) = p.dependency(file, n.text) else {
-        if p.bindings.ambient_module(n.text).is_none() && n.child(.ModuleName) is .Some(spec) {
-            c.missing_module(p, spec, n.text)
+        if p.bindings.ambient_module(n.text).is_none() && !(bare && !p.options.check_side_effects) && n.child(.ModuleName) is .Some(spec) {
+            // `import {} from "x"` has no names either.
+            let written = p.files[file].source[n.pos.offset..spec.pos.offset]
+            if bare && !written.contains("{") && p.files[file].untyped.get_cloned_str(n.text).is_none() { c.error(p, spec, 2882, "Cannot find module or type declarations for side-effect import of '${n.text}'.") }
+            else { c.missing_module(p, spec, n.text) }
         }
         return
     }
     if !p.files[target].is_module && n.child(.ModuleName) is .Some(spec) {
-        c.error(p, spec, 2306, "File '${p.files[target].path}' is not a module.")
+        if !bare && !javascript(p.files[target].path) && p.bindings.ambient_module(n.text).is_none() { c.error(p, spec, 2306, "File '${p.files[target].path}' is not a module.") }
         return
     }
     for item in n.children {

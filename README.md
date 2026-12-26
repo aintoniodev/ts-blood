@@ -42,6 +42,8 @@ ts-blood [file.ts ... | -p <directory-or-tsconfig.json>]
   --rootDir <dir>             --outDir <dir>
   --target <edition>          --lib <name,name...>
   --noLib [true|false]        --typeRoots <dir,dir...>
+  --noUnusedLocals            --noUnusedParameters
+  --experimentalDecorators    --noCheck
   --singleThreaded            --checkers <positive integer>     --fast
   --listFilesOnly             --ignoreConfig
   --version                   --help
@@ -52,8 +54,12 @@ directory. Project mode understands JSON with comments and trailing commas,
 `files`, `include`, `exclude`, `strict`, `skipLibCheck`, `noEmit`, `baseUrl`,
 `paths`, `rootDir`, `outDir`, `target`, `module`, `moduleResolution`,
 `customConditions`, `types`, `typeRoots`, `resolveJsonModule`, `allowJs`,
-`checkJs`, `jsx`, `lib` and `noLib`. `extends` takes a path, a package or an array of them;
-inherited paths stay relative to the file that sets them. `target` picks the default
+`checkJs`, `jsx`, `jsxFactory`, `jsxFragmentFactory`, `reactNamespace`, `lib`, `noLib`,
+`noUnusedLocals`, `noUnusedParameters`, `noImplicitThis`, `allowUnreachableCode`,
+`experimentalDecorators`, `noUncheckedSideEffectImports` and `noCheck`. `module` is
+`esnext` unless given, so `export =` and `import x = require()` need another one;
+`moduleResolution` `node16` or `nodenext` needs a Node.js `module`. `extends` takes a
+path, a package or an array of them; inherited paths stay relative to the file that sets them. `target` picks the default
 library; the emitter preserves modern JS and ES modules rather than downlevelling them.
 
 Imports resolve as in `bundler`, `node16` and `nodenext`: relative files with

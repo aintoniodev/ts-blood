@@ -49,6 +49,8 @@ pub struct Modifiers {
     generator: bool = false,
     // The name is a computed key that is not a literal; its expression is the first child.
     computed: bool = false,
+    // The name is a number written as a string, so `keyof` gives a string.
+    quoted: bool = false,
     // `in T` and `out T`.
     consumed: bool = false,
     produced: bool = false,

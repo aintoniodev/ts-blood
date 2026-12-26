@@ -1,6 +1,19 @@
 namespace tsblood
 
 // Whether what is expected of an expression can change the types inside it.
+// Whether a function says `this` without declaring what that is.
+priv fn uses_this(n: Node) -> bool {
+    if n.child(.Parameters) is .Some(params) && !params.children.is_empty() && params.children[0].text == "this" { return false }
+    if n.child(.Block) is .Some(body) { mentions_receiver(body) } else { false }
+}
+
+priv fn mentions_receiver(n: Node) -> bool {
+    if n.kind == .This { return true }
+    if n.kind is .Function | .Method | .Class { return false }
+    for child in n.children { if mentions_receiver(child) { return true } }
+    false
+}
+
 fn context_sensitive(n: Node) -> bool {
     match n.kind {
         .Arrow | .Function | .Method => {
@@ -8,6 +21,7 @@ fn context_sensitive(n: Node) -> bool {
             if n.child(.Parameters) is .Some(params) {
                 for param in params.children { if !param.has(.Annotation) && param.text != "this" { return true } }
             }
+            if n.kind != .Arrow && uses_this(n) { return true }
             if n.child(.Initializer) is .Some(body) { return context_sensitive(body.children[0]) }
             false
         },
@@ -100,6 +114,8 @@ fn Checker.check_function(mut c: Checker, p: Program, n: Node, contextual: TyId)
     let locals = c.locals.len()
     let facts = c.facts.len()
     let receivers = c.receivers.len()
+    let around = std.mem.replace(mut c.literal_this, TY_ANY)
+    c.marked_this = TY_ANY
     let written = c.signature(p, c.lazy(p, .Function, n))
     let sig = c.pool.get(written).to_owned()
     for i in 1..sig.parts.len() { if c.pool.get(sig.parts[i]).target is .Some(key) { c.bind_type(key, sig.parts[i]) } }
@@ -119,6 +135,12 @@ fn Checker.check_function(mut c: Checker, p: Program, n: Node, contextual: TyId)
     c.initializing = .None
     c.in_constructor = n.kind == .Constructor || (n.kind == .Arrow && c.in_constructor)
     if n.kind == .Function { c.receivers.push(TY_ANY) }
+    if n.kind is .Function | .Method {
+        let asked: Option<TyId> = if expected_sig is .Some(wanted) { c.wanted_this(wanted) } else { .None }
+        let owner = asked ?? around
+        if c.unsolved != TY_NEVER { let mapping = c.unsolved; owner = c.substitute(p, owner, mapping) }
+        if owner != TY_ANY { c.receivers.push(c.force(p, owner)) }
+    }
     if !c.facts.is_empty() { c.forget_assigned(p, n.kind == .Arrow) }
     if n.child(.Parameters) is .Some(params) {
         let i = 0u64
@@ -137,12 +159,16 @@ fn Checker.check_function(mut c: Checker, p: Program, n: Node, contextual: TyId)
                     let settled = if c.unsolved == TY_NEVER { found } else { let mapping = c.unsolved; c.substitute(p, found, mapping) }
                     if param.has(.Initializer) && c.nulls { settled = c.without_undefined(p, settled) }
                     sig.fields[i].ty = settled
-                } else if !param.has(.Initializer) { c.implicit_parameter(p, param) }
+                } else if !param.has(.Initializer) && !(n.flags.setter && p.getter_beside(n).is_some()) { c.implicit_parameter(p, param) }
             }
             let value = sig.fields[i].ty
             if param.child(.Initializer) is .Some(init) {
                 let actual = c.contextual(p, init.children[0], if annotated { value } else { TY_ANY })
-                if annotated { c.compare_at(p, param, .Some(init.children[0]), actual, value, 2322) }
+                if annotated {
+                    c.compare_at(p, param, .Some(init.children[0]), actual, value, 2322)
+                    // The initializer steps in for undefined, so the body never sees it.
+                    if c.nulls && !c.pool.has_kind(actual, .Undefined) { value = c.without_undefined(p, c.force(p, value)) }
+                }
             }
             if param.flags.optional && c.nulls { value = c.pool.either(c.force(p, value), TY_UNDEFINED) }
             c.bind_pattern(p, param, value)
@@ -154,10 +180,12 @@ fn Checker.check_function(mut c: Checker, p: Program, n: Node, contextual: TyId)
     let declared = if annotated { c.force(p, sig.parts[0]) } else { TY_ANY }
     let expected = if annotated { declared } else if expected_sig is .Some(wanted) { c.force(p, c.pool.result(wanted)) } else { TY_ANY }
     if c.pool.kind(expected) == .Predicate { expected = if c.pool.get(expected).readonly { TY_VOID } else { TY_BOOLEAN } }
+    let yields = if n.flags.generator { c.yield_context(p, expected, n.flags.is_async) } else { TY_ANY }
+    let sent = if n.flags.generator { c.generator_part(p, expected, 2) } else { TY_ANY }
     if n.flags.generator { expected = c.generator_part(p, expected, 1) }
     if n.flags.is_async && !n.flags.generator { expected = c.awaited(p, expected) }
     if n.has(.Block) || n.has(.Initializer) {
-        c.returns.push(ReturnFrame { expected, inferred: ty(.Union), yielded: ty(.Union), annotated, is_async: n.flags.is_async, generator: n.flags.generator })
+        c.returns.push(ReturnFrame { expected, inferred: ty(.Union), yielded: ty(.Union), annotated, is_async: n.flags.is_async, generator: n.flags.generator, yields, sent })
         if n.child(.Block) is .Some(body) { c.check_statement(p, body) }
         else if n.child(.Initializer) is .Some(body) { c.return_value(p, body.children[0], body.children[0]) }
         let frame = c.returns.pop() ?? ReturnFrame { expected: TY_ANY, inferred: ty(.Any), yielded: ty(.Any), annotated: false, is_async: false, generator: false }
@@ -220,7 +248,23 @@ priv fn Checker.infer_predicate(mut c: Checker, p: Program, n: Node, mut sig: Ty
 
 // Part `i` of the Generator<Yield, Return, Next> a generator is declared to give.
 priv fn Checker.generator_part(mut c: Checker, p: Program, t: TyId, i: u64) -> TyId {
-    if c.pool.kind(t) == .Object && c.pool.arity(t) > i && c.pool.text(c.pool.get(t).name).ends_with("Generator") { c.pool.part(t, i) } else { TY_ANY }
+    if c.pool.kind(t) == .Union {
+        let all = ty(.Union)
+        for at in 0..c.pool.arity(t) {
+            let found = c.generator_part(p, c.force(p, c.pool.part(t, at)), i)
+            if found != TY_ANY { c.pool.include(mut all, found) }
+        }
+        return if all.parts.is_empty() { TY_ANY } else { c.pool.collapse(move all) }
+    }
+    if c.pool.kind(t) == .Object && c.pool.arity(t) > i && (c.pool.text(c.pool.get(t).name) is "Generator" | "AsyncGenerator" | "Iterator" | "AsyncIterator" | "IterableIterator" | "AsyncIterableIterator" | "Iterable" | "AsyncIterable") { c.pool.part(t, i) } else { TY_ANY }
+}
+
+// What a generator declared to give `t` may yield.
+priv fn Checker.yield_context(mut c: Checker, p: Program, t: TyId, is_async: bool) -> TyId {
+    if (t == TY_ANY || t == TY_UNKNOWN) { return TY_ANY }
+    let part = c.generator_part(p, t, 0)
+    if part != TY_ANY || c.pool.kind(t) == .Union { return c.force(p, part) }
+    c.iterated(p, t, is_async) ?? TY_ANY
 }
 
 priv fn Checker.finish_function(mut c: Checker, p: Program, n: Node, mut sig: TyData, move frame: ReturnFrame) {
@@ -228,8 +272,10 @@ priv fn Checker.finish_function(mut c: Checker, p: Program, n: Node, mut sig: Ty
     let nothing = frame.inferred.kind == .Union && frame.inferred.parts.is_empty()
     if frame.generator {
         if frame.annotated { return }
-        let yielded = c.pool.widen(c.pool.collapse(move frame.yielded))
-        let returned = if nothing { TY_VOID } else { c.pool.widen(c.pool.collapse(move frame.inferred)) }
+        let yielded = c.reduced_union(p, move frame.yielded)
+        if !c.wants_literal(p, frame.yields, yielded) { yielded = c.pool.widen(yielded) }
+        let returned = if nothing { TY_VOID } else { c.reduced_union(p, move frame.inferred) }
+        if !c.wants_literal(p, frame.expected, returned) { returned = c.pool.widen(returned) }
         sig.parts[0] = if p.bindings.own(0, if frame.is_async { "AsyncGenerator" } else { "Generator" }) is .Some(key) { c.declared(p, key, [yielded, returned, TY_ANY]) } else { TY_ANY }
         return
     }
@@ -237,6 +283,7 @@ priv fn Checker.finish_function(mut c: Checker, p: Program, n: Node, mut sig: Ty
         let expected = frame.expected
         if !ends || (expected == TY_VOID || expected == TY_ANY || expected == TY_UNDEFINED || expected == TY_UNKNOWN) || c.pool.has_kind(expected, .Void) || c.pool.has_kind(expected, .Any) { return }
         let at = if n.child(.Annotation) is .Some(written) { written.children[0] } else { n }
+        if nothing && n.flags.getter { c.error(p, n, 2378, "A 'get' accessor must return a value."); return }
         if expected == TY_NEVER { c.error(p, at, 2534, "A function returning 'never' cannot have a reachable end point.") }
         else if nothing {
             if !c.pool.has_kind(expected, .Undefined) { c.error(p, at, 2355, "A function whose declared type is neither 'undefined', 'void', nor 'any' must return a value.") }
@@ -246,12 +293,14 @@ priv fn Checker.finish_function(mut c: Checker, p: Program, n: Node, mut sig: Ty
         return
     }
     let result = TY_VOID
+    if nothing && ends && n.flags.getter { c.error(p, n, 2378, "A 'get' accessor must return a value.") }
     if nothing {
         // Only a function expression that never ends has the type never.
         if !n.has(.Block) || !ends && n.kind is .Arrow | .Function && (n.kind == .Arrow || n.text.is_empty()) { result = TY_NEVER }
-    } else {
+        else if frame.expected == TY_UNDEFINED { result = TY_UNDEFINED }
+    } else if frame.valued || !n.has(.Block) || frame.expected == TY_UNDEFINED {
         if ends && n.has(.Block) && c.nulls { c.pool.include(mut frame.inferred, TY_UNDEFINED) }
-        result = c.pool.collapse(move frame.inferred)
+        result = c.reduced_union(p, move frame.inferred)
         let kind = c.pool.kind(result)
         if kind.unit() && !c.wants_literal(p, frame.expected, result) { result = c.pool.widen(result) }
         result = c.pool.plain(result)
@@ -271,6 +320,7 @@ fn Checker.return_value(mut c: Checker, p: Program, at: Node, expr: Node) {
     let bare = expr.kind == .Return
     let context = if c.returns[i].is_async && expected != TY_ANY { c.pool.either(expected, c.promise_of(p, expected)) } else { expected }
     let actual = if bare { TY_UNDEFINED } else { c.contextual(p, expr, context) }
+    if !bare { c.returns[i].valued = true }
     if c.returns[i].is_async { actual = c.awaited(p, actual) }
     if c.returns[i].annotated && !(expected == TY_VOID && bare) && !(expected == TY_VOID && c.in_constructor) {
         if bare { c.compare(p, at, actual, expected, 2322) } else { c.compare_at(p, at, .Some(expr), actual, expected, 2322) }
@@ -278,12 +328,28 @@ fn Checker.return_value(mut c: Checker, p: Program, at: Node, expr: Node) {
     c.pool.include(mut c.returns[i].inferred, actual)
 }
 
-fn Checker.yield_value(mut c: Checker, p: Program, n: Node) -> TyId {
-    let value = if n.children.is_empty() { TY_UNDEFINED } else { c.expression(p, n.children[0]) }
-    if c.returns.is_empty() { return TY_ANY }
+fn Checker.yield_value(mut c: Checker, p: Program, n: Node, expected: TyId) -> TyId {
+    if c.returns.is_empty() { if !n.children.is_empty() { c.evaluate(p, n.children[0]) }; return TY_ANY }
     let i = c.returns.len() - 1
+    let wanted = c.returns[i].yields
+    if n.flags.generator {
+        // What the other generator returns is the value here.
+        let context = if p.bindings.own(0, if c.returns[i].is_async { "AsyncGenerator" } else { "Generator" }) is .Some(key) && (wanted != TY_ANY || expected != TY_ANY) { c.declared(p, key, [if wanted == TY_ANY { TY_UNKNOWN } else { wanted }, if expected == TY_ANY { TY_UNKNOWN } else { expected }, c.returns[i].sent]) } else { TY_ANY }
+        let whole = c.contextual(p, n.children[0], context)
+        let item = c.iterated(p, whole, c.returns[i].is_async) ?? TY_ANY
+        c.pool.include(mut c.returns[i].yielded, item)
+        let given = c.force(p, c.generator_part(p, c.apparent(p, whole), 1))
+        if c.returns[i].annotated && wanted != TY_ANY { c.compare(p, n, item, wanted, 2322) }
+        return given
+    }
+    let context = if c.returns[i].is_async && wanted != TY_ANY { c.pool.either(wanted, c.promise_of(p, wanted)) } else { wanted }
+    let value = if n.children.is_empty() { TY_UNDEFINED } else { c.contextual(p, n.children[0], context) }
+    if c.returns[i].is_async { value = c.awaited(p, value) }
+    if c.returns[i].annotated && wanted != TY_ANY {
+        if n.children.is_empty() { c.compare(p, n, value, wanted, 2322) } else { c.compare_at(p, n.children[0], .Some(n.children[0]), value, wanted, 2322) }
+    }
     c.pool.include(mut c.returns[i].yielded, value)
-    TY_ANY
+    c.returns[i].sent
 }
 
 // An argument is an expression, or one element of a spread tuple.
@@ -327,7 +393,7 @@ fn Checker.call(mut c: Checker, p: Program, n: Node, expected: TyId) -> TyId {
     if callee.kind == .Identifier && callee.text == "import" && n.kind == .Call {
         for i in begin..n.children.len() { c.evaluate(p, n.children[i]) }
         if n.children.len() > begin && n.children[begin].kind == .String && p.dependency(p.file_of(n), unquote(n.children[begin].text)) is .Some(target) {
-            return c.promise_of(p, c.module_value(p, target))
+            return c.promise_of(p, c.imported_whole(c.module_value(p, target)))
         }
         return if n.children.len() > begin && n.children[begin].kind == .String && p.bindings.ambient_module(unquote(n.children[begin].text)) is .Some(key) { c.promise_of(p, c.value(p, key)) }
             else { c.promise_of(p, TY_ANY) }
@@ -338,12 +404,12 @@ fn Checker.call(mut c: Checker, p: Program, n: Node, expected: TyId) -> TyId {
         return TY_VOID
     }
     let value = c.contextual(p, callee, c.applied_at_once(p, n, expected))
-    let nullable = c.nulls && (c.pool.has_kind(value, .Undefined) || c.pool.has_kind(value, .Null))
+    let nullable = c.nulls && (c.pool.has_kind(value, .Undefined) || c.pool.has_kind(value, .Null) || c.pool.has_kind(value, .Void))
     let optional = n.flags.optional || chain_optional(callee)
     if nullable {
         if !optional && c.quiet == 0 {
             let has_null = c.pool.has_kind(value, .Null)
-            let has_undefined = c.pool.has_kind(value, .Undefined)
+            let has_undefined = c.pool.has_kind(value, .Undefined) || c.pool.has_kind(value, .Void)
             let code = if has_null && has_undefined { 2723u64 } else if has_null { 2721u64 } else { 2722u64 }
             let reason = if has_null && has_undefined { "null or undefined" } else if has_null { "null" } else { "undefined" }
             c.error(p, callee, code, "Cannot invoke an object which is possibly '$reason'.")
@@ -374,6 +440,23 @@ priv fn Checker.applied_at_once(mut c: Checker, p: Program, n: Node, expected: T
         for i in given.fields.len()..std.num.max(given.fields.len(), params.children.len()) { given.fields.push(FieldData { name: c.pool.intern("missing$i"), ty: TY_UNDEFINED }) }
     }
     c.pool.alloc(move given)
+}
+
+// Parameters no argument is given for may be left out of such a call.
+priv fn Checker.spare_parameters(mut c: Checker, n: Node, mut sigs: Vec<TyId>) {
+    let callee: view Node = n.children[0]
+    while callee.kind == .Group { callee = callee.children[0] }
+    if !(callee.kind is .Arrow | .Function) { return }
+    let .Some(params) = callee.child(.Parameters) else { return }
+    let given = 0u64
+    for i in 1..n.children.len() { if n.children[i].kind != .TypeArguments { given = given + 1 } }
+    let sig = c.pool.get(sigs[0]).to_owned()
+    if sig.fields.len() != params.children.len() { return }
+    for i in given..std.num.max(given, sig.fields.len()) {
+        if !params.children[i].has(.Annotation) && !params.children[i].flags.rest { sig.fields[i].flags.optional = true }
+        if params.children[i].flags.rest && !params.children[i].has(.Annotation) { sig.fields[i].ty = c.pool.unary(.Array, TY_ANY) }
+    }
+    sigs[0] = c.pool.alloc(move sig)
 }
 
 priv fn Checker.super_signatures(mut c: Checker, p: Program, n: Node) -> Vec<TyId> {
@@ -411,6 +494,10 @@ priv fn Checker.list_method(mut c: Checker, p: Program, callee: Node) -> Vec<TyI
     let fixed = false
     for i in 0..c.pool.arity(whole) {
         let part = c.apparent(p, c.pool.part(whole, i))
+        if c.pool.kind(part) == .Object && c.globals.array is .Some(array) && c.as_base(p, part, array, 0) is .Some(list) {
+            c.pool.include(mut element, c.pool.part(list, 0))
+            continue
+        }
         if !(c.pool.kind(part) is .Array | .Tuple) { return [] }
         fixed = fixed || c.pool.get(part).readonly
         c.pool.include(mut element, c.element_of(p, part) ?? TY_ANY)
@@ -426,6 +513,7 @@ fn Checker.call_value(mut c: Checker, p: Program, n: Node, value: TyId, expected
     let base = c.apparent(p, value)
     if base == TY_ANY || c.pool.kind(base) == .Never { c.loose_arguments(p, n); return if base == TY_ANY { TY_ANY } else { TY_NEVER } }
     let sigs = c.signatures_of(p, base, construct)
+    if !construct && sigs.len() == 1 { c.spare_parameters(n, mut sigs) }
     if sigs.is_empty() && !construct && c.pool.kind(base) == .Union && callee.kind == .Member { sigs = c.list_method(p, callee) }
     let explicit = c.arguments(p, n)
     if sigs.is_empty() {
@@ -511,12 +599,18 @@ fn Checker.choose(mut c: Checker, p: Program, n: Node, sigs: Vec<TyId>, explicit
         return if c.pool.arity(sigs[0]) > 1 { c.explicit(p, sigs[0], explicit) } else { sigs[0] }
     }
     if viable.len() > 1 {
+        // The first overload whose parameters are no more than a wider version
+        // of the arguments wins, then the first that takes them at all.
+        let first: Option<TyId> = .None
+        c.quiet = c.quiet + 1
         for sig in viable {
-            c.quiet = c.quiet + 1
             let applied = c.apply_call(p, n, sig, args, explicit, expected)
-            let fits = c.arguments_fit(p, n, applied, args)
-            c.quiet = c.quiet - 1
-            if !fits { continue }
+            if !c.arguments_fit(p, n, applied, args) { continue }
+            if c.arguments_match(p, n, applied, args) { first = .Some(applied); break }
+            if first.is_none() { first = .Some(applied) }
+        }
+        c.quiet = c.quiet - 1
+        if first is .Some(applied) {
             if c.quiet == 0 { c.check_arguments(p, n, applied, args) }
             return applied
         }
@@ -573,7 +667,19 @@ priv fn Checker.arguments_fit(mut c: Checker, p: Program, n: Node, sig: TyId, ar
     for i in 0..args.items.len() {
         let wanted = c.parameter_at(p, sig, i) ?? continue
         let actual = c.argument_type(p, n, args.items[i], wanted)
+        // A literal with members a parameter does not have is not meant for it.
+        if args.items[i].given.is_none() && c.excess(p, argument_node(n, args.items[i].at), actual, wanted) { return false }
         if !c.assignable(p, actual, wanted) { return false }
+    }
+    true
+}
+
+// Whether every argument is a case of its parameter.
+priv fn Checker.arguments_match(mut c: Checker, p: Program, n: Node, sig: TyId, args: Arguments) -> bool {
+    for i in 0..args.items.len() {
+        let wanted = c.parameter_at(p, sig, i) ?? continue
+        let actual = c.argument_type(p, n, args.items[i], wanted)
+        if !c.related(p, c.pool.regular(actual), wanted, .Subtype) { return false }
     }
     true
 }
@@ -591,17 +697,45 @@ priv fn Checker.check_arguments(mut c: Checker, p: Program, n: Node, sig: TyId, 
 
 // Work out the type arguments of a call. Arguments that need no context go
 // first; what they say types the parameters of the callbacks among the rest.
-priv fn Checker.apply_call(mut c: Checker, p: Program, n: Node, sig: TyId, args: Arguments, explicit: Vec<TyId>, expected: TyId) -> TyId {
-    if c.pool.arity(sig) < 2 { return sig }
+priv fn Checker.apply_call(mut c: Checker, p: Program, n: Node, written: TyId, args: Arguments, explicit: Vec<TyId>, expected: TyId) -> TyId {
+    if c.pool.arity(written) < 2 { return written }
     if !explicit.is_empty() {
-        let applied = c.explicit(p, sig, explicit)
-        if c.quiet == 0 && n.child(.TypeArguments) is .Some(list) { c.check_bounds(p, sig, explicit, list) }
+        let applied = c.explicit(p, written, explicit)
+        if c.quiet == 0 && n.child(.TypeArguments) is .Some(list) { c.check_bounds(p, written, explicit, list) }
         return applied
     }
+    let sig = c.renamed(p, written)
     c.quiet = c.quiet + 1
     let run = c.start_inference(sig)
     let outer = c.unsolved
-    if !(expected == TY_ANY || expected == TY_UNKNOWN) && !c.awaits_solution(expected, 0) { c.infer(p, mut run, expected, c.pool.result(sig), FROM_RETURN) }
+    // What the result has to be already types some of the arguments.
+    let returned = TY_NEVER
+    if !(expected == TY_ANY || expected == TY_UNKNOWN) {
+        // The call around this one may have learned what some of it stands for.
+        let goal = if c.learned == TY_NEVER { expected } else { let known = c.learned; c.substitute(p, expected, known) }
+        c.infer(p, mut run, goal, c.pool.result(sig), FROM_RETURN)
+        if run.found_any() {
+            let env = c.solution(p, sig, run)
+            let known: Vec<Substitution> = []
+            for i in 0..env.len() { if !(run.slots[i].candidates.is_empty() && run.slots[i].contra.is_empty()) && env[i].value != TY_ANY { known.push(env[i]) } }
+            if !known.is_empty() { returned = c.mapping(known) }
+        }
+        if returned == TY_NEVER && c.awaits_solution(goal, 0) {
+            // What the calls around do not know yet still has a known shape.
+            let open: Vec<Substitution> = []
+            for key in c.solving { open.push(Substitution { key, value: TY_ANY }) }
+            let shape = c.substitute(p, goal, c.mapping(open))
+            let guess = c.start_inference(sig)
+            if shape != TY_ANY { c.infer(p, mut guess, shape, c.pool.result(sig), FROM_RETURN) }
+            if guess.found_any() {
+                let env = c.solution(p, sig, guess)
+                let known: Vec<Substitution> = []
+                for i in 0..env.len() { if !guess.slots[i].candidates.is_empty() && c.pool.kind(c.force(p, env[i].value)) is .Tuple | .Array { known.push(env[i]) } }
+                if !known.is_empty() { returned = c.mapping(known) }
+            }
+        }
+    }
+    let learned = std.mem.replace(mut c.learned, TY_NEVER)
     let solving = c.solving.len()
     for slot in run.slots { c.solving.push(slot.key) }
     let plain = c.pool.get(sig).to_owned()
@@ -620,25 +754,70 @@ priv fn Checker.apply_call(mut c: Checker, p: Program, n: Node, sig: TyId, args:
                 continue
             }
             let wanted = c.parameter_at(p, open, i) ?? continue
-            let context = wanted
+            let context = if returned == TY_NEVER || args.items[i].given.is_some() { wanted } else { c.substitute(p, wanted, returned) }
+            // A result that has to be a mutable array outweighs `const T`.
+            if context != wanted && c.asks_const(p, wanted, 0) && !c.asks_mutable(p, context) { context = wanted }
+            if (context == TY_ANY || context == TY_UNKNOWN) { context = wanted }
             if late {
                 context = c.substitute(p, wanted, c.known_so_far(p, sig, run))
+                if returned != TY_NEVER { context = c.substitute(p, context, returned) }
                 let env = c.solution(p, sig, run)
                 c.unsolved = c.mapping(env)
+                // What `this` is in a literal cannot depend on the literal.
+                if at.kind == .Object && c.pool.kind(c.force(p, wanted)) == .Intersection {
+                    let owner = c.this_of_literal(p, wanted)
+                    for j in 0..run.slots.len() { if owner == c.pool.part(sig, j + 1) && !run.slots[j].candidates.is_empty() { run.slots[j].fixed = .Some(env[j].value) } }
+                }
             }
+            if args.items[i].given.is_none() && at.kind != .Identifier && c.pool.get(context).generic && run.found_any() { c.learned = c.known_so_far(p, sig, run) }
             let actual = c.argument_type(p, n, args.items[i], context)
             c.unsolved = outer
+            c.learned = TY_NEVER
+            if c.pool.kind(actual).callable() && c.pool.get(wanted).generic { actual = c.called_as(p, actual, c.substitute(p, wanted, c.known_so_far(p, sig, run))) }
             c.infer(p, mut run, actual, wanted, 0)
         }
     }
     c.solving.truncate(solving)
+    c.learned = learned
     let applied = c.instantiate_signature(p, sig, run)
     c.quiet = c.quiet - 1
     applied
 }
 
+// A generic signature with type parameters of its own for one call, which the
+// same signature used around or inside of it cannot be confused with.
+priv fn Checker.renamed(mut c: Checker, p: Program, sig: TyId) -> TyId {
+    let level = 0u32
+    let made = sig
+    while true {
+        let pair = TypePair { left: sig, right: TyId { id: level } }
+        if c.renames.get_cloned(pair) is .Some(known) { made = known }
+        else {
+            let slots: Vec<TyId> = []
+            for i in 1..c.pool.arity(sig) { slots.push(c.pool.part(sig, i)) }
+            let mapping = c.fresh_slots(slots)
+            let whole = c.pool.get(sig).to_owned()
+            whole.parts = c.substitute_all(p, whole.parts, mapping)
+            for field in mut whole.fields { field.ty = c.substitute(p, field.ty, mapping) }
+            for item in mut whole.env { item.value = c.substitute(p, item.value, mapping) }
+            made = c.pool.alloc(move whole)
+            c.renames.insert(pair, made)
+        }
+        let busy = c.pool.get(c.pool.part(made, 1)).target is .Some(first) && c.solving.contains(first)
+        if !busy { return made }
+        level = level + 1
+    }
+    made
+}
+
+// The type parameter as it was declared.
+fn Checker.origin(c: Checker, key: SymbolRef) -> SymbolRef {
+    if key.scope_id < FRESH_SCOPE { return key }
+    c.pool.get(c.fresh[key.scope_id - FRESH_SCOPE].slot).target ?? THIS_KEY
+}
+
 // Whether `t` mentions a type parameter that a call around is still working out.
-priv fn Checker.awaits_solution(c: Checker, t: TyId, depth: u64) -> bool {
+fn Checker.awaits_solution(c: Checker, t: TyId, depth: u64) -> bool {
     let data = c.pool.get(t)
     if !data.generic || c.solving.is_empty() || depth > 6 { return false }
     if data.kind == .Variable { return data.target is .Some(key) && c.solving.contains(key) }

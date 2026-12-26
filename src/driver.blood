@@ -67,7 +67,8 @@ priv fn link_source(opt: Options, mut resolver: Resolver, mut file: SourceFile, 
     }
     for spec in file.requests {
         let .Some(path) = resolver.resolve(opt, file.path, spec) else { continue }
-        if is_source(path) || (javascript(path) && opt.allow_js) { file.dependencies.insert(spec.clone(), queue.add(move path)) }
+        // JavaScript that comes with a package is not part of the program.
+        if is_source(path) || (javascript(path) && opt.allow_js && !path.contains("/node_modules/")) { file.dependencies.insert(spec.clone(), queue.add(move path)) }
         else { file.untyped.insert(spec.clone(), move path) }
     }
 }
@@ -137,6 +138,10 @@ fn Stats.add_wave(mut s: Stats, loaded: [LoadedFile], wall: u64) {
 // a serial load. They are assigned before loading children: import cycles end.
 pub fn load_program(move options: Options, mut stats: Stats, mut errors: Vec<Diagnostic>) -> Program needs { std.sys.Fs, std.tasks.Tasks } {
     let start = std.perf.now_ns()
+    if options.unpaired_module() is .Some(wanted) {
+        report(mut errors, "", Position {}, 5110, "Option 'module' must be set to '$wanted' when option 'moduleResolution' is set to '$wanted'.")
+        options.no_check = true
+    }
     let paths = try { discover(options)? } catch {
         std.sys.IoError { path, .. } => {
             report(mut errors, "", Position {}, 5083, "Cannot read file '$path'.")

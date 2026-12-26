@@ -43,6 +43,8 @@ pub struct TyData {
     lazy: bool = false,
     readonly: bool = false,
     fresh: bool = false,
+    // Written as an object literal without a spread, so all its members are known.
+    literal: bool = false,
     // Declared as a method, so its parameters compare in both directions.
     bivariant: bool = false,
     is_abstract: bool = false,
@@ -97,7 +99,7 @@ fn TyData.with_field(mut t: TyData, name: Name, value: TyId) { t.put(FieldData {
 
 fn TyData.identical(t: TyData, other: TyData) -> bool {
     t.shape == other.shape && t.kind == other.kind && t.name == other.name && t.target == other.target && t.node == other.node &&
-        t.lazy == other.lazy && t.readonly == other.readonly && t.fresh == other.fresh && t.bivariant == other.bivariant &&
+        t.lazy == other.lazy && t.readonly == other.readonly && t.fresh == other.fresh && t.literal == other.literal && t.bivariant == other.bivariant &&
         t.is_abstract == other.is_abstract && t.parts == other.parts && t.fields == other.fields && t.env == other.env
 }
 
@@ -161,12 +163,17 @@ fn TyPool.widen(mut pool: TyPool, t: TyId) -> TyId {
     let kind = pool.kind(t)
     if kind.is_literal() { return if pool.get(t).fresh { widened(kind) } else { t } }
     if kind == .Enum && pool.get(t).fresh { return pool.part(t, 1) }
+    if kind == .UniqueSymbol { return TY_SYMBOL }
     if kind != .Union { return t }
-    let plain = for part in pool.get(t).parts { if pool.get(part).fresh && !(pool.kind(part) == .Object) { break false } } else { true }
+    let plain = for part in pool.get(t).parts { if pool.kind(part) == .UniqueSymbol || pool.get(part).fresh && !(pool.kind(part) == .Object) { break false } } else { true }
     if plain { return t }
     let result = ty(.Union)
+    let last = TY_NEVER
     for i in 0..pool.arity(t) {
         let part = pool.widen(pool.part(t, i))
+        // The members of one enum all widen to it.
+        if part == last { continue }
+        last = part
         pool.include(mut result, part)
     }
     pool.collapse(move result)
@@ -240,6 +247,7 @@ fn TyPool.include(pool: TyPool, mut result: TyData, member: TyId) {
     if kind == .Union {
         // The members of a union are already distinct.
         if result.parts.is_empty() { result.parts = pool.get(member).parts.clone(); return }
+        if result.parts == pool.get(member).parts { return }
         for item in pool.get(member).parts { pool.include(mut result, item) }
         return
     }
@@ -353,7 +361,8 @@ priv fn TyPool.meet(pool: TyPool, mut result: TyData, member: TyId) -> bool {
         }
         if member == TY_EMPTY || present == TY_EMPTY {
             let rest = if member == TY_EMPTY { present } else { member }
-            if pool.is_nullish(rest) { return false }
+            if pool.kind(rest) is .Null | .Undefined { return false }
+            if pool.kind(rest) == .Void { continue }
             if pool.get(rest).open || pool.kind(rest).pending() { continue }
             result.parts[i] = rest
             return true
@@ -364,7 +373,7 @@ priv fn TyPool.meet(pool: TyPool, mut result: TyData, member: TyId) -> bool {
             if pool.kind(rest).object_like() { result.parts[i] = rest; return true }
             continue
         }
-        if (kind.is_nullish() && other.object_like()) || (other.is_nullish() && kind.object_like()) { return false }
+        if (kind is .Null | .Undefined && other.object_like()) || (other is .Null | .Undefined && kind.object_like()) { return false }
     }
     result.parts.push(member)
     true
@@ -372,6 +381,7 @@ priv fn TyPool.meet(pool: TyPool, mut result: TyData, member: TyId) -> bool {
 
 // Whether a union lists a member with this exact value.
 fn TyPool.contains(pool: TyPool, union_type: TyId, member: TyId) -> bool {
+    if pool.kind(union_type) != .Union { return false }
     for part in pool.get(union_type).parts { if part == member { return true } }
     if !pool.get(member).fresh { return false }
     for part in pool.get(union_type).parts { if pool.same(part, member) { return true } }

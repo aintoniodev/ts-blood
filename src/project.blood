@@ -7,8 +7,18 @@ pub struct Options {
     // Members of the strict family set on their own.
     strict_nulls: Option<bool> = .None,
     implicit_any: Option<bool> = .None,
+    implicit_this: Option<bool> = .None,
     strict_init: Option<bool> = .None,
+    // Report `import "x"` when nothing is found.
+    check_side_effects: bool = true,
+    // Report syntax errors only.
+    no_check: bool = false,
     catch_unknown: Option<bool> = .None,
+    unused_locals: bool = false,
+    unused_parameters: bool = false,
+    // `experimentalDecorators`.
+    legacy_decorators: bool = false,
+    allow_unreachable: Option<bool> = .None,
     no_emit: bool = false,
     skip_lib_check: bool = false,
     diagnostics: bool = false,
@@ -17,7 +27,7 @@ pub struct Options {
     checkers: u64 = 0,
     fast: bool = false,
     target: str = "es2026",
-    module_kind: str = "preserve",
+    module_kind: str = "esnext",
     base: str = ".",
     base_url: str = "",
     root_dir: str = "",
@@ -26,6 +36,8 @@ pub struct Options {
     paths_base: str = ".",
     module_resolution: str = "",
     jsx: str = "",
+    // `jsxFactory`, `jsxFragmentFactory` and `reactNamespace`.
+    jsx_factories: Vec<str> = [],
     // Even an empty list replaces the libraries `target` implies.
     lib: Vec<str> = [],
     lib_given: bool = false,
@@ -49,6 +61,15 @@ pub struct Options {
     include: Vec<str> = [],
     exclude: Vec<str> = [],
     files: Vec<str> = [],
+}
+
+// Whether `module` asks for ECMAScript modules, which have no `export =`.
+fn Options.emits_modules(opt: Options) -> bool { opt.module_kind.starts_with("es") }
+
+// The Node.js modes come in pairs.
+fn Options.unpaired_module(opt: Options) -> Option<str> {
+    let wanted = match opt.module_resolution { "node16" => "Node16", "nodenext" => "NodeNext", _ => return .None }
+    if opt.module_kind.starts_with("node") { .None } else { .Some(wanted.clone()) }
 }
 
 fn join_path(dir: str, child: str) -> str {
@@ -176,8 +197,15 @@ priv fn apply_config(mut opt: Options, path: str, root: std.json.Value) {
     opt.strict = config_bool(co, "strict", opt.strict)
     opt.strict_nulls = config_choice(co, "strictNullChecks", opt.strict_nulls)
     opt.implicit_any = config_choice(co, "noImplicitAny", opt.implicit_any)
+    opt.allow_unreachable = config_choice(co, "allowUnreachableCode", opt.allow_unreachable)
+    opt.implicit_this = config_choice(co, "noImplicitThis", opt.implicit_this)
     opt.strict_init = config_choice(co, "strictPropertyInitialization", opt.strict_init)
     opt.catch_unknown = config_choice(co, "useUnknownInCatchVariables", opt.catch_unknown)
+    opt.unused_locals = config_bool(co, "noUnusedLocals", opt.unused_locals)
+    opt.unused_parameters = config_bool(co, "noUnusedParameters", opt.unused_parameters)
+    opt.legacy_decorators = config_bool(co, "experimentalDecorators", opt.legacy_decorators)
+    opt.check_side_effects = config_bool(co, "noUncheckedSideEffectImports", opt.check_side_effects)
+    opt.no_check = config_bool(co, "noCheck", opt.no_check)
     opt.no_emit = config_bool(co, "noEmit", opt.no_emit)
     opt.skip_lib_check = config_bool(co, "skipLibCheck", opt.skip_lib_check)
     opt.no_lib = config_bool(co, "noLib", opt.no_lib)
@@ -188,6 +216,10 @@ priv fn apply_config(mut opt: Options, path: str, root: std.json.Value) {
     set_field(co, "module", mut opt.module_kind)
     set_field(co, "moduleResolution", mut opt.module_resolution)
     set_field(co, "jsx", mut opt.jsx)
+    for key in ["jsxFactory", "jsxFragmentFactory", "reactNamespace"] {
+        let factory = config_field(co, key)
+        if !factory.is_empty() { opt.jsx_factories.push(move factory) }
+    }
     let base_url = config_field(co, "baseUrl")
     let root_dir = config_field(co, "rootDir")
     let out_dir = config_field(co, "outDir")
@@ -275,8 +307,15 @@ fn Options.switch(mut opt: Options, name: str, on: bool) -> bool {
         "strict" => opt.strict = on,
         "strictnullchecks" => opt.strict_nulls = .Some(on),
         "noimplicitany" => opt.implicit_any = .Some(on),
+        "allowunreachablecode" => opt.allow_unreachable = .Some(on),
+        "noimplicitthis" => opt.implicit_this = .Some(on),
         "strictpropertyinitialization" => opt.strict_init = .Some(on),
         "useunknownincatchvariables" => opt.catch_unknown = .Some(on),
+        "nounusedlocals" => opt.unused_locals = on,
+        "nounusedparameters" => opt.unused_parameters = on,
+        "experimentaldecorators" => opt.legacy_decorators = on,
+        "nouncheckedsideeffectimports" => opt.check_side_effects = on,
+        "nocheck" => opt.no_check = on,
         "noemit" => opt.no_emit = on,
         "skiplibcheck" => opt.skip_lib_check = on,
         "nolib" => opt.no_lib = on,
@@ -297,6 +336,7 @@ fn Options.switch(mut opt: Options, name: str, on: bool) -> bool {
 fn Options.assign(mut opt: Options, name: str, value: str) -> bool {
     match name {
         "target" => opt.target = case_name("Lowercase", value),
+        "jsxfactory" | "jsxfragmentfactory" | "reactnamespace" => opt.jsx_factories.push(value.clone()),
         "module" => opt.module_kind = case_name("Lowercase", value),
         "moduleresolution" => opt.module_resolution = case_name("Lowercase", value),
         "jsx" => opt.jsx = case_name("Lowercase", value),

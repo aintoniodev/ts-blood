@@ -1,6 +1,7 @@
 namespace tsblood
 
 fn Checker.bind_pattern(mut c: Checker, p: Program, decl: Node, value: TyId) {
+    let from = std.mem.replace(mut c.taken_from, .None)
     for pattern in decl.children {
         if !(pattern.kind is .ObjectBinding | .ArrayBinding) { continue }
         let whole = c.force(p, value)
@@ -13,8 +14,9 @@ fn Checker.bind_pattern(mut c: Checker, p: Program, decl: Node, value: TyId) {
             }
             whole = c.pool.non_nullable(whole)
         }
-        let element: Option<TyId> = if list && !(c.pool.kind(c.apparent(p, whole)) is .Tuple | .Any) { c.iterated(p, whole, false) } else { .None }
-        if list && element.is_none() && whole != TY_UNKNOWN && !(c.pool.kind(c.apparent(p, whole)) is .Tuple | .Any) { c.not_iterable(p, pattern, whole) }
+        let by_position = list && c.list_like(p, whole)
+        let element: Option<TyId> = if list && !by_position { c.iterated(p, whole, false) } else { .None }
+        if list && !by_position && (element.is_none() || whole == TY_NEVER) { c.not_iterable(p, pattern, whole) }
         let taken: Vec<Name> = []
         c.group_pattern(p, pattern, whole)
         for i in 0..pattern.children.len() {
@@ -35,6 +37,11 @@ fn Checker.bind_pattern(mut c: Checker, p: Program, decl: Node, value: TyId) {
                 else if !(list && whole == TY_UNKNOWN) && !(item.has(.Initializer) && c.pool.kind(whole) == .Object && c.pool.get(whole).fresh) { c.no_property(p, item, whole, name) }
                 TY_ANY
             }
+            let place: Option<Path> = if from is .Some(path) && !item.flags.rest && !item.flags.computed {
+                .Some(Path { key: path.key, name: if path.name == NO_NAME { name } else { c.pool.intern("${c.pool.text(path.name)}.${c.pool.text(name)}") } })
+            } else { .None }
+            // A check on `a.b` before still holds for the b taken out of a.
+            if place is .Some(path) && c.fact(path.key, path.name) is .Some(known) && c.assignable(p, known, prop) { prop = known }
             if item.child(.Initializer) is .Some(init) {
                 let context = c.without_undefined(p, prop)
                 let fallback = c.contextual(p, init.children[0], context)
@@ -42,9 +49,10 @@ fn Checker.bind_pattern(mut c: Checker, p: Program, decl: Node, value: TyId) {
                 prop = if prop == TY_ANY { if whole == TY_ANY { TY_ANY } else { fallback } } else { c.pool.either(context, c.pool.plain(fallback)) }
             }
             for nested in item.children {
-                if nested.kind is .ObjectBinding | .ArrayBinding { c.bind_pattern(p, item, prop); break }
+                if nested.kind is .ObjectBinding | .ArrayBinding { c.taken_from = place; c.bind_pattern(p, item, prop); break }
             }
             if item.child(.BindingElement) is .Some(alias) {
+                c.taken_from = place
                 c.bind_pattern(p, alias, prop)
                 if !alias.text.is_empty() { c.remember(p, alias, prop) }
             } else if !item.text.is_empty() && !item.flags.computed { c.remember(p, item, prop) }
@@ -52,8 +60,23 @@ fn Checker.bind_pattern(mut c: Checker, p: Program, decl: Node, value: TyId) {
     }
 }
 
+// Whether `t[0]` says more about the first element than iterating does.
+priv fn Checker.list_like(mut c: Checker, p: Program, t: TyId) -> bool {
+    let base = c.apparent(p, t)
+    if c.pool.kind(base) != .Union { return c.pool.kind(base) is .Tuple | .Any }
+    for i in 0..c.pool.arity(base) { if !(c.pool.kind(c.apparent(p, c.pool.part(base, i))) is .Tuple | .Array) { return false } }
+    true
+}
+
 priv fn Checker.rest_elements(mut c: Checker, p: Program, whole: TyId, first: u64, element: Option<TyId>) -> TyId {
     let base = c.apparent(p, whole)
+    if c.pool.kind(base) == .Union {
+        let all = ty(.Union)
+        let tuples = for i in 0..c.pool.arity(base) { if c.pool.kind(c.apparent(p, c.pool.part(base, i))) != .Tuple { break false } } else { true }
+        if !tuples { return c.pool.unary(.Array, element ?? (c.iterated(p, whole, false) ?? TY_ANY)) }
+        for i in 0..c.pool.arity(base) { let one = c.rest_elements(p, c.pool.part(base, i), first, element); c.pool.include(mut all, one) }
+        return c.pool.collapse(move all)
+    }
     if c.pool.kind(base) != .Tuple { return c.pool.unary(.Array, element ?? TY_ANY) }
     let parts: Vec<TyId> = []
     let flags: Vec<Modifiers> = []
@@ -93,14 +116,18 @@ fn makes_symbol(n: Node) -> bool {
 fn Checker.variable(mut c: Checker, p: Program, n: Node) {
     if n.child(.Annotation) is .Some(written) { c.check_type(p, written) }
     let annotated = n.has(.Annotation)
-    let ambient = n.flags.ambient || p.files[p.file_of(n)].declaration
+    let ambient = n.flags.ambient || p.files[p.file_of(n)].declaration || p.bindings.scopes[n.scope_id].ambient
     let target = c.force(p, c.annotation(p, n))
     let key = if n.text.is_empty() { Option<SymbolRef>.None } else { p.bindings.lookup(n.scope_id, n.text) }
     if n.child(.Initializer) is .Some(init) {
         let context = if annotated { target } else { c.pattern_context(n) }
         let value = c.contextual(p, init.children[0], context)
         if annotated {
-            if !(c.pool.kind(target) == .UniqueSymbol && value == TY_SYMBOL && makes_symbol(init.children[0])) { c.compare_at(p, n, .Some(init.children[0]), value, target, 2322) }
+            if !(c.pool.kind(target) == .UniqueSymbol && value == TY_SYMBOL && makes_symbol(init.children[0])) {
+                // Members assigned later count where the function alone will not do.
+                let given = if key is .Some(sym) && n.flags.constant && init.children[0].kind is .Arrow | .Function && !c.assignable(p, value, target) { c.expandable(p, sym, value) } else { value }
+                c.compare_at(p, n, .Some(init.children[0]), given, target, 2322)
+            }
             if key is .Some(sym) && c.pool.kind(target) is .Union | .Boolean {
                 let held = c.assigned_type(p, target, value)
                 if held != target { c.assume(sym, NO_NAME, held) }
@@ -108,7 +135,7 @@ fn Checker.variable(mut c: Checker, p: Program, n: Node) {
         } else if key is .Some(sym) && c.evolves(p, sym) {
             c.assume(sym, NO_NAME, if c.nulls { value } else { TY_ANY })
         } else {
-            target = c.initial(value, n.flags.constant)
+            target = if n.flags.constant && makes_symbol(init.children[0]) { c.own_symbol(n) } else { c.initial(value, n.flags.constant) }
             if key is .Some(sym) {
                 target = c.expandable(p, sym, target)
                 if !n.flags.constant && c.pool.kind(target) is .Union | .Boolean {
@@ -125,6 +152,7 @@ fn Checker.variable(mut c: Checker, p: Program, n: Node) {
             if c.nulls && !n.flags.definite && target != TY_ANY && target != TY_UNKNOWN && target != TY_VOID && !c.pool.has_kind(target, .Undefined) && c.pool.kind(target) != .Any { c.assume(sym, NO_NAME, TY_UNASSIGNED) }
         } else if c.evolves(p, sym) { c.assume(sym, NO_NAME, if c.nulls { TY_UNDEFINED } else { TY_ANY }) }
     } else if !annotated && ambient && c.implicit && !n.text.is_empty() { c.error(p, n, 7005, "Variable '${n.text}' implicitly has an 'any' type.") }
+    c.taken_from = if n.text.is_empty() && !annotated && n.child(.Initializer) is .Some(init) { c.path_of(p, init.children[0]) } else { .None }
     c.bind_pattern(p, n, target)
     // Ambient variables have no runtime state to track. Their annotations
     // are checked above; subsequent reads resolve the declaration by site.
@@ -140,12 +168,37 @@ fn Checker.variable(mut c: Checker, p: Program, n: Node) {
     }
 }
 
+// Whether leaving this statement out changes what the program does.
+priv fn runs(n: Node) -> bool {
+    match n.kind {
+        .Function | .Interface | .Alias | .Empty | .Import | .Export | .Missing => false,
+        .VariableList => {
+            if n.text != "var" { return true }
+            for item in n.children { if item.has(.Initializer) { return true } }
+            false
+        },
+        .Enum => !n.flags.constant && !n.flags.ambient,
+        .Namespace => n.child(.Block).is_some() && !n.flags.ambient,
+        _ => true,
+    }
+}
+
 fn Checker.check_statement(mut c: Checker, p: Program, n: Node) {
+    if p.options.allow_unreachable == .Some(false) && c.quiet == 0 {
+        if !c.dead { c.dead_noted = false }
+        else if !c.dead_noted && runs(n) { c.dead_noted = true; c.error(p, n, 7027, "Unreachable code detected.") }
+    }
     match n.kind {
         .Block | .SourceFile | .Namespace => {
             let locals = c.locals.len()
+            let facts = c.facts.len()
+            // Nothing says whether what is around a namespace was assigned.
+            if n.kind == .Namespace {
+                for i in 0..c.facts.len() { let fact = c.facts[i]; if fact.value == TY_UNASSIGNED || c.pool.contains_unassigned(fact.value) { c.kill(fact.key, fact.path) } }
+            }
             for item in n.children { c.check_statement(p, item) }
             if n.kind != .Block || c.returns.is_empty() { c.locals.truncate(locals) }
+            if n.kind == .Namespace { c.facts.truncate(facts) }
         },
         .Import | .Export => c.imports(p, n),
         .VariableList => { for item in n.children { c.variable(p, item); c.settle(p, item) } },
@@ -244,7 +297,10 @@ priv fn names_member(decl: Node, n: Node) -> bool {
 
 // An exported entity name may be a type or a namespace.
 fn Checker.export_assignment(mut c: Checker, p: Program, value: Node) {
-    if entity_name(value) is .Some(name) && p.entity(value, name).is_some() { return }
+    if entity_name(value) is .Some(name) && p.entity(value, name) is .Some(key) {
+        if value.kind == .Identifier && p.bindings.symbol(key).sites[0].kind == .Variable && !p.files[p.file_of(value)].declaration { c.evaluate(p, value) }
+        return
+    }
     c.evaluate(p, value)
     c.settle(p, value)
 }
@@ -321,8 +377,9 @@ fn Checker.check_switch(mut c: Checker, p: Program, n: Node) {
         through = c.take_branch(mark)
     }
     let target = c.jumps.pop() ?? JumpTarget { mark, label: "", breaks: [] }
-    let ends: Vec<Branch> = [move through]
-    for facts in move target.breaks { ends.push(Branch { facts: move facts, dead: false }) }
+    let ends: Vec<Branch> = []
+    // What no case left comes first: it is what holds after a switch that
+    // never ends.
     if default_at.is_none() {
         c.no_case(p, n)
         c.quiet = c.quiet + 1
@@ -331,6 +388,8 @@ fn Checker.check_switch(mut c: Checker, p: Program, n: Node) {
         c.quiet = c.quiet - 1
         ends.push(c.take_branch(mark))
     }
+    ends.push(move through)
+    for facts in move target.breaks { ends.push(Branch { facts: move facts, dead: false }) }
     c.join(p, ends)
 }
 
@@ -341,6 +400,15 @@ priv fn Checker.no_case(mut c: Checker, p: Program, n: Node) {
 priv fn Checker.case_guard(mut c: Checker, p: Program, subject: Node, choice: Node, positive: bool) {
     if subject.kind == .Boolean && subject.text == "true" { c.narrow(p, choice, positive) }
     else { c.equality_guard(p, subject, choice, positive, "===") }
+}
+
+// What `for (k in t)` gives `k`: the keys that are strings while `t` is open.
+fn Checker.loop_key(mut c: Checker, p: Program, t: TyId) -> TyId {
+    let whole = c.force(p, c.pool.non_nullable(t))
+    if !c.pool.get(whole).open { return TY_STRING }
+    let keys = c.keys_of(p, whole)
+    if !(c.pool.kind(keys) is .KeyOf | .Variable) { return TY_STRING }
+    if p.bindings.own(0, "Extract") is .Some(key) { c.instantiate(p, key, [keys, TY_STRING]) } else { c.pool.intersect(keys, TY_STRING) }
 }
 
 fn Checker.check_loop(mut c: Checker, p: Program, n: Node) {
@@ -365,8 +433,8 @@ fn Checker.check_loop(mut c: Checker, p: Program, n: Node) {
             }
             item = found ?? TY_ANY
             if n.flags.is_async { item = c.awaited(p, item) }
-        } else if c.pool.kind(collection) == .Variable { item = c.pool.intersect(c.pool.unary(.KeyOf, collection), TY_STRING) }
-        else if c.pool.kind(collection).primitive() { c.error(p, n.children[1], 2407, "The right-hand side of a 'for...in' statement must be of type 'any', an object type or a type parameter, but here has type '${c.show(collection)}'.") }
+        } else if c.pool.kind(collection).primitive() && !c.pool.is_nullish(collection) { c.error(p, n.children[1], 2407, "The right-hand side of a 'for...in' statement must be of type 'any', an object type or a type parameter, but here has type '${c.show(collection)}'.") }
+        if n.kind == .ForIn { item = c.loop_key(p, collection) }
         if first.kind == .VariableList {
             for decl in first.children {
                 c.bind_pattern(p, decl, item)
@@ -419,10 +487,23 @@ priv fn continues(n: Node) -> bool {
 }
 
 priv fn writes_property(n: Node, name: str) -> bool {
-    if n.kind == .Binary && n.text == "=" && n.children[0].kind == .Member &&
-        n.children[0].text == name && n.children[0].children[0].kind == .This { return true }
+    if n.kind == .Binary && n.text == "=" && n.children[0].kind is .Member | .Element && n.children[0].children[0].kind == .This {
+        let target = n.children[0]
+        if target.text == name && target.kind == .Member { return true }
+        if target.kind == .Element && target.children[1].kind is .String | .Number && unquote(target.children[1].text) == name { return true }
+    }
+    if n.kind == .Binary && n.text == "=" && n.children[0].kind is .Object | .Array && takes_property(n.children[0], name) { return true }
     if n.kind is .Function | .Class { return false }
     for item in n.children { if writes_property(item, name) { return true } }
+    false
+}
+
+// Whether a pattern assigns to `this.name`.
+priv fn takes_property(n: Node, name: str) -> bool {
+    if n.kind == .Member { return n.text == name && n.children[0].kind == .This }
+    if !(n.kind is .Object | .Array | .Property | .Spread | .Group) && !(n.kind == .Binary && n.text == "=") { return false }
+    if n.kind == .Binary { return takes_property(n.children[0], name) }
+    for item in n.children { if takes_property(item, name) { return true } }
     false
 }
 
@@ -450,15 +531,23 @@ fn Checker.check_declaration(mut c: Checker, p: Program, n: Node) {
         c.bind_type(THIS_KEY, instance)
     }
     for member in n.children { if member.kind is .Heritage | .Implements { c.check_heritage(p, n, member, instance) } }
+    c.check_index_members(p, n, instance, false)
     if n.kind == .Interface {
-        for member in n.children { if member.kind != .Heritage { c.check_member(p, member) } }
+        for member in n.children { if member.kind != .Heritage { c.check_member(p, member); c.check_untyped(p, member); c.check_key(p, member, 1169) } }
         c.close_env(frame)
         return
     }
     let static_side = if key is .Some(sym) { c.value(p, sym) } else { TY_ANY }
+    c.check_index_members(p, n, static_side, true)
+    let around = c.receivers.clone()
     let saved = c.leave()
     c.quiet = c.quiet - 1
-    c.receivers.push(instance)
+    // `this` in a computed name is that of the code around the class.
+    c.receivers = move around
+    for member in n.children {
+        if member.kind is .Property | .Method { c.check_key(p, member, if member.kind == .Property { 1166 } else if member.has(.Block) { 0 } else { 1168 }) }
+    }
+    c.receivers = [instance]
     for member in n.children { c.check_class_member(p, n, member, instance, static_side) }
     c.missing_members(p, n, instance)
     c.quiet = c.quiet + 1
@@ -468,22 +557,26 @@ fn Checker.check_declaration(mut c: Checker, p: Program, n: Node) {
 }
 
 priv fn Checker.check_class_member(mut c: Checker, p: Program, n: Node, member: Node, instance: TyId, static_side: TyId) {
-    for item in member.children { if item.kind == .Decorator { c.evaluate(p, item.children[0]) } }
-    if member.flags.is_static { c.receivers.push(static_side) }
+    for item in member.children { if item.kind == .Decorator { c.decorator(p, item.children[0]) } }
+    let on_class = member.flags.is_static || member.kind == .Block
+    if on_class { c.receivers.push(static_side) }
     match member.kind {
-        .Decorator => c.evaluate(p, member.children[0]),
+        .Decorator => c.decorator(p, member.children[0]),
         .Property => {
             c.check_member(p, member)
             let written = c.annotation(p, member)
-            if member.flags.computed { c.evaluate(p, member.children[0]) }
+            if !member.has(.Annotation) && !member.has(.Initializer) && c.implicit && !member.flags.computed && !(member.flags.visibility == .Private && p.files[p.file_of(n)].declaration) &&
+                (member.flags.ambient || n.flags.ambient || p.files[p.file_of(n)].declaration || !assigned_in_class(n, member)) && !javascript(p.files[p.file_of(n)].path) {
+                c.error(p, member, 7008, "Member '${member.text}' implicitly has an 'any' type.")
+            }
             if member.child(.Initializer) is .Some(init) {
                 let outer = c.initializing
                 c.initializing = .Some(Initializing { owner: owner_id(c.pool.get(static_side).target), at: member.pos.offset, is_static: member.flags.is_static })
                 let actual = c.contextual(p, init.children[0], written)
                 c.initializing = outer
                 if member.has(.Annotation) { c.compare_at(p, member, .Some(init.children[0]), actual, written, 2322) }
-            } else if c.nulls && (p.options.strict_init ?? c.strict) && !member.flags.optional && !member.flags.definite && !member.flags.ambient && !member.flags.is_static &&
-                !member.flags.is_abstract && !member.flags.computed && !n.flags.ambient && !p.files[p.file_of(n)].declaration && member.has(.Annotation) &&
+            } else if c.nulls && (p.options.strict_init ?? c.strict) && !member.flags.optional && !member.flags.definite && !member.flags.ambient && !member.flags.is_static && !member.flags.quoted && !numeric_key(member.text) && !p.bindings.scopes[n.scope_id].ambient &&
+                !member.flags.is_abstract && !(member.flags.computed && (n.has(.Constructor) || entity_name(member.children[0]).is_none())) && !n.flags.ambient && !p.files[p.file_of(n)].declaration && member.has(.Annotation) &&
                 !(n.child(.Constructor) is .Some(ctor) && writes_property(ctor, member.text)) {
                 let field = c.force(p, written)
                 if !(field == TY_ANY || field == TY_UNKNOWN) && !c.assignable(p, TY_UNDEFINED, field) {
@@ -494,6 +587,7 @@ priv fn Checker.check_class_member(mut c: Checker, p: Program, n: Node, member: 
         .IndexSignature => c.check_member(p, member),
         .Method | .Constructor => {
             c.check_signature(p, member)
+
             if member.has(.Block) { let _ = c.check_function(p, member, TY_ANY); c.dead = false }
             if member.kind == .Constructor && n.child(.Heritage).is_some() && member.child(.Block) is .Some(body) && !calls_super(body) {
                 c.error(p, member, 2377, "Constructors for derived classes must contain a 'super' call.")
@@ -507,8 +601,25 @@ priv fn Checker.check_class_member(mut c: Checker, p: Program, n: Node, member: 
         },
         _ => {},
     }
-    if member.flags.is_static { c.receivers.truncate(c.receivers.len() - 1) }
+    if on_class { c.receivers.truncate(c.receivers.len() - 1) }
     c.settle(p, member)
+}
+
+// A decorator is called with what it decorates.
+priv fn Checker.decorator(mut c: Checker, p: Program, n: Node) {
+    if !(n.kind is .Group | .Arrow | .Function) { c.evaluate(p, n); return }
+    let given = TyData { kind: .Function, parts: [TY_ANY] }
+    for i in 0u64..3u64 { given.fields.push(FieldData { name: c.pool.intern("arg$i"), ty: TY_ANY }) }
+    let _ = c.contextual(p, n, c.pool.alloc(move given))
+}
+
+// A member without a type takes it from what the constructor assigns, and a
+// static one from the static blocks.
+priv fn assigned_in_class(n: Node, member: Node) -> bool {
+    for item in n.children {
+        if item.kind == (if member.flags.is_static { Kind.Block } else { Kind.Constructor }) && writes_property(item, member.text) { return true }
+    }
+    false
 }
 
 priv fn calls_super(n: Node) -> bool {
@@ -532,7 +643,14 @@ priv fn Checker.missing_members(mut c: Checker, p: Program, n: Node, instance: T
 }
 
 priv fn Checker.check_heritage(mut c: Checker, p: Program, n: Node, base: Node, instance: TyId) {
-    if n.kind == .Interface || base.kind == .Implements || (p.type_key(base) is .Some(key) && p.bindings.symbol(key).sites[0].kind == .Class) { c.check_type(p, base) }
+    if n.kind == .Class && base.kind == .Heritage && base.text.contains(".") && p.bindings.lookup(base.scope_id, base.text.split(".")[0]) is .Some(head) && !holds_names(p.bindings.symbol(head)) {
+        // The variable is what counts, whatever namespace shares its name.
+        if c.quiet == 0 { let _ = c.query_value(p, base) }
+    }
+    else if n.kind == .Interface || base.kind == .Implements || (p.type_key(base) is .Some(key) && p.bindings.symbol(key).sites[0].kind == .Class) {
+        c.check_type(p, base)
+        if n.kind == .Class && base.kind == .Heritage && !n.flags.ambient && !p.files[p.file_of(n)].declaration && p.type_key(base) is .Some(parent) { c.check_order(p, base, parent) }
+    }
     else if base.text.is_empty() { c.evaluate(p, base.children[0]) }
     else {
         let value = c.query_value(p, base)
@@ -546,6 +664,8 @@ priv fn Checker.check_heritage(mut c: Checker, p: Program, n: Node, base: Node, 
     let parent = if base.kind == .Implements { c.force(p, c.type_of(p, base)) } else { c.force(p, c.base_type(p, n, base)) }
     c.env.truncate(frame)
     if parent == TY_ANY { return }
+    if n.kind == .Class && base.kind == .Heritage && c.quiet == 0 { c.check_static_side(p, n, base) }
+    if n.kind == .Class && base.kind == .Heritage && c.quiet == 0 { c.check_member_kinds(p, n, parent) }
     if c.honors(p, instance, parent) || c.overflowed() { return }
     if n.kind == .Interface {
         c.error(p, n, 2430, "Interface '${n.text}' incorrectly extends interface '${c.show(parent)}'.")
@@ -569,6 +689,61 @@ priv fn Checker.check_heritage(mut c: Checker, p: Program, n: Node, base: Node, 
     else { c.error(p, n, 2415, "Class '${n.text}' incorrectly extends base class '${c.show(parent)}'.") }
 }
 
+// A property may not take the place of an accessor, nor the other way around.
+priv fn Checker.check_member_kinds(mut c: Checker, p: Program, n: Node, parent: TyId) {
+    for member in n.children {
+        if member.kind == .Constructor && member.child(.Parameters) is .Some(params) {
+            for param in params.children { if param.flags.parameter_property { c.check_member_kind(p, n, param, parent) } }
+        }
+        if member.kind is .Property | .Method && !member.flags.is_static && !member.flags.computed { c.check_member_kind(p, n, member, parent) }
+    }
+}
+
+priv fn Checker.check_member_kind(mut c: Checker, p: Program, n: Node, member: Node, parent: TyId) {
+    if member.flags.visibility == .Private || member.text.is_empty() || member.text.starts_with("#") { return }
+    let .Some(inherited) = c.find_own(p, parent, c.pool.intern(member.text)) else { return }
+    if inherited.owner == 0 || inherited.flags.visibility == .Private { return }
+    let key = SymbolRef { scope_id: (inherited.owner >> 32) - 1, index: inherited.owner & 0xffffffff }
+    let origin: str = p.bindings.symbol(key).name.clone()
+    let accessor = member.flags.getter || member.flags.setter
+    for site in p.bindings.symbol(key).sites {
+        if site.kind != .Class { continue }
+        let class = p.decl(site)
+        for old in class.children {
+            if !(old.kind is .Property | .Method) || old.text != member.text || old.flags.is_static || old.flags.computed { continue }
+            let was = old.flags.getter || old.flags.setter
+            if old.flags.is_abstract && (was || !old.has(.Initializer)) { return }
+            if old.kind == .Method && !was {
+                if accessor { c.error(p, member, 2423, "Class '$origin' defines instance member function '${member.text}', but extended class '${n.text}' defines it as instance member accessor.") }
+                return
+            }
+            if was && !accessor && member.kind != .Method { c.error(p, member, 2610, "'${member.text}' is defined as an accessor in class '$origin', but is overridden here in '${n.text}' as an instance property.") }
+            else if was && !accessor { c.error(p, member, 2426, "Class '$origin' defines instance member accessor '${member.text}', but extended class '${n.text}' defines it as instance member function.") }
+            else if !was && accessor { c.error(p, member, 2611, "'${member.text}' is defined as a property in class '$origin', but is overridden here in '${n.text}' as an accessor.") }
+            else if !was && member.kind == .Method { c.error(p, member, 2425, "Class '$origin' defines instance member property '${member.text}', but extended class '${n.text}' defines it as instance member function.") }
+            return
+        }
+    }
+}
+
+// The static members of a class stand in for those of its base.
+priv fn Checker.check_static_side(mut c: Checker, p: Program, n: Node, base: Node) {
+    if p.type_key(base) is .Some(parent) && p.bindings.symbol(parent).sites[0].kind == .Class && !n.text.is_empty() && p.bindings.own(n.scope_id, n.text) is .Some(key) {
+        let above = c.value(p, p.follow(parent))
+        let below = c.value(p, key)
+        for member in n.children {
+            if !(member.kind is .Property | .Method) || !member.flags.is_static || member.flags.computed { continue }
+            let name = c.pool.intern(member.text)
+            let .Some(inherited) = c.find_own(p, above, name) else { continue }
+            let .Some(current) = c.find_own(p, below, name) else { continue }
+            if inherited.flags.visibility == .Private || !c.assignable(p, current.ty, inherited.ty) {
+                c.error(p, n, 2417, "Class static side '${c.show(below)}' incorrectly extends base class static side '${c.show(above)}'.")
+                return
+            }
+        }
+    }
+}
+
 // `extends a.b` names a value; a type or nothing there is an error.
 priv fn Checker.query_value(mut c: Checker, p: Program, base: Node) -> TyId {
     let parts = base.text.split(".")
@@ -577,5 +752,10 @@ priv fn Checker.query_value(mut c: Checker, p: Program, base: Node) -> TyId {
         if head.text == "null" { return TY_NULL }
         return c.identifier(p, head)
     }
-    c.query(p, base)
+    let found = c.query(p, base)
+    if !c.pool.has_kind(found, .Undefined) && !c.pool.has_kind(found, .Null) { return found }
+    // What was checked before the class counts.
+    let member = head
+    for part in parts[1..] { member = Node { kind: .Member, pos: base.pos, end: base.end, scope_id: base.scope_id, text: part.clone(), children: [member.clone()] } }
+    c.expression(p, member)
 }

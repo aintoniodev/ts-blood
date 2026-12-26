@@ -8,6 +8,11 @@ namespace tsblood
 struct InstanceKey { symbol: SymbolRef, args: TyId }
 
 // Stands for `this` where a type parameter's own symbol would be.
+const FRESH_SCOPE: u64 = 1099511627776
+
+@derive(Copy)
+struct FreshSlot { slot: TyId, mapping: TyId }
+
 const THIS_KEY: SymbolRef = SymbolRef { scope_id: 4294967294, index: 0 }
 
 @derive(Copy)
@@ -161,9 +166,10 @@ fn Checker.substitute(mut c: Checker, p: Program, t: TyId, mapping: TyId) -> TyI
     if c.replaced.get_cloned(pair) is .Some(known) { return known }
     if c.too_deep() { return TY_ANY }
     c.depth = c.depth + 1
+    let cycles = c.cycles
     let result = c.replace(p, t, mapping)
     c.depth = c.depth - 1
-    if !c.overflowed() { c.replaced.insert(pair, result) }
+    if !c.overflowed() && c.cycles == cycles { c.replaced.insert(pair, result) }
     result
 }
 
