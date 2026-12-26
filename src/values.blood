@@ -1,51 +1,65 @@
 namespace tsblood
 
-fn Checker.identifier(mut c: Checker, p: Program, n: Node) -> Ty {
-    if n.text == "undefined" { return ty(.Undefined) }
+fn Checker.identifier(mut c: Checker, p: Program, n: Node) -> TyId {
+    if n.text == "undefined" { return TY_UNDEFINED }
     if p.bindings.lookup(n.scope_id, n.text) is .Some(origin) {
         let local = p.bindings.symbol(origin)
         if !local.value && n.kind != .TypeQuery {
             if local.module_name.is_empty() { c.error(p, n, 2693, "'${n.text}' only refers to a type, but is being used as a value here.") }
             else { c.error(p, n, 1361, "'${n.text}' cannot be used as a value because it was imported using 'import type'.") }
-            return any_type()
+            return TY_ANY
         }
-        if find_value(c.facts, origin) is .Some(value) { return move value }
+        if find_value(c.facts, origin) is .Some(value) { c.leak(); return value }
         let resolved = p.follow(origin)
         if resolved != origin && !p.bindings.symbol(resolved).value && n.kind != .TypeQuery {
             c.error(p, n, 2693, "'${n.text}' only refers to a type, but is being used as a value here.")
-            return any_type()
+            return TY_ANY
         }
         return c.value(p, resolved)
     }
-    if global_value(n.text) is .Some(value) { return move value }
+    if c.pool.global_value(n.text) is .Some(value) { return value }
     c.error(p, n, 2304, "Cannot find name '${n.text}'.")
-    any_type()
+    TY_ANY
 }
 
-fn Checker.query(mut c: Checker, p: Program, n: Node) -> Ty {
+fn Checker.query(mut c: Checker, p: Program, n: Node) -> TyId {
     if !n.text.contains(".") { return c.identifier(p, n) }
     let parts = n.text.split(".")
     let head = Node { kind: .TypeQuery, pos: n.pos, scope_id: n.scope_id, text: parts[0].clone() }
     let t = c.identifier(p, head)
     for i in 1..parts.len() {
-        if t.property(parts[i], c.strict) is .Some(found) { t = move found }
-        else { c.no_property(p, n, t, parts[i]); return any_type() }
+        let name = c.pool.intern(parts[i])
+        if c.pool.property(t, name, c.strict) is .Some(found) { t = found }
+        else { c.no_property(p, n, t, name); return TY_ANY }
     }
-    move t
+    t
 }
 
-fn Checker.value(mut c: Checker, p: Program, key: SymbolRef) -> Ty {
-    if find_value(c.locals, key) is .Some(value) { return move value }
-    if c.evaluating.contains(key) || c.evaluating.len() > 64 { return any_type() }
+fn Checker.value(mut c: Checker, p: Program, key: SymbolRef) -> TyId {
+    let shared = p.bindings.module_level(key)
+    if !shared { c.leak() }
+    if find_value(c.locals, key) is .Some(value) { return value }
+    if c.evaluating.contains(key) || c.evaluating.len() > 64 { c.leak(); return TY_ANY }
+    if !shared { return c.evaluate_symbol(p, key) }
+    if c.reuse(c.values.lookup(key)) is .Some(known) { return known }
+    let frame = c.open_trace()
+    let result = c.evaluate_symbol(p, key)
+    if c.close_trace(frame, result) is .Some(entry) { c.values.insert(key, entry) }
+    result
+}
+
+fn Checker.evaluate_symbol(mut c: Checker, p: Program, key: SymbolRef) -> TyId {
     let sym = p.bindings.symbol(key)
     c.evaluating.push(key)
-    let result = any_type()
+    let result = TY_ANY
     for site in sym.sites {
         let decl = p.decl(site)
         if decl.kind == .Function {
-            if !decl.has(.Annotation) && decl.has(.Block) { result = c.check_function(p, decl, any_type()) }
+            if !decl.has(.Annotation) && decl.has(.Block) { result = c.check_function(p, decl, TY_ANY) }
             else { result = c.signature(p, decl, false) }
-            result.target = .Some(key)
+            let named = c.pool.get(result).to_owned()
+            named.target = .Some(key)
+            result = c.pool.alloc(move named)
             break
         } else if decl.kind == .Class {
             result = c.class_value(p, decl, key)
@@ -55,33 +69,33 @@ fn Checker.value(mut c: Checker, p: Program, key: SymbolRef) -> Ty {
             break
         } else if decl.kind == .EnumMember {
             if decl.child(.Initializer) is .Some(init) { result = c.expression(p, init.children[0]) }
-            else { result = ty(.Number) }
+            else { result = TY_NUMBER }
             break
         } else if decl.kind == .Enum {
-            result = enum_type(decl, key, true)
+            result = c.pool.alloc(c.pool.enum_type(decl, key, true))
             break
         } else if decl.kind == .Namespace || decl.kind == .ImportSpecifier {
             if decl.kind == .Namespace || decl.children[0].text == "*" {
-                result = Ty { kind: .Module, target: .Some(key), name: "typeof ${decl.text}" }
+                result = c.pool.alloc(TyData { kind: .Module, target: .Some(key), name: c.pool.intern("typeof ${decl.text}") })
             }
             break
         } else if decl.kind is .Variable | .Parameter | .BindingElement {
             if decl.has(.Annotation) {
                 result = c.annotation(p, decl)
-                if c.strict && decl.flags.optional { result = either(move result, ty(.Undefined)) }
+                if c.strict && decl.flags.optional { result = c.pool.either(result, TY_UNDEFINED) }
             } else if decl.child(.Initializer) is .Some(init) {
                 result = c.expression(p, init.children[0])
-                if !decl.flags.constant { result = result.widen() }
-                result.fresh = false
+                if !decl.flags.constant { result = c.pool.widen(result) }
+                result = c.pool.regular(result)
             }
             break
         }
     }
     c.evaluating.truncate(c.evaluating.len() - 1)
-    move result
+    result
 }
 
-fn Checker.module_property(mut c: Checker, p: Program, key: SymbolRef, name: str) -> Option<Ty> {
+fn Checker.module_property(mut c: Checker, p: Program, key: SymbolRef, name: str) -> Option<TyId> {
     let sym = p.bindings.symbol(key)
     for site in sym.sites {
         let decl = p.decl(site)
@@ -99,14 +113,14 @@ fn Checker.module_property(mut c: Checker, p: Program, key: SymbolRef, name: str
     .None
 }
 
-fn Checker.no_property(mut c: Checker, p: Program, n: Node, t: Ty, name: str) {
-    c.error(p, n, 2339, "Property '$name' does not exist on type '${t.display()}'.")
+fn Checker.no_property(mut c: Checker, p: Program, n: Node, t: TyId, name: Name) {
+    c.error(p, n, 2339, "Property '${c.pool.text(name)}' does not exist on type '${c.show(t)}'.")
 }
 
-fn Checker.null_check(mut c: Checker, p: Program, n: Node, value: Ty) {
+fn Checker.null_check(mut c: Checker, p: Program, n: Node, value: TyId) {
     if !c.strict { return }
-    let nullable = value.has_kind(.Null)
-    let undef = value.has_kind(.Undefined)
+    let nullable = c.pool.has_kind(value, .Null)
+    let undef = c.pool.has_kind(value, .Undefined)
     if !nullable && !undef { return }
     let what = if nullable && undef { "null or undefined" } else if nullable { "null" } else { "undefined" }
     if n.kind is .Identifier | .Member {
@@ -118,166 +132,172 @@ fn Checker.null_check(mut c: Checker, p: Program, n: Node, value: Ty) {
     }
 }
 
-fn Checker.member(mut c: Checker, p: Program, n: Node) -> Ty {
+fn Checker.member(mut c: Checker, p: Program, n: Node) -> TyId {
     let base = c.expression(p, n.children[0])
-    let nullish = base.has_kind(.Null) || base.has_kind(.Undefined)
+    let nullish = c.pool.has_kind(base, .Null) || c.pool.has_kind(base, .Undefined)
     let optional = n.flags.optional || chain_optional(n.children[0])
     if nullish {
         if !optional { c.null_check(p, n.children[0], base) }
-        base = base.non_nullable()
-        if base.kind == .Never { return any_type() }
+        base = c.pool.non_nullable(base)
+        if base == TY_NEVER { return TY_ANY }
     }
-    if base.kind == .Deferred { base = c.demand(p, move base, n) }
-    if base.kind == .Unknown {
+    base = c.demand(p, base, n)
+    if base == TY_UNKNOWN {
         if n.children[0].kind == .Identifier { c.error(p, n.children[0], 18046, "'${n.children[0].text}' is of type 'unknown'.") }
         else { c.error(p, n.children[0], 2571, "Object is of type 'unknown'.") }
-        return any_type()
+        return TY_ANY
     }
     let value = if n.kind == .Element {
         let index = c.expression(p, n.children[1])
-        if base.indexed(index, c.strict) is .Some(found) { move found }
+        if c.pool.indexed(base, index, c.strict) is .Some(found) { found }
         else {
-            if base.kind == .Tuple && index.kind == .NumberLiteral {
-                c.error(p, n.children[1], 2493, "Tuple type '${base.display()}' of length '${base.parts.len()}' has no element at index '${index.name}'.")
-            } else if c.strict && base.kind != .Any {
-                c.error(p, n, 7053, "Element implicitly has an 'any' type because expression of type '${index.display()}' can't be used to index type '${base.display()}'.")
+            if c.pool.kind(base) == .Tuple && c.pool.kind(index) == .NumberLiteral {
+                c.error(p, n.children[1], 2493, "Tuple type '${c.show(base)}' of length '${c.pool.arity(base)}' has no element at index '${c.pool.text(c.pool.get(index).name)}'.")
+            } else if c.strict && base != TY_ANY {
+                c.error(p, n, 7053, "Element implicitly has an 'any' type because expression of type '${c.show(index)}' can't be used to index type '${c.show(base)}'.")
             }
-            any_type()
+            TY_ANY
         }
     } else { c.read_property(p, n, base) }
-    if optional && nullish { return either(move value, ty(.Undefined)) }
-    move value
+    if optional && nullish { return c.pool.either(value, TY_UNDEFINED) }
+    value
 }
 
-fn Checker.read_property(mut c: Checker, p: Program, n: Node, base: Ty) -> Ty {
-    if base.kind == .Module && base.target is .Some(key) {
-        if c.module_property(p, key, n.text) is .Some(found) { return move found }
+fn Checker.read_property(mut c: Checker, p: Program, n: Node, base: TyId) -> TyId {
+    let name = c.pool.intern(n.text)
+    let kind = c.pool.kind(base)
+    if kind == .Module && c.pool.get(base).target is .Some(key) {
+        if c.module_property(p, key, n.text) is .Some(found) { return found }
     }
-    if base.kind == .Class && base.target is .Some(key) {
+    if kind == .Class && c.pool.get(base).target is .Some(key) {
         let decl = p.decl(p.bindings.symbol(key).sites[0])
         let static_members = ty(.Object)
         c.fill_object(p, decl, mut static_members, true)
-        if static_members.property(n.text, c.strict) is .Some(found) { return move found }
+        let statics = c.pool.alloc(move static_members)
+        if c.pool.property(statics, name, c.strict) is .Some(found) { return found }
     }
-    if base.field(n.text) is .Some(field) && field.flags.visibility != .Public {
-        let inside = !c.receivers.is_empty() && (c.receivers[c.receivers.len() - 1].target == field.owner ||
+    if c.pool.get(base).field(name) is .Some(field) && field.flags.visibility != .Public {
+        let inside = !c.receivers.is_empty() && (owner_id(c.pool.get(c.receivers[c.receivers.len() - 1]).target) == field.owner ||
             (field.flags.visibility == .Protected && n.children[0].kind is .This | .Super))
         if !inside {
             if field.flags.visibility == .Private {
-                c.error(p, n, 2341, "Property '${n.text}' is private and only accessible within class '${base.display()}'.")
+                c.error(p, n, 2341, "Property '${n.text}' is private and only accessible within class '${c.show(base)}'.")
             } else {
-                c.error(p, n, 2445, "Property '${n.text}' is protected and only accessible within class '${base.display()}' and its subclasses.")
+                c.error(p, n, 2445, "Property '${n.text}' is protected and only accessible within class '${c.show(base)}' and its subclasses.")
             }
         }
     }
-    if base.property(n.text, c.strict) is .Some(field) { return move field }
-    if builtin_property(base, n.text) is .Some(method) { return move method }
-    c.no_property(p, n, base, n.text)
-    any_type()
+    if c.pool.property(base, name, c.strict) is .Some(field) { return field }
+    if c.pool.builtin_property(base, n.text) is .Some(method) { return method }
+    c.no_property(p, n, base, name)
+    TY_ANY
 }
 
-fn function_of(move result: Ty, move params: Vec<Ty>, required: u64) -> Ty {
-    let sig = unary_type(.Function, move result)
-    let i = 0u64
-    for param in move params {
-        sig.fields.push(Field { name: "arg$i", ty: move param, flags: Modifiers { optional: i >= required } })
-        i = i + 1
+fn TyPool.function_of(mut pool: TyPool, result: TyId, params: Vec<TyId>, required: u64) -> TyId {
+    pool.generic_function(result, params, required, [])
+}
+
+// The parts after the result are the signature's generic slots.
+fn TyPool.generic_function(mut pool: TyPool, result: TyId, params: Vec<TyId>, required: u64, slots: Vec<TyId>) -> TyId {
+    let sig = TyData { kind: .Function, parts: [result] }
+    for slot in slots { sig.parts.push(slot) }
+    for i in 0..params.len() {
+        sig.fields.push(FieldData { name: pool.intern("arg$i"), ty: params[i], flags: Modifiers { optional: i >= required } })
     }
-    move sig
+    pool.alloc(move sig)
 }
 
-fn variadic_function(move result: Ty, move param: Ty) -> Ty {
-    let sig = function_of(move result, [unary_type(.Array, move param)], 0)
-    sig.fields[0].flags.rest = true
-    move sig
+fn TyPool.variadic_function(mut pool: TyPool, result: TyId, param: TyId) -> TyId {
+    let rest = FieldData { name: pool.intern("arg0"), ty: pool.unary(.Array, param), flags: Modifiers { optional: true, rest: true } }
+    pool.alloc(TyData { kind: .Function, parts: [result], fields: [rest] })
 }
 
-fn global_value(name: str) -> Option<Ty> {
+fn TyPool.global_value(mut pool: TyPool, name: str) -> Option<TyId> {
     match name {
-        "NaN" | "Infinity" => .Some(ty(.Number)),
-        "parseInt" | "parseFloat" => .Some(function_of(ty(.Number), [ty(.String), ty(.Number)], 1)),
-        "isNaN" | "isFinite" => .Some(function_of(ty(.Boolean), [ty(.Number)], 1)),
-        "String" => .Some(function_of(ty(.String), [any_type()], 0)),
-        "Number" => .Some(function_of(ty(.Number), [any_type()], 0)),
-        "Boolean" => .Some(function_of(ty(.Boolean), [any_type()], 0)),
-        "BigInt" => .Some(function_of(ty(.BigInt), [any_type()], 1)),
-        "Symbol" => .Some(function_of(ty(.Symbol), [ty(.String)], 0)),
+        "NaN" | "Infinity" => .Some(TY_NUMBER),
+        "parseInt" | "parseFloat" => .Some(pool.function_of(TY_NUMBER, [TY_STRING, TY_NUMBER], 1)),
+        "isNaN" | "isFinite" => .Some(pool.function_of(TY_BOOLEAN, [TY_NUMBER], 1)),
+        "String" => .Some(pool.function_of(TY_STRING, [TY_ANY], 0)),
+        "Number" => .Some(pool.function_of(TY_NUMBER, [TY_ANY], 0)),
+        "Boolean" => .Some(pool.function_of(TY_BOOLEAN, [TY_ANY], 0)),
+        "BigInt" => .Some(pool.function_of(TY_BIGINT, [TY_ANY], 1)),
+        "Symbol" => .Some(pool.function_of(TY_SYMBOL, [TY_STRING], 0)),
         "Date" | "Error" | "RegExp" | "URL" | "TypeError" | "RangeError" | "Map" | "Set" =>
-            .Some(variadic_function(Ty { kind: .Object, name: name.clone() }, any_type())),
+            .Some(pool.variadic_function(pool.object(name), TY_ANY)),
         "Math" | "JSON" | "console" | "Object" | "Array" | "Promise" | "Reflect" =>
-            .Some(Ty { kind: .Object, name: name.clone() }),
+            .Some(pool.object(name)),
         "globalThis" | "document" | "window" | "fetch" | "setTimeout" | "clearTimeout" | "setInterval" |
-        "clearInterval" | "queueMicrotask" | "import" | "arguments" | "eval" => .Some(any_type()),
+        "clearInterval" | "queueMicrotask" | "import" | "arguments" | "eval" => .Some(TY_ANY),
         _ => .None,
     }
 }
 
-fn builtin_property(t: Ty, name: str) -> Option<Ty> {
-    if name == "toString" || name == "toLocaleString" { return .Some(function_of(ty(.String), [ty(.Number)], 0)) }
-    if name == "valueOf" { return .Some(function_of(t.widen(), [], 0)) }
-    if t.base() == .String {
+fn TyPool.builtin_property(mut pool: TyPool, t: TyId, name: str) -> Option<TyId> {
+    if name == "toString" || name == "toLocaleString" { return .Some(pool.function_of(TY_STRING, [TY_NUMBER], 0)) }
+    if name == "valueOf" { return .Some(pool.function_of(pool.widen(t), [], 0)) }
+    let base = pool.base(t)
+    let kind = pool.kind(t)
+    let readonly = pool.get(t).readonly
+    if base == .String {
         return match name {
-            "toUpperCase" | "toLowerCase" | "trim" | "trimStart" | "trimEnd" => .Some(function_of(ty(.String), [], 0)),
-            "slice" | "substring" | "substr" | "charAt" => .Some(function_of(ty(.String), [ty(.Number), ty(.Number)], 0)),
-            "includes" | "startsWith" | "endsWith" => .Some(function_of(ty(.Boolean), [ty(.String), ty(.Number)], 1)),
-            "indexOf" | "lastIndexOf" => .Some(function_of(ty(.Number), [ty(.String), ty(.Number)], 1)),
-            "split" => .Some(function_of(unary_type(.Array, ty(.String)), [any_type(), ty(.Number)], 0)),
-            "replace" | "replaceAll" | "padStart" | "padEnd" | "repeat" | "concat" => .Some(variadic_function(ty(.String), any_type())),
+            "toUpperCase" | "toLowerCase" | "trim" | "trimStart" | "trimEnd" => .Some(pool.function_of(TY_STRING, [], 0)),
+            "slice" | "substring" | "substr" | "charAt" => .Some(pool.function_of(TY_STRING, [TY_NUMBER, TY_NUMBER], 0)),
+            "includes" | "startsWith" | "endsWith" => .Some(pool.function_of(TY_BOOLEAN, [TY_STRING, TY_NUMBER], 1)),
+            "indexOf" | "lastIndexOf" => .Some(pool.function_of(TY_NUMBER, [TY_STRING, TY_NUMBER], 1)),
+            "split" => .Some(pool.function_of(pool.unary(.Array, TY_STRING), [TY_ANY, TY_NUMBER], 0)),
+            "replace" | "replaceAll" | "padStart" | "padEnd" | "repeat" | "concat" => .Some(pool.variadic_function(TY_STRING, TY_ANY)),
             _ => .None,
         }
     }
-    if t.base() == .Number && (name == "toFixed" || name == "toPrecision" || name == "toExponential") {
-        return .Some(function_of(ty(.String), [ty(.Number)], 0))
+    if base == .Number && (name == "toFixed" || name == "toPrecision" || name == "toExponential") {
+        return .Some(pool.function_of(TY_STRING, [TY_NUMBER], 0))
     }
-    if t.kind is .Array | .Tuple {
-        let element = t.element()
+    if kind is .Array | .Tuple {
+        let element = pool.element(t)
         return match name {
             "map" | "filter" | "forEach" | "find" | "every" | "some" => {
-                let variable = Ty { kind: .Variable, name: "U" }
-                let callback = function_of(if name == "map" { variable.clone() } else { any_type() },
-                    [element.clone(), ty(.Number), t.clone()], 3)
+                let variable = pool.variable("U")
+                let callback = pool.function_of(if name == "map" { variable } else { TY_ANY },
+                    [element, TY_NUMBER, t], 3)
                 let out = match name {
-                    "map" => unary_type(.Array, variable.clone()), "filter" => t.clone(),
-                    "forEach" => ty(.Void), "find" => either(element.clone(), ty(.Undefined)), _ => ty(.Boolean),
+                    "map" => pool.unary(.Array, variable), "filter" => t,
+                    "forEach" => TY_VOID, "find" => pool.either(element, TY_UNDEFINED), _ => TY_BOOLEAN,
                 }
-                let sig = function_of(move out, [move callback], 1)
-                if name == "map" { sig.parts.push(move variable) }
-                .Some(move sig)
+                .Some(if name == "map" { pool.generic_function(out, [callback], 1, [variable]) } else { pool.function_of(out, [callback], 1) })
             },
-            "join" => .Some(function_of(ty(.String), [ty(.String)], 0)),
-            "includes" => .Some(function_of(ty(.Boolean), [element.clone(), ty(.Number)], 1)),
-            "indexOf" => .Some(function_of(ty(.Number), [element.clone(), ty(.Number)], 1)),
-            "slice" => .Some(function_of(t.clone(), [ty(.Number), ty(.Number)], 0)),
-            "push" | "unshift" if !t.readonly => .Some(variadic_function(ty(.Number), element.clone())),
-            "pop" | "shift" if !t.readonly => .Some(function_of(either(element.clone(), ty(.Undefined)), [], 0)),
-            "concat" | "reverse" | "sort" | "flat" => .Some(variadic_function(t.clone(), any_type())),
+            "join" => .Some(pool.function_of(TY_STRING, [TY_STRING], 0)),
+            "includes" => .Some(pool.function_of(TY_BOOLEAN, [element, TY_NUMBER], 1)),
+            "indexOf" => .Some(pool.function_of(TY_NUMBER, [element, TY_NUMBER], 1)),
+            "slice" => .Some(pool.function_of(t, [TY_NUMBER, TY_NUMBER], 0)),
+            "push" | "unshift" if !readonly => .Some(pool.variadic_function(TY_NUMBER, element)),
+            "pop" | "shift" if !readonly => .Some(pool.function_of(pool.either(element, TY_UNDEFINED), [], 0)),
+            "concat" | "reverse" | "sort" | "flat" => .Some(pool.variadic_function(t, TY_ANY)),
             "reduce" => {
-                let callback = function_of(element.clone(), [element.clone(), element.clone(), ty(.Number), t.clone()], 4)
-                .Some(function_of(element.clone(), [move callback, element.clone()], 1))
+                let callback = pool.function_of(element, [element, element, TY_NUMBER, t], 4)
+                .Some(pool.function_of(element, [callback, element], 1))
             },
-            "flatMap" | "splice" => .Some(any_type()),
+            "flatMap" | "splice" => .Some(TY_ANY),
             _ => .None,
         }
     }
-    if t.name == "Math" {
-        if name == "PI" || name == "E" { return .Some(ty(.Number)) }
-        return .Some(variadic_function(ty(.Number), ty(.Number)))
+    let owner = pool.text(pool.get(t).name).to_owned()
+    if owner == "Math" {
+        if name == "PI" || name == "E" { return .Some(TY_NUMBER) }
+        return .Some(pool.variadic_function(TY_NUMBER, TY_NUMBER))
     }
-    if t.name == "console" { return .Some(variadic_function(ty(.Void), any_type())) }
-    if t.name == "JSON" && name == "stringify" { return .Some(variadic_function(ty(.String), any_type())) }
-    if t.name == "Promise" && name == "resolve" {
-        let slot = Ty { kind: .Variable, name: "T" }
-        let sig = function_of(unary_type(.Promise, slot.clone()), [slot.clone()], 0)
-        sig.parts.push(move slot)
-        return .Some(move sig)
+    if owner == "console" { return .Some(pool.variadic_function(TY_VOID, TY_ANY)) }
+    if owner == "JSON" && name == "stringify" { return .Some(pool.variadic_function(TY_STRING, TY_ANY)) }
+    if owner == "Promise" && name == "resolve" {
+        let slot = pool.variable("T")
+        return .Some(pool.generic_function(pool.unary(.Promise, slot), [slot], 0, [slot]))
     }
-    if t.name == "Date" {
-        if name == "toISOString" { return .Some(function_of(ty(.String), [], 0)) }
-        return .Some(variadic_function(ty(.Number), any_type()))
+    if owner == "Date" {
+        if name == "toISOString" { return .Some(pool.function_of(TY_STRING, [], 0)) }
+        return .Some(pool.variadic_function(TY_NUMBER, TY_ANY))
     }
-    if t.name == "Error" && (name == "message" || name == "name") { return .Some(ty(.String)) }
-    if t.name == "Object" && name == "keys" { return .Some(function_of(unary_type(.Array, ty(.String)), [any_type()], 1)) }
-    if t.name == "Object" || t.name == "Array" || t.name == "JSON" || t.name == "Promise" ||
-        t.kind == .Promise || t.name == "RegExp" || t.name == "Map" || t.name == "Set" { return .Some(any_type()) }
+    if owner == "Error" && (name == "message" || name == "name") { return .Some(TY_STRING) }
+    if owner == "Object" && name == "keys" { return .Some(pool.function_of(pool.unary(.Array, TY_STRING), [TY_ANY], 1)) }
+    if owner == "Object" || owner == "Array" || owner == "JSON" || owner == "Promise" ||
+        kind == .Promise || owner == "RegExp" || owner == "Map" || owner == "Set" { return .Some(TY_ANY) }
     .None
 }

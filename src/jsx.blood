@@ -5,51 +5,62 @@ fn Checker.jsx_diagnostic(mut c: Checker, p: Program, n: Node, code: u64, messag
     if n.child(.JsxClose) is .Some(close) { c.error(p, close, code, message.clone()) }
 }
 
-fn Checker.jsx_props(mut c: Checker, p: Program, n: Node) -> Ty {
-    if n.text.is_empty() { return any_type() }
+fn Checker.jsx_props(mut c: Checker, p: Program, n: Node) -> TyId {
+    if n.text.is_empty() { return TY_ANY }
     let initial = n.text.byte(0)
     if initial >= 97 && initial <= 122 && !n.text.contains(".") {
         let intrinsic = Node { kind: .Reference, text: "JSX.IntrinsicElements", pos: n.pos, scope_id: n.scope_id }
         if p.type_key(intrinsic) is .Some(key) {
             let elements = c.instantiate(p, key, [], n)
-            if elements.property(n.text, c.strict) is .Some(props) { return move props }
+            if c.pool.property(elements, c.pool.intern(n.text), c.strict) is .Some(props) { return props }
             c.jsx_diagnostic(p, n, 2339, "Property '${n.text}' does not exist on type 'JSX.IntrinsicElements'.")
         } else if c.strict {
             c.jsx_diagnostic(p, n, 7026, "JSX element implicitly has type 'any' because no interface 'JSX.IntrinsicElements' exists.")
         }
-        return any_type()
+        return TY_ANY
     }
     let component = c.query(p, n)
-    if component.kind == .Function { return component.parameter(0) }
-    if component.kind == .Class { return component.result().property("props", c.strict) ?? any_type() }
-    any_type()
+    if c.pool.kind(component) == .Function { return c.pool.parameter(component, 0) }
+    if c.pool.kind(component) == .Class {
+        let instance = c.pool.result(component)
+        return c.pool.property(instance, c.pool.intern("props"), c.strict) ?? TY_ANY
+    }
+    TY_ANY
 }
 
-fn Checker.jsx_element(mut c: Checker, p: Program, n: Node) -> Ty {
+fn Checker.jsx_element(mut c: Checker, p: Program, n: Node) -> TyId {
     let contract = c.jsx_props(p, n)
     let actual = ty(.Object)
     let invalid = false
     for item in n.children {
         if item.kind == .JsxAttribute {
-            if item.text.is_empty() && !item.children.is_empty() { actual.merge(c.expression(p, item.children[0])); continue }
-            let wanted = contract.property(item.text, c.strict)
-            let value = if item.children.is_empty() { literal_type("true") }
-            else { c.contextual(p, item.children[0], wanted ?? any_type()) }
+            if item.text.is_empty() && !item.children.is_empty() {
+                let spread = c.expression(p, item.children[0])
+                actual.merge(c.pool.get(spread))
+                continue
+            }
+            let name = c.pool.intern(item.text)
+            let wanted = c.pool.property(contract, name, c.strict)
+            let value = if item.children.is_empty() { c.pool.literal("true") }
+            else { c.contextual(p, item.children[0], wanted ?? TY_ANY) }
             if wanted is .Some(expected) {
-                if !assignable(value, expected, c.strict) {
+                if !c.pool.assignable(value, expected, c.strict) {
                     c.mismatch(p, item, value, expected, 2322)
                     invalid = true
                 }
-            } else if contract.kind == .Object && !item.text.contains("-") && item.text != "key" {
-                c.error(p, item, 2322, "Property '${item.text}' does not exist on type '${contract.display()}'.")
+            } else if c.pool.kind(contract) == .Object && !item.text.contains("-") && item.text != "key" {
+                c.error(p, item, 2322, "Property '${item.text}' does not exist on type '${c.show(contract)}'.")
                 invalid = true
             }
-            actual.with_field(item.text, move value)
+            actual.with_field(name, value)
         } else if item.kind != .JsxClose {
-            if item.kind == .JsxText { actual.with_field("children", ty(.String)) }
-            else { actual.with_field("children", c.expression(p, item)) }
+            let child = if item.kind == .JsxText { TY_STRING } else { c.expression(p, item) }
+            actual.with_field(c.pool.intern("children"), child)
         }
     }
-    if !invalid && contract.kind != .Any { c.compare(p, n, actual, contract, 2322) }
-    any_type()
+    if !invalid && contract != TY_ANY {
+        let props = c.pool.alloc(move actual)
+        c.compare(p, n, props, contract, 2322)
+    }
+    TY_ANY
 }
