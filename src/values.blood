@@ -25,6 +25,7 @@ fn Checker.identifier(mut c: Checker, p: Program, n: Node) -> TyId {
     if n.text.starts_with("#") || n.text.is_empty() { return TY_ANY }
     let .Some(origin) = p.value_key(n.scope_id, n.text) else {
         if n.text == "arguments" || n.text == "import" { return TY_ANY }
+        if p.other_member(n).is_some() { return TY_NUMBER }
         c.unknown_name(p, n)
         return TY_ANY
     }
@@ -57,11 +58,17 @@ fn Checker.identifier(mut c: Checker, p: Program, n: Node) -> TyId {
     c.value(p, resolved)
 }
 
+// `const x = x`: the variable is not there yet when its value is worked out.
+priv fn in_own_initializer(decl: Node, n: Node) -> bool {
+    let .Some(init) = decl.child(.Initializer) else { return false }
+    decl.kind == .Variable && init.pos.offset <= n.pos.offset && n.pos.offset < init.end && init.children[0].kind != .AssertType
+}
+
 // `let`, `const`, classes and enums do not exist before their declaration
 // runs. Code inside a function runs later.
-priv fn Checker.check_order(mut c: Checker, p: Program, n: Node, key: SymbolRef) {
+fn Checker.check_order(mut c: Checker, p: Program, n: Node, key: SymbolRef) {
     let site = p.bindings.symbol(key).sites[0].clone()
-    if !(site.kind is .Variable | .Class | .Enum) || site.function_scoped || site.file != p.file_of(n) || site.pos.offset <= n.pos.offset || key.scope_id == 0 && site.kind == .Variable && p.files[site.file].declaration { return }
+    if !(site.kind is .Variable | .Class | .Enum) || site.function_scoped || site.file != p.file_of(n) || site.pos.offset <= n.pos.offset && !in_own_initializer(p.decl(site), n) || key.scope_id == 0 && site.kind == .Variable && p.files[site.file].declaration { return }
     if c.initializing is .Some(member) && !member.is_static { return }
     let decl = p.decl(site)
     if decl.flags.ambient || (site.kind == .Enum && decl.flags.constant) { return }
@@ -72,7 +79,12 @@ priv fn Checker.check_order(mut c: Checker, p: Program, n: Node, key: SymbolRef)
     }
     if scope != key.scope_id { return }
     match site.kind {
-        .Variable => c.error(p, n, 2448, "Block-scoped variable '${n.text}' used before its declaration."),
+        .Variable => {
+            c.error(p, n, 2448, "Block-scoped variable '${n.text}' used before its declaration.")
+            if c.implicit && in_own_initializer(decl, n) && !decl.has(.Annotation) {
+                c.error(p, decl, 7022, "'${n.text}' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.")
+            }
+        },
         .Class => c.error(p, n, 2449, "Class '${n.text}' used before its declaration."),
         _ => c.error(p, n, 2450, "Enum '${n.text}' used before its declaration."),
     }
@@ -198,8 +210,18 @@ fn Checker.value(mut c: Checker, p: Program, key: SymbolRef) -> TyId {
     if shared && c.values.lookup(key) is .Some(known) { return known }
     let slot = LocalKey { symbol: key, context: if shared { 0 } else { c.context() } }
     if !shared && c.local_values.lookup(slot) is .Some(known) { return known }
-    if c.evaluating.contains(key) || c.evaluating.len() > 128 { return TY_ANY }
+    for i in 0..c.evaluating.len() {
+        if c.evaluating[i] != key { continue }
+        c.cycles = c.cycles + 1
+        c.oldest_cycle = std.num.min(c.oldest_cycle, c.evaluating_at[i])
+        return TY_ANY
+    }
+    if c.evaluating.len() > 128 { return TY_ANY }
+    let at = c.evaluating.len() + c.forcing.len() + c.deciding.len()
     c.evaluating.push(key)
+    c.evaluating_at.push(at)
+    let cycles = c.cycles
+    let oldest = std.mem.replace(mut c.oldest_cycle, NOTHING_ASSUMED)
     let result = if shared {
         let saved = c.leave()
         let frame = c.open_env()
@@ -214,8 +236,20 @@ fn Checker.value(mut c: Checker, p: Program, key: SymbolRef) -> TyId {
         found
     }
     c.evaluating.truncate(c.evaluating.len() - 1)
-    if !c.overflowed() { if shared { c.values.insert(key, result) } else { c.local_values.insert(slot, result) } }
+    c.evaluating_at.truncate(c.evaluating.len())
+    // A variable that led back only to itself is settled now; one that led
+    // back to a variable still open is worked out again after that.
+    let settled = c.settle_cycles(at, cycles, oldest)
+    if !c.overflowed() && settled { if shared { c.values.insert(key, result) } else { c.local_values.insert(slot, result) } }
     result
+}
+
+// Whether what was opened at `at` led back to nothing older than itself.
+fn Checker.settle_cycles(mut c: Checker, at: u64, cycles: u64, oldest: u64) -> bool {
+    let settled = c.oldest_cycle >= at
+    if settled { c.cycles = cycles }
+    c.oldest_cycle = if settled { oldest } else { std.num.min(oldest, c.oldest_cycle) }
+    settled
 }
 
 // The type a variable gets from its initializer.
@@ -281,6 +315,8 @@ priv fn Checker.evaluate_symbol(mut c: Checker, p: Program, key: SymbolRef) -> T
     TY_ANY
 }
 
+fn Checker.own_symbol(mut c: Checker, n: Node) -> TyId { c.pool.alloc(TyData { kind: .UniqueSymbol, name: c.pool.intern("[${n.text}]") }) }
+
 // A variable or parameter, or one name out of the pattern it declares.
 priv fn Checker.declared_value(mut c: Checker, p: Program, key: SymbolRef, site: Site) -> TyId {
     let node: view Node = p.files[site.file].tree
@@ -297,11 +333,11 @@ priv fn Checker.declared_value(mut c: Checker, p: Program, key: SymbolRef, site:
     let value = if root.has(.Annotation) { c.annotation(p, root) }
         else if root.child(.Initializer) is .Some(init) {
             if c.implicit && !root.flags.constant && nothing_yet(init.children[0]) { return TY_ANY }
-            let written = c.expression(p, init.children[0])
+            let written = if root.flags.constant && makes_symbol(init.children[0]) { c.own_symbol(root) } else { c.expression(p, init.children[0]) }
             c.expandable(p, key, c.initial(written, root.flags.constant))
         } else if loop_depth is .Some(depth) {
             let around = follow_site(p.files[site.file].tree, site.trail[0..depth].to_vec(), 0)
-            if around.kind == .ForIn { TY_STRING } else {
+            if around.kind == .ForIn { let over = c.expression(p, around.children[1]); c.loop_key(p, over) } else {
                 let source = c.expression(p, around.children[1])
                 c.iterated(p, source, around.flags.is_async) ?? TY_ANY
             }
@@ -365,7 +401,9 @@ fn Checker.null_check(mut c: Checker, p: Program, n: Node, value: TyId) {
 }
 
 fn Checker.member(mut c: Checker, p: Program, n: Node) -> TyId {
+    let writing = std.mem.replace(mut c.writing, false)
     let base = c.expression(p, n.children[0])
+    if writing { base = c.pool.unwritten(base) }
     let nullish = c.nulls && (c.pool.has_kind(base, .Null) || c.pool.has_kind(base, .Undefined))
     let optional = n.flags.optional
     // `a?.b.c` stops as a whole, so `.c` never sees the undefined `?.` adds.
@@ -380,7 +418,10 @@ fn Checker.member(mut c: Checker, p: Program, n: Node) -> TyId {
     if base == TY_UNKNOWN { c.unknown_operand(p, n.children[0]); if n.kind == .Element { c.evaluate(p, n.children[1]) }; return TY_ANY }
     let value = if n.kind == .Element { c.element_access(p, n, base) } else { c.read_property(p, n, base) }
     // A check on `a.b` is remembered under that path.
-    if !c.facts.is_empty() && c.path_of(p, n) is .Some(path) && c.fact(path.key, path.name) is .Some(known) { value = known }
+    if !c.facts.is_empty() && c.path_of(p, n) is .Some(path) && c.fact(path.key, path.name) is .Some(known) {
+        // What was found out before `a` itself was narrowed can only shrink.
+        if value == TY_ANY || !(c.pool.kind(known) is .Union | .Boolean) || c.assignable(p, known, value) || !c.assignable(p, value, known) { value = known }
+    }
     if (optional || stops) && nullish { return c.pool.either(value, TY_UNDEFINED) }
     value
 }
@@ -404,7 +445,17 @@ priv fn Checker.element_access(mut c: Checker, p: Program, n: Node, base: TyId) 
         // Members declared as `[key]` are named by the source text of the key.
         if entity_name(n.children[1]) is .Some(name) && c.property(p, base, c.pool.intern("[$name]")) is .Some(found) { return found }
     }
-    if c.pool.get(key).generic && c.pool.get(key).open { return c.indexed(p, base, key) ?? TY_ANY }
+    if c.pool.get(key).generic && c.pool.get(key).open {
+        // What is too large to work out is not known to be wrong.
+        let complex = c.pool.too_complex
+        let fits = c.key_fits(p, base, key)
+        if c.pool.too_complex && !complex { c.pool.too_complex = false; fits = true }
+        if !fits {
+            if c.quiet == 0 { c.error(p, n, 2536, "Type '${c.show(key)}' cannot be used to index type '${c.show(base)}'.") }
+            return TY_ANY
+        }
+        return c.indexed(p, base, key) ?? TY_ANY
+    }
     let object = if c.pool.kind(base) == .Variable && !c.pool.get(key).open { c.apparent(p, base) } else { base }
     let outside = c.pool.kind(object) == .Tuple && c.pool.kind(key) == .NumberLiteral && numeric_key(c.pool.text(c.pool.get(key).name)) && c.tuple_element(p, object, std.num.parse_u64(c.pool.text(c.pool.get(key).name)) ?? 0).is_none()
     if !outside && c.indexed(p, object, key) is .Some(found) { return found }
@@ -438,6 +489,25 @@ priv fn Checker.within(mut c: Checker, p: Program, field: FieldData, through_thi
     false
 }
 
+// Whether a class around this scope has a member `#name`.
+priv fn Program.declares_around(p: Program, scope_id: u64, name: str, owner: u64) -> bool {
+    let id = scope_id
+    while id != 0 {
+        if p.bindings.scopes[id].kind == .Class {
+            let decl = p.node_at(id)
+            for member in decl.children {
+                if member.text != name { continue }
+                // The nearest class with the name is the one it means.
+                if decl.text.is_empty() { return true }
+                let found = p.bindings.own(decl.scope_id, decl.text)
+                return found.is_none() || owner_id(found) == owner
+            }
+        }
+        id = p.bindings.scopes[id].parent
+    }
+    false
+}
+
 fn Checker.extends_owner(mut c: Checker, p: Program, key: SymbolRef, owner: u64) -> bool {
     let current = key
     for _ in 0..32 {
@@ -466,6 +536,9 @@ fn Checker.read_property(mut c: Checker, p: Program, n: Node, base: TyId) -> TyI
             } else {
                 c.error(p, n, 2445, "Property '${n.text}' is protected and only accessible within class '${c.show(base)}' and its subclasses.")
             }
+        }
+        else if n.text.starts_with("#") && field.owner != 0 {
+            if !p.declares_around(n.scope_id, n.text, field.owner) { c.error(p, n, 18013, "Property '${n.text}' is not accessible outside class '${c.show(base)}' because it has a private identifier.") }
         }
         if c.initializing.is_some() && c.quiet == 0 { c.check_member_order(p, n, base, field) }
         return if field.flags.optional && c.nulls { c.pool.either(field.ty, TY_UNDEFINED) } else { field.ty }

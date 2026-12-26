@@ -11,7 +11,10 @@ fn Checker.check_type(mut c: Checker, p: Program, n: Node) {
             if n.child(.TypeArguments) is .Some(args) { for arg in args.children { c.check_type(p, arg) } }
         },
         .FunctionType | .ConstructorType => c.check_signature(p, n),
-        .ObjectType => { for member in n.children { c.check_member(p, member) } },
+        .ObjectType => {
+            for member in n.children { c.check_member(p, member); c.check_untyped(p, member); c.check_key(p, member, 1170) }
+            if n.has(.IndexSignature) { let whole = c.type_of(p, n); c.check_index_members(p, n, whole, false) }
+        },
         .IndexedAccess => {
             c.check_type(p, n.children[0])
             c.check_type(p, n.children[1])
@@ -19,7 +22,19 @@ fn Checker.check_type(mut c: Checker, p: Program, n: Node) {
         },
         .MappedType => {
             let before = c.errors.len()
-            for child in n.children { c.check_type(p, child) }
+            // The keys of a list are its indices.
+            let over: view Node = n.children[0]
+            let indices = c.quiet == 0 && over.kind == .KeyOf && over.children[0].kind == .Reference && over.children[0].children.is_empty() && !n.has(.Remap) &&
+                p.type_key(over.children[0]) is .Some(key) && p.bindings.type_parameter(key) && c.lists_only(p, key)
+            for child in n.children {
+                let listed = indices && child.kind == .Annotation
+                if listed {
+                    let own = c.pool.variable(p.bindings.parameter_key(inner_scope(n), n.text), n.text)
+                    c.implied.push(TypePair { left: own, right: TY_NUMBER })
+                }
+                c.check_type(p, child)
+                if listed { c.implied.truncate(c.implied.len() - 1) }
+            }
             if c.errors.len() == before {
                 let keys = c.apparent(p, c.type_of(p, n.children[0]))
                 let all = c.pool.alloc(TyData { kind: .Union, parts: [TY_STRING, TY_NUMBER, TY_SYMBOL] })
@@ -39,8 +54,12 @@ fn Checker.check_type(mut c: Checker, p: Program, n: Node) {
             c.check_type(p, n.children[0])
             c.check_type(p, n.children[1])
             // Where T extends U holds, T is known to be a U as well.
-            let checked = c.type_of(p, n.children[0])
-            let limit = c.type_of(p, n.children[1])
+            let left: view Node = n.children[0]
+            let right: view Node = n.children[1]
+            // `[T] extends [U]` says the same without distributing.
+            while left.kind == .TupleType && right.kind == .TupleType && left.children.len() == 1 && right.children.len() == 1 { left = left.children[0]; right = right.children[0] }
+            let checked = c.type_of(p, left)
+            let limit = c.type_of(p, right)
             c.implied.push(TypePair { left: checked, right: limit })
             c.check_type(p, n.children[2])
             c.implied.truncate(c.implied.len() - 1)
@@ -61,6 +80,9 @@ fn Checker.with_implied(mut c: Checker, p: Program, t: TyId) -> TyId {
             let narrow = c.pool.intersect(known.left, known.right)
             let mapping = c.mapping([Substitution { key, value: narrow }])
             result = c.substitute(p, result, mapping)
+        } else if c.pool.get(known.left).open {
+            let narrow = c.pool.intersect(known.left, known.right)
+            result = c.replace_type(p, result, known.left, narrow)
         }
     }
     result
@@ -93,14 +115,33 @@ priv fn Checker.check_indexed(mut c: Checker, p: Program, n: Node) {
         } else { c.error(p, n.children[1], 2538, "Type '${c.show(key)}' cannot be used as an index type.") }
         return
     }
-    if c.assignable(p, key, c.keys_of(p, object)) { return }
+    if !c.key_fits(p, object, key) { c.error(p, n, 2536, "Type '${c.show(key)}' cannot be used to index type '${c.show(object)}'.") }
+}
+
+// Whether `object[key]` can be told to be there, with either of them open.
+fn Checker.key_fits(mut c: Checker, p: Program, object: TyId, key: TyId) -> bool {
+    if c.pool.kind(object) == .Intersection {
+        for i in 0..c.pool.arity(object) { if c.assignable(p, key, c.keys_of(p, c.force(p, c.pool.part(object, i)))) { return true } }
+    }
+    if c.assignable(p, key, c.keys_of(p, object)) { return true }
+    let node = c.pool.get(object).node
+    if c.pool.kind(object) == .Object && node > 0 && p.node_at(node).child(.Remap) is .Some(rename) {
+        // Renamed keys are what the renaming makes of them.
+        let n = p.node_at(node)
+        let frame = c.enter_env(object)
+        let over = c.type_of(p, n.children[0])
+        c.bind_type(p.bindings.parameter_key(inner_scope(n), n.text), over)
+        let names = c.type_of(p, rename)
+        c.close_env(frame)
+        if c.assignable(p, key, names) { return true }
+    }
     let whole = c.apparent(p, object)
     let index = c.apparent(p, key)
-    if whole == TY_ANY || index == TY_ANY || c.pool.kind(whole) == .Never { return }
-    if whole != TY_UNKNOWN && index != TY_UNKNOWN && !c.pool.get(key).open && c.indexed(p, whole, index).is_some() { return }
-    if c.pool.get(key).open && !c.pool.get(object).open && index != TY_UNKNOWN && c.indexed(p, whole, index).is_some() { return }
-    if c.pool.base(index) == .Number && c.pool.kind(whole) is .Array | .Tuple { return }
-    c.error(p, n, 2536, "Type '${c.show(key)}' cannot be used to index type '${c.show(object)}'.")
+    if whole == TY_ANY || index == TY_ANY || c.pool.kind(whole) == .Never { return true }
+    if whole != TY_UNKNOWN && index != TY_UNKNOWN && !c.pool.get(key).open && c.indexed(p, whole, index).is_some() { return true }
+    if c.pool.get(key).open && !c.pool.get(object).open && index != TY_UNKNOWN && c.indexed(p, whole, index).is_some() { return true }
+    if c.pool.base(index) == .Number && c.pool.kind(whole) is .Array | .Tuple { return true }
+    false
 }
 
 // Explain why a qualified type name did not resolve.
@@ -171,7 +212,7 @@ priv fn Checker.check_reference(mut c: Checker, p: Program, n: Node) {
             if !decl.has(.Constraint) { continue }
             let slot = c.pool.variable(params[i], decl.text)
             let bound = c.substitute(p, c.constraint_of(p, slot), mapping)
-            if !c.assignable(p, c.with_implied(p, values[i]), bound) && !c.overflowed() {
+            if !c.assignable(p, c.with_implied(p, values[i]), bound) && !c.assignable(p, values[i], c.with_implied(p, bound)) && !c.overflowed() {
                 c.error(p, args.children[i], 2344, "Type '${c.show(values[i])}' does not satisfy the constraint '${c.show(bound)}'.")
                 return
             }
@@ -204,7 +245,8 @@ fn Checker.check_signature(mut c: Checker, p: Program, n: Node) {
                 c.check_type(p, written)
                 if param.flags.rest {
                     let whole = c.apparent(p, c.with_implied(p, c.type_of(p, written)))
-                    if !(c.pool.kind(whole) is .Array | .Tuple | .Any | .Union) { c.error(p, param, 2370, "A rest parameter must be of an array type.") }
+                    let part = for i in 0..(if c.pool.kind(whole) == .Intersection { c.pool.arity(whole) } else { 0 }) { if c.pool.kind(c.apparent(p, c.pool.part(whole, i))) is .Array | .Tuple { break true } } else { false }
+                    if !part && !(c.pool.kind(whole) is .Array | .Tuple | .Any | .Union) { c.error(p, param, 2370, "A rest parameter must be of an array type.") }
                 }
             } else if bodiless && c.implicit && !param.has(.Initializer) && param.text != "this" {
                 let code = if param.flags.rest { 7019u64 } else { 7006u64 }
@@ -236,5 +278,107 @@ fn Checker.check_member(mut c: Checker, p: Program, member: Node) {
         return
     }
     if member.child(.Annotation) is .Some(written) { c.check_type(p, written) }
-    else if c.implicit && member.kind == .Property && !member.has(.Initializer) && !member.flags.computed && member.flags.ambient { c.error(p, member, 7008, "Member '${member.text}' implicitly has an 'any' type.") }
+}
+
+// `[key]: T` needs a key that is one name, unless `dynamic` is 0.
+fn Checker.check_key(mut c: Checker, p: Program, member: Node, dynamic: u64) {
+    if !member.flags.computed || !(member.kind is .Property | .Method | .Field) || member.children.is_empty() { return }
+    let written = member.children[0]
+    let named = entity_name(written)
+    // In a type the name is only looked at, as in `typeof name`.
+    let key = if named is .Some(name) && dynamic is 1169 | 1170 {
+        c.query(p, Node { kind: .TypeQuery, pos: written.pos, end: written.end, scope_id: written.scope_id, text: name.clone() })
+    } else { c.expression(p, written) }
+    if key == TY_ANY || c.quiet > 0 { return }
+    if dynamic > 0 && named.is_none() && !(written.kind == .Element) && !(written.kind == .Unary && written.text is "-" | "+") {
+        let holder = match dynamic {
+            1166 => "class property declaration must have a simple literal type or a 'unique symbol' type",
+            1168 => "method overload must refer to an expression whose type is a literal type or a 'unique symbol' type",
+            1169 => "interface must refer to an expression whose type is a literal type or a 'unique symbol' type",
+            _ => "type literal must refer to an expression whose type is a literal type or a 'unique symbol' type",
+        }
+        c.error(p, member, dynamic, "A computed property name in a $holder.")
+    }
+    let names = c.pool.alloc(TyData { kind: .Union, parts: [TY_STRING, TY_NUMBER, TY_SYMBOL] })
+    if key == TY_NULL || key == TY_UNDEFINED || !c.assignable(p, key, names) {
+        c.error(p, member, 2464, "A computed property name must be of type 'string', 'number', 'symbol', or 'any'.")
+    }
+}
+
+// Every member has to fit the index signature that covers its name.
+fn Checker.check_index_members(mut c: Checker, p: Program, n: Node, whole: TyId, is_static: bool) {
+    if c.quiet > 0 || whole == TY_ANY { return }
+    let shape = c.shape(p, c.apparent(p, whole))
+    let fields = c.pool.get(shape).fields.clone()
+    let indexed = false
+    for field in fields { indexed = indexed || field.index }
+    if !indexed { return }
+    let local = false
+    for item in n.children { if item.kind == .IndexSignature && item.flags.is_static == is_static { local = true } }
+    if local && c.pool.get(shape).index_type(true) is .Some(by_number) && c.pool.get(shape).index_type(false) is .Some(by_string) &&
+        !c.assignable(p, by_number.ty, by_string.ty) && !c.overflowed() {
+        for item in n.children {
+            if item.kind != .IndexSignature || item.flags.is_static != is_static { continue }
+            if c.annotation(p, item) == by_number.ty { c.error(p, item, 2413, "'number' index type '${c.show(by_number.ty)}' is not assignable to 'string' index type '${c.show(by_string.ty)}'."); break }
+        }
+    }
+    for field in fields {
+        let name = c.pool.text(field.name).to_owned()
+        if field.index || field.name == NAME_CALL || field.name == NAME_NEW || field.name == NAME_PROTOTYPE || name.starts_with("#") { continue }
+        let .Some(limit) = c.index_for(p, shape, field.name) else { continue }
+        let at: Option<u64> = .None
+        for i in 0..n.children.len() { if n.children[i].text == name && n.children[i].flags.is_static == is_static && n.children[i].kind is .Property | .Method { at = .Some(i); break } }
+        if at.is_none() && !local && (n.kind != .Interface || c.inherits_pair(p, n, field.name)) { continue }
+        let value = if field.flags.optional && c.nulls { c.pool.either(field.ty, TY_UNDEFINED) } else { field.ty }
+        if c.assignable(p, value, limit.ty) || c.overflowed() { continue }
+        c.error(p, if at is .Some(i) { n.children[i] } else { n }, 2411, "Property '$name' of type '${c.show(value)}' is not assignable to '${if limit.name == NAME_NUMBER { "number" } else if limit.name == NAME_SYMBOL { "symbol" } else { "string" }}' index type '${c.show(limit.ty)}'.")
+    }
+}
+
+// Whether one base has both the member and the index signature, and so has
+// been checked already.
+priv fn Checker.inherits_pair(mut c: Checker, p: Program, n: Node, name: Name) -> bool {
+    for base in n.children {
+        if base.kind != .Heritage { continue }
+        let parent = c.type_of(p, base)
+        if c.find_field(p, parent, name).is_some() && c.index_for(p, parent, name).is_some() { return true }
+    }
+    false
+}
+
+// The caller only sees the overloads, so each has to be one way to call the
+// implementation. Type parameters stand for anything here.
+fn Checker.check_overload(mut c: Checker, p: Program, overload: Node, body: Node) {
+    let wanted = c.loose_signature(p, overload)
+    let given = c.loose_signature(p, body)
+    let result = c.plain_result(p, wanted)
+    let actual = c.plain_result(p, given)
+    let fits = result == TY_VOID || c.assignable(p, result, actual) || c.assignable(p, actual, result)
+    if fits {
+        let target = c.pool.get(wanted).to_owned()
+        let source = c.pool.get(given).to_owned()
+        target.parts = [TY_ANY]
+        source.parts = [TY_ANY]
+        target.bivariant = true
+        source.bivariant = true
+        fits = c.assignable(p, c.pool.alloc(move source), c.pool.alloc(move target))
+    }
+    if !fits && !c.overflowed() { c.error(p, overload, 2394, "This overload signature is not compatible with its implementation signature.") }
+}
+
+// What a call gives back; a type guard gives a boolean.
+priv fn Checker.plain_result(mut c: Checker, p: Program, sig: TyId) -> TyId {
+    let result = c.force(p, c.pool.result(sig))
+    if c.pool.kind(result) != .Predicate { return result }
+    if c.pool.get(result).readonly { TY_VOID } else { TY_BOOLEAN }
+}
+
+priv fn Checker.loose_signature(mut c: Checker, p: Program, n: Node) -> TyId {
+    let written = c.signature(p, c.lazy(p, .Function, n))
+    if c.pool.arity(written) > 1 { c.erased(p, written) } else { written }
+}
+
+// Everything in an interface or object type that lacks a type is `any`.
+fn Checker.check_untyped(mut c: Checker, p: Program, member: Node) {
+    if c.implicit && member.kind == .Property && !member.has(.Annotation) && !member.flags.computed { c.error(p, member, 7008, "Member '${member.text}' implicitly has an 'any' type.") }
 }

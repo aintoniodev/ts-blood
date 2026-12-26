@@ -9,7 +9,7 @@ fn export_origin(p: Program, name: str) -> str {
 
 fn load_entry(entry: str, mut errors: Vec<Diagnostic>) -> Program needs { std.sys.Fs, std.tasks.Tasks } {
     let stats = Stats {}
-    load_program(Options { files: [entry.clone()] }, mut stats, mut errors)
+    load_program(Options { files: [entry.clone()], module_kind: "commonjs" }, mut stats, mut errors)
 }
 
 test "large scopes keep declaration order, merging and duplicate diagnostics" {

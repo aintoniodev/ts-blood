@@ -8,9 +8,29 @@ priv fn Parser.modifies(p: Parser, parameter: bool) -> bool {
     (named || next.text == "*") && (!p.break_before(p.index + 1) || p.at("static"))
 }
 
+// Accessibility first, then `static`, `override`, `readonly` and `async`.
+priv fn Parser.modifier_order(mut p: Parser, seen: str) {
+    if seen.is_empty() { return }
+    let word = p.look(0).text.clone()
+    let after: Vec<str> = match word {
+        "public" | "private" | "protected" => {
+            if seen.contains(" public ") || seen.contains(" private ") || seen.contains(" protected ") { p.error(1028, "Accessibility modifier already seen."); return }
+            ["override", "static", "accessor", "readonly", "async"]
+        },
+        "static" => ["readonly", "async", "accessor", "override"],
+        "override" => ["readonly", "accessor", "async"],
+        _ => [],
+    }
+    if seen.contains(" $word ") && word is "static" | "override" | "readonly" | "accessor" | "abstract" | "declare" | "async" { p.error(1030, "'$word' modifier already seen."); return }
+    for other in after { if seen.contains(" $other ") { p.error(1029, "'$word' modifier must precede '$other' modifier."); return } }
+}
+
 fn Parser.member_modifiers(mut p: Parser, parameter: bool) -> Modifiers {
     let mods = Modifiers {}
+    let seen = ""
     while p.is_name() && p.modifies(parameter) {
+        p.modifier_order(seen)
+        seen = "$seen ${p.look(0).text} "
         if p.at("readonly") { mods.readonly = true; mods.parameter_property = true }
         else if p.at("private") { mods.visibility = .Private; mods.parameter_property = true }
         else if p.at("protected") { mods.visibility = .Protected; mods.parameter_property = true }
@@ -119,7 +139,13 @@ fn Parser.function_decl(mut p: Parser, flags: Modifiers, expression: bool) -> No
     n.flags.generator = generator
     p.signature(mut n)
     if p.at("{") { n.add(p.function_body(n.flags)) }
-    else { n.flags.ambient = true; p.semi(); p.erase(start) }
+    else {
+        // `definite` tells an overload from a function declared elsewhere.
+        n.flags.definite = !flags.ambient && !p.ambient
+        n.flags.ambient = true
+        p.semi()
+        p.erase(start)
+    }
     p.finish(move n)
 }
 

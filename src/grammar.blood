@@ -1,0 +1,531 @@
+namespace tsblood
+
+// Rules about names, modifiers and shape that need no types. One walk per file.
+@derive(Copy)
+priv struct Place {
+    ambient: bool = false,
+    in_class: bool = false,
+    // Directly in a module, where `await` is an operator.
+    top_level: bool = false,
+    declares_class: bool = false,
+    // Nothing says what `this` is here.
+    bare_this: bool = false,
+    // A function expression here has no `this` of its own.
+    free_function: bool = false,
+    // In a function that has `arguments`.
+    called: bool = false,
+    // Directly in an async function, or in a generator.
+    in_async: bool = false,
+    // The scope of the class whose static member this is, or 0.
+    static_of: u64 = 0,
+}
+
+// What `break` and `continue` see on their way out.
+struct Shell { kind: Kind, label: str = "", loops: bool = false }
+
+fn Checker.check_grammar(mut c: Checker, p: Program, file: SourceFile) {
+    let place = Place { ambient: file.declaration, top_level: file.is_module, free_function: true }
+    c.grammar_block(p, file.tree, place)
+    c.export_equals(p, file.tree)
+    c.grammar_children(p, file.tree, place)
+    c.shells.clear()
+}
+
+priv fn exports_values(p: Program, n: Node) -> bool {
+    if n.flags.type_only { return false }
+    if !n.text.is_empty() { return n.children.len() > 0 }
+    for item in n.children {
+        if item.kind != .ExportSpecifier || item.flags.type_only { continue }
+        if p.bindings.lookup(n.scope_id, item.children[0].text) is .Some(key) {
+            let target = p.bindings.symbol(p.follow(key))
+            if target.type_name && !target.value { continue }
+        }
+        return true
+    }
+    false
+}
+
+// `export = x` is all a module exports, save for types.
+priv fn Checker.export_equals(mut c: Checker, p: Program, n: Node) {
+    for item in n.children {
+        if item.kind != .ExportAssignment || item.text != "export=" { continue }
+        let file = p.files[p.file_of(item)]
+        if n.kind == .SourceFile && !file.declaration && !javascript(file.path) && !file.path.ends_with(".cts") && p.options.emits_modules() {
+            c.error(p, item, 1203, "Export assignment cannot be used when targeting ECMAScript modules. Consider using 'export default' or another module format instead.")
+        }
+        for other in n.children {
+            let exports = if other.kind == .Export { exports_values(p, other) } else { other.flags.exported && !(other.kind is .ExportAssignment | .ImportEquals | .Interface | .Alias) }
+            if exports { c.error(p, item, 2309, "An export assignment cannot be used in a module with other exported elements."); return }
+        }
+        return
+    }
+}
+
+priv fn loop_kind(kind: Kind) -> bool { kind is .For | .ForIn | .ForOf | .While | .DoWhile }
+
+priv fn Checker.jump(mut c: Checker, p: Program, n: Node) {
+    let label = if n.children.is_empty() { "" } else { n.children[0].text.clone() }
+    let leaving = n.kind == .Break
+    let i = c.shells.len()
+    while i > 0 {
+        i = i - 1
+        let kind = c.shells[i].kind
+        if kind == .Function { c.error(p, n, 1107, "Jump target cannot cross function boundary."); return }
+        if kind == .Label {
+            if c.shells[i].label != label || label.is_empty() { continue }
+            if !leaving && !c.shells[i].loops { c.error(p, n, 1115, "A 'continue' statement can only jump to a label of an enclosing iteration statement.") }
+            return
+        }
+        if label.is_empty() && (leaving || kind != .Switch) { return }
+    }
+    if !label.is_empty() {
+        if leaving { c.error(p, n, 1116, "A 'break' statement can only jump to a label of an enclosing statement.") }
+        else { c.error(p, n, 1115, "A 'continue' statement can only jump to a label of an enclosing iteration statement.") }
+    } else if leaving { c.error(p, n, 1105, "A 'break' statement can only be used within an enclosing iteration or switch statement.") }
+    else { c.error(p, n, 1104, "A 'continue' statement can only be used within an enclosing iteration statement.") }
+}
+
+// Whether the class is already made when `n` runs: 0 no, 1 yes. `this` before
+// `super()` has nothing to refer to.
+priv fn Checker.before_super(mut c: Checker, p: Program, n: Node, made: bool) -> bool {
+    match n.kind {
+        .This => { if !made { c.error(p, n, 17009, "'super' must be called before accessing 'this' in the constructor of a derived class.") }; made },
+        .Function | .Class | .Arrow | .Method | .Constructor => made,
+        .Super => { made },
+        .Call if n.children[0].kind == .Super => {
+            for i in 1..n.children.len() { let _ = c.before_super(p, n.children[i], made) }
+            true
+        },
+        .Member if n.children[0].kind == .Super => {
+            if !made { c.error(p, n, 17011, "'super' must be called before accessing a property of 'super' in the constructor of a derived class.") }
+            made
+        },
+        _ => {
+            let done = made
+            for item in n.children { done = c.before_super(p, item, done) }
+            done
+        },
+    }
+}
+
+priv fn Checker.enter_shell(mut c: Checker, p: Program, n: Node, place: Place) {
+    c.shells.push(Shell {
+        kind: if n.kind is .Switch | .Label { n.kind } else if loop_kind(n.kind) { .For } else { .Function },
+        label: if n.kind == .Label { n.text.clone() } else { "" },
+        loops: n.kind == .Label && loops_below(n),
+    })
+    c.grammar_children(p, n, place)
+    c.shells.truncate(c.shells.len() - 1)
+}
+
+priv fn loops_below(label: Node) -> bool {
+    let inner = label.children[label.children.len() - 1]
+    loop_kind(inner.kind) || (inner.kind == .Label && loops_below(inner))
+}
+
+priv fn Checker.grammar_children(mut c: Checker, p: Program, n: Node, place: Place) {
+    for item in n.children { c.grammar(p, item, place) }
+}
+
+priv fn reserved_word(name: str) -> bool {
+    name is "implements" | "interface" | "let" | "package" | "private" | "protected" | "public" | "static" | "yield"
+}
+
+// All code is strict: `let`, `static` and their like cannot be names in it.
+priv fn Checker.strict_name(mut c: Checker, p: Program, n: Node, name: str, place: Place) {
+    if place.ambient { return }
+    if name == "await" && place.top_level { c.error(p, n, 1262, "Identifier expected. 'await' is a reserved word at the top-level of a module."); return }
+    if name == "await" && place.in_async && n.kind != .Reference { c.error(p, n, 1359, "Identifier expected. 'await' is a reserved word that cannot be used here."); return }
+    if !reserved_word(name) { return }
+    if place.in_class { c.error(p, n, 1213, "Identifier expected. '$name' is a reserved word in strict mode. Class definitions are automatically in strict mode.") }
+    else if p.files[p.file_of(n)].is_module { c.error(p, n, 1214, "Identifier expected. '$name' is a reserved word in strict mode. Modules are automatically in strict mode.") }
+    else { c.error(p, n, 1212, "Identifier expected. '$name' is a reserved word in strict mode.") }
+}
+
+// `eval` and `arguments` are neither declared nor assigned.
+priv fn Checker.strict_target(mut c: Checker, p: Program, n: Node, place: Place) {
+    if place.ambient || !(n.text is "eval" | "arguments") { return }
+    if place.in_class { c.error(p, n, 1210, "Code contained in a class is evaluated in JavaScript's strict mode which does not allow this use of '${n.text}'. For more information, see https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Strict_mode.") }
+    else if p.files[p.file_of(n)].is_module { c.error(p, n, 1215, "Invalid use of '${n.text}'. Modules are automatically in strict mode.") }
+    else { c.error(p, n, 1100, "Invalid use of '${n.text}' in strict mode.") }
+}
+
+priv fn ungrouped(n: Node) -> view Node from { n } {
+    if n.kind is .Group && !n.children.is_empty() { ungrouped(n.children[0]) } else { n }
+}
+
+// Past parentheses and assertions.
+priv fn plain_operand(n: Node) -> view Node from { n } {
+    if n.kind is .Group | .NonNull | .Satisfies && !n.children.is_empty() { return plain_operand(n.children[0]) }
+    if n.kind == .AssertType { for i in 0..n.children.len() { if !(n.children[i].kind is .Annotation | .Reference | .LiteralType | .ObjectType) { return plain_operand(n.children[i]) } } }
+    n
+}
+
+priv fn side_effect_free(from: Node) -> bool {
+    let n = ungrouped(from)
+    match n.kind {
+        .Identifier | .String | .Regex | .TaggedTemplate | .Template | .Number | .BigInt | .Boolean | .Null |
+        .Function | .Class | .Arrow | .Array | .Object | .NonNull | .JsxElement => true,
+        .Conditional => side_effect_free(n.children[1]) && side_effect_free(n.children[2]),
+        .Binary => precedence(n.text) != 2 && side_effect_free(n.children[0]) && side_effect_free(n.children[1]),
+        .Unary => n.text is "typeof" | "!" | "+" | "-" | "~",
+        _ => false,
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Certainty { Always, Never, Sometimes }
+
+priv fn either(a: Certainty, b: Certainty) -> Certainty { if a == b { a } else { .Sometimes } }
+
+priv fn truthiness(from: Node) -> Certainty {
+    let n = plain_operand(from)
+    match n.kind {
+        .Number => if n.text is "0" | "1" { .Sometimes } else { .Always },
+        .Array | .Arrow | .BigInt | .Class | .Function | .JsxElement | .Object | .Regex => .Always,
+        .Null => .Never,
+        .Unary => if n.text == "void" { .Never } else { .Sometimes },
+        .String => if unquote(n.text).is_empty() { .Never } else { .Always },
+        .Template => if n.children.len() == 1 { if unquote(n.children[0].text).is_empty() { .Never } else { .Always } } else { .Sometimes },
+        .Conditional => either(truthiness(n.children[1]), truthiness(n.children[2])),
+        .Identifier => if n.text == "undefined" { .Never } else { .Sometimes },
+        _ => .Sometimes,
+    }
+}
+
+priv fn nullishness(from: Node) -> Certainty {
+    let n = plain_operand(from)
+    match n.kind {
+        .Call | .TaggedTemplate | .Element | .MetaProperty | .New | .Member | .This | .Missing | .Super | .Import | .Instantiation => .Sometimes,
+        .Unary => if n.text is "await" | "yield" { .Sometimes } else { .Never },
+        .Binary => match n.text {
+            "||" | "||=" | "&&" | "&&=" => .Sometimes,
+            "," | "=" => nullishness(n.children[1]),
+            // Null on the right leaves whatever the left gave.
+            "??" | "??=" => if nullishness(n.children[1]) == .Never { .Never } else { .Sometimes },
+            _ => .Never,
+        },
+        .Conditional => either(nullishness(n.children[1]), nullishness(n.children[2])),
+        .Null => .Always,
+        .Identifier => if n.text == "undefined" { .Always } else { .Sometimes },
+        _ => .Never,
+    }
+}
+
+priv fn Checker.tested(mut c: Checker, p: Program, n: Node) {
+    match truthiness(n) {
+        .Always => c.error(p, n, 2872, "This kind of expression is always truthy."),
+        .Never => c.error(p, n, 2873, "This kind of expression is always falsy."),
+        .Sometimes => {},
+    }
+}
+
+// JSDoc in JavaScript may type `this`, which this checker does not read.
+priv fn typed_by_comments(file: SourceFile) -> bool {
+    javascript(file.path) && file.source.contains("@this")
+}
+
+priv fn takes_this(n: Node) -> bool {
+    if n.child(.Parameters) is .Some(params) { for param in params.children { if param.text == "this" { return true } } }
+    false
+}
+
+// A function gets a `this` from the place it is written in, unless it is a
+// declaration or the plain value of a variable or class property.
+priv fn free_functions(n: Node) -> bool {
+    match n.kind {
+        .SourceFile | .Block | .If | .While | .DoWhile | .For | .ForIn | .ForOf | .Label => true,
+        .Variable | .Property => !n.has(.Annotation),
+        _ => false,
+    }
+}
+
+priv fn Checker.grammar(mut c: Checker, p: Program, n: Node, given: Place) {
+    let place = given
+    place.free_function = free_functions(n) || (n.kind == .Initializer && given.free_function)
+    if n.kind is .Function { place.free_function = given.free_function }
+    match n.kind {
+        .Identifier => {
+            if n.text == "arguments" && !place.called && p.value_key(n.scope_id, n.text).is_none() && !place.in_class { c.error(p, n, 2304, "Cannot find name 'arguments'.") }
+            c.strict_name(p, n, n.text, place)
+        },
+        .This => if place.bare_this && c.untyped_this && !typed_by_comments(p.files[p.file_of(n)]) { c.error(p, n, 2683, "'this' implicitly has type 'any' because it does not have a type annotation.") },
+        .Reference | .TypeQuery => {
+            c.strict_name(p, n, n.text.split(".")[0], place)
+            if place.static_of != 0 && n.kind == .Reference && p.bindings.lookup(n.scope_id, n.text) is .Some(key) && key.scope_id == place.static_of && p.bindings.symbol(key).sites[0].kind == .TypeParameter {
+                c.error(p, n, 2302, "Static members cannot reference class type parameters.")
+            }
+        },
+        .Break | .Continue => { if !place.ambient { c.jump(p, n) }; return },
+        .With => {
+            if !place.ambient {
+                if n.scope_id > 0 && !n.flags.ambient { c.error(p, n, 1101, "'with' statements are not allowed in strict mode.") }
+            }
+        },
+        .Variable | .Parameter => { c.strict_name(p, n, n.text, place); c.strict_target(p, n, place) },
+        .BindingElement => if !n.has(.BindingElement) && !n.flags.computed { c.strict_name(p, n, n.text, place); c.strict_target(p, n, place) },
+        .ImportSpecifier => { c.strict_name(p, n, n.text, place); return },
+        .ImportEquals => {
+            if n.has(.ModuleName) && !n.flags.type_only && !n.flags.ambient && !place.ambient && p.options.emits_modules() {
+                c.error(p, n, 1202, "Import assignment cannot be used when targeting ECMAScript modules. Consider using 'import * as ns from \"mod\"', 'import {a} from \"mod\"', 'import d from \"mod\"', or another module format instead.")
+            }
+            c.strict_name(p, n, n.text, place)
+            c.grammar_children(p, n, place)
+            return
+        },
+        .Import | .Export => { if n.kind == .Import { c.grammar_children(p, n, place) }; return },
+        .Parameters => {
+            for param in n.children { c.parameter_order(p, param, param.scope_id, "", 0) }
+            c.grammar_children(p, n, place)
+            return
+        },
+        .Function | .Arrow | .Method | .Constructor | .FunctionType | .ConstructorType => {
+            if n.kind == .Function && !place.ambient { c.strict_name(p, n, n.text, place); c.strict_target(p, n, place) }
+            c.parameter_modifiers(p, n, place)
+            if !(n.kind == .Arrow || n.has(.Block)) && n.child(.Parameters) is .Some(params) {
+                for param in params.children { if param.has(.Initializer) { c.error(p, param, 2371, "A parameter initializer is only allowed in a function or constructor implementation.") } }
+            }
+            let inside = Place { ambient: place.ambient || (n.kind == .Function && n.flags.ambient && !n.flags.definite), in_class: place.in_class, called: place.called || n.kind != .Arrow }
+            inside.static_of = place.static_of
+            inside.in_async = n.flags.is_async || (n.kind == .Arrow && place.in_async)
+            if n.kind == .Function && !place.free_function && n.flags.is_async { c.strict_name(p, n, n.text, inside) }
+            inside.bare_this = if n.kind == .Arrow { place.bare_this } else { n.kind == .Function && place.free_function && !takes_this(n) }
+            c.enter_shell(p, n, inside)
+            return
+        },
+        .Class | .Interface => {
+            let inside = Place { ambient: place.ambient || n.flags.ambient, in_class: place.in_class || n.kind == .Class, top_level: place.top_level }
+            c.strict_name(p, n, n.text, inside)
+            c.member_names(p, n)
+            if n.kind == .Class && !inside.ambient { c.implementations(p, n) }
+            let within = Place { ambient: inside.ambient, in_class: inside.in_class, declares_class: true }
+            for item in n.children {
+                within.static_of = if n.kind == .Class && item.flags.is_static && item.kind is .Property | .Method | .IndexSignature { inner_scope(n) } else { 0 }
+                if item.kind == .Block { c.enter_shell(p, item, within) } else { c.grammar(p, item, within) }
+                if n.kind == .Class { c.member_decorators(p, n, item) }
+                if item.kind == .Constructor && n.child(.Heritage) is .Some(base) && base.text != "null" && item.child(.Block) is .Some(body) {
+                    let _ = c.before_super(p, body, false)
+                }
+            }
+            return
+        },
+        .ObjectType => c.member_names(p, n),
+        .Alias | .Enum => c.strict_name(p, n, n.text, place),
+        .Namespace => {
+            if !n.text.starts_with("\"") && n.text != "global" { c.strict_name(p, n, n.text, place) }
+            let inside = Place { ambient: place.ambient || n.flags.ambient, in_class: place.in_class, free_function: true, called: place.called }
+            if n.child(.Block) is .Some(body) { c.grammar_block(p, body, inside); c.export_equals(p, body); c.grammar_children(p, body, inside) }
+            return
+        },
+        .Block => c.grammar_block(p, n, place),
+        .VariableList => {
+            let inside = place
+            inside.ambient = place.ambient || n.flags.ambient
+            c.grammar_children(p, n, inside)
+            return
+        },
+        .If | .Conditional => c.tested(p, n.children[0]),
+        .While | .DoWhile | .For | .ForIn | .ForOf | .Switch | .Label => {
+            let at = if n.kind == .While { 0u64 } else { 1 }
+            if n.kind is .While | .DoWhile | .For && n.children[at].kind != .Empty { c.tested(p, n.children[at]) }
+            c.enter_shell(p, n, place)
+            return
+        },
+        .Unary => if n.text == "!" { c.tested(p, n.children[0]) },
+        .Update => c.strict_target(p, ungrouped(n.children[0]), place),
+        .Binary => {
+            if n.text is "||" | "&&" { c.tested(p, n.children[0]) }
+            else if n.text == "??" {
+                match nullishness(n.children[0]) {
+                    .Always => c.error(p, plain_operand(n.children[0]), 2871, "This expression is always nullish."),
+                    .Never => c.error(p, plain_operand(n.children[0]), 2869, "Right operand of ?? is unreachable because the left operand is never nullish."),
+                    .Sometimes => {},
+                }
+            } else if precedence(n.text) == 2 && n.children[0].kind == .Identifier { c.strict_target(p, n.children[0], place) }
+            else if n.text == "," && p.options.allow_unreachable != .Some(true) && side_effect_free(n.children[0]) { c.error(p, n.children[0], 2695, "Left side of comma operator is unused and has no side effects.") }
+        },
+        // `(0, eval)(...)` and `(0, a.b)(...)` drop the receiver on purpose.
+        .Call | .TaggedTemplate => {
+            let callee = n.children[0]
+            if callee.kind == .Group && callee.children[0].kind == .Binary && callee.children[0].text == "," {
+                let pair = callee.children[0]
+                if pair.children[0].kind == .Number && pair.children[0].text == "0" && (pair.children[1].kind is .Member | .Element || pair.children[1].text == "eval") {
+                    c.grammar(p, pair.children[1], place)
+                    for i in 1..n.children.len() { c.grammar(p, n.children[i], place) }
+                    return
+                }
+            }
+        },
+        _ => {},
+    }
+    c.grammar_children(p, n, place)
+}
+
+// A function called where it is written runs at once.
+priv fn runs_at_once(callee: Node) -> bool {
+    let inner = ungrouped(callee)
+    inner.kind is .Arrow | .Function && !inner.flags.is_async && !inner.flags.generator
+}
+
+// The initializer of a parameter sees only the parameters before it. `owner` is
+// the innermost parameter or destructured name whose initializer this is in.
+priv fn Checker.parameter_order(mut c: Checker, p: Program, n: Node, scope: u64, owner: str, start: u64) {
+    match n.kind {
+        .Parameter | .BindingElement => {
+            let name = n.text.clone()
+            if name.is_empty() {
+                for item in n.children { if item.kind is .ObjectBinding | .ArrayBinding { name.push(p.files[p.file_of(n)].source[item.pos.offset..item.end]) } }
+            }
+            for item in n.children { c.parameter_order(p, item, scope, name, n.pos.offset + 1) }
+        },
+        .Identifier => {
+            if start == 0 { return }
+            let .Some(key) = p.value_key(n.scope_id, n.text) else { return }
+            let site = p.bindings.symbol(key).sites[0]
+            if key.scope_id != scope || site.kind != .Parameter { return }
+            if site.pos.offset + 1 == start { c.error(p, n, 2372, "Parameter '$owner' cannot reference itself.") }
+            else if site.pos.offset + 1 > start { c.error(p, n, 2373, "Parameter '$owner' cannot reference identifier '${n.text}' declared after it.") }
+        },
+        .Arrow | .Function | .Annotation | .TypeArguments | .TypeQuery | .TypeParameters | .Implements | .Decorator => {},
+        .Method | .Constructor => if n.flags.computed { c.parameter_order(p, n.children[0], scope, owner, start) },
+        .Property => {
+            for i in 0..n.children.len() { if n.flags.is_static || (i == 0 && n.flags.computed) { c.parameter_order(p, n.children[i], scope, owner, start) } }
+        },
+        .Call => {
+            for i in 0..n.children.len() {
+                if i == 0 && runs_at_once(n.children[0]) { for item in ungrouped(n.children[0]).children { if item.kind != .Parameters { c.parameter_order(p, item, scope, owner, start) } } }
+                else { c.parameter_order(p, n.children[i], scope, owner, start) }
+            }
+        },
+        .AssertType | .Satisfies => {
+            for item in n.children { if !(item.kind is .Reference | .ObjectType | .Union | .Intersection | .FunctionType) { c.parameter_order(p, item, scope, owner, start) } }
+        },
+        _ => for item in n.children { c.parameter_order(p, item, scope, owner, start) },
+    }
+}
+
+priv fn Checker.member_decorators(mut c: Checker, p: Program, class: Node, n: Node) {
+    let .Some(mark) = n.child(.Decorator) else { return }
+    let legacy = p.options.legacy_decorators
+    if n.kind == .Method && !n.has(.Block) && !n.flags.getter && !n.flags.setter { c.error(p, n, 1249, "A decorator can only decorate a method implementation, not an overload."); return }
+    let allowed = match n.kind {
+        .Property => if legacy { !n.text.starts_with("#") } else { !n.flags.is_abstract && !n.flags.ambient },
+        .Method => n.has(.Block) && !(legacy && n.text.starts_with("#")),
+        _ => false,
+    }
+    if !allowed { c.error(p, mark, 1206, "Decorators are not valid here.") }
+}
+
+// `constructor(private x)` declares a member, which nothing else can.
+priv fn Checker.parameter_modifiers(mut c: Checker, p: Program, n: Node, place: Place) {
+    let .Some(params) = n.child(.Parameters) else { return }
+    for param in params.children {
+        if param.flags.parameter_property && !(n.kind == .Constructor && n.has(.Block)) { c.error(p, param, 2369, "A parameter property is only allowed in a constructor implementation.") }
+        let decorated = param.child(.Decorator)
+        if decorated is .Some(mark) && (!p.options.legacy_decorators || !place.declares_class || !n.has(.Block)) { c.error(p, mark, 1206, "Decorators are not valid here.") }
+    }
+}
+
+priv fn statement_only(kind: Kind) -> bool {
+    kind is .Block | .Empty | .If | .While | .DoWhile | .For | .ForIn | .ForOf | .ExpressionStatement | .Break | .Continue |
+        .Return | .With | .Switch | .Label | .Throw | .Try | .Debugger
+}
+
+priv fn Checker.grammar_block(mut c: Checker, p: Program, n: Node, place: Place) {
+    if place.ambient {
+        for item in n.children {
+            // `export as namespace N` is an empty statement with a name.
+            if statement_only(item.kind) && !item.flags.exported && !item.flags.is_default && !(item.kind == .Empty && !(item.text is "" | ";")) { c.error(p, item, 1036, "Statements are not allowed in ambient contexts."); return }
+        }
+        return
+    }
+    c.implementations(p, n)
+}
+
+priv fn bodiless(n: Node, kind: Kind) -> bool {
+    if n.kind != kind || n.has(.Block) { return false }
+    if kind == .Function { n.flags.definite } else { !n.flags.is_abstract && !n.flags.getter && !n.flags.setter }
+}
+
+// Overloads come right before the one implementation they share.
+priv fn Checker.implementations(mut c: Checker, p: Program, n: Node) {
+    for i in 0..n.children.len() {
+        let item = n.children[i]
+        let kind = item.kind
+        if !(kind is .Function | .Method | .Constructor) || item.flags.getter || item.flags.setter { continue }
+        if !bodiless(item, kind) {
+            if !item.has(.Block) || (item.flags.computed && !item.text.starts_with("[Symbol.")) || javascript(p.files[p.file_of(item)].path) { continue }
+            for j in i + 1..n.children.len() {
+                let other = n.children[j]
+                if other.kind != kind || !other.has(.Block) || other.text != item.text || other.flags.is_static != item.flags.is_static || other.flags.getter || other.flags.setter || (item.text.is_empty() && !item.flags.is_default) { continue }
+                let code = if kind == .Constructor { 2392u64 } else { 2393 }
+                let message = if kind == .Constructor { "Multiple constructor implementations are not allowed." } else { "Duplicate function implementation." }
+                c.error(p, item, code, message.clone())
+                c.error(p, other, code, message)
+            }
+            continue
+        }
+        if item.flags.optional { continue }
+        if i + 1 < n.children.len() && n.children[i + 1].kind == kind && !n.children[i + 1].flags.getter && !n.children[i + 1].flags.setter {
+            let next = n.children[i + 1]
+            if next.text == item.text {
+                let last = i + 1
+                while last < n.children.len() && n.children[last].kind == kind && n.children[last].text == item.text && !n.children[last].has(.Block) { last = last + 1 }
+                if last < n.children.len() && n.children[last].kind == kind && n.children[last].text == item.text { c.check_overload(p, item, n.children[last]) }
+                if next.flags.is_static != item.flags.is_static {
+                    if item.flags.is_static { c.error(p, next, 2387, "Function overload must be static.") }
+                    else { c.error(p, next, 2388, "Function overload must not be static.") }
+                }
+                continue
+            }
+            if next.has(.Block) { c.error(p, next, 2389, "Function implementation name must be '${item.text}'."); continue }
+        }
+        if kind == .Constructor { c.error(p, item, 2390, "Constructor implementation is missing.") }
+        else { c.error(p, item, 2391, "Function implementation is missing or not immediately following the declaration.") }
+    }
+}
+
+// Kinds of member as bits: a getter and a setter may share a name, and so may
+// the overloads of a method.
+priv const METHOD: u64 = 8
+
+priv fn member_bits(n: Node) -> u64 {
+    if n.flags.getter { 1 } else if n.flags.setter { 2 } else if n.kind == .Method { METHOD } else { 3 }
+}
+
+priv fn named_member(n: Node) -> bool { n.kind is .Property | .Method && !n.text.is_empty() && !n.flags.computed }
+
+priv fn Checker.member_names(mut c: Checker, p: Program, n: Node) {
+    let is_class = n.kind == .Class
+    let seen: std.Map<str, u64> = std.Map.new<str, u64>()
+    for item in n.children {
+        if item.kind == .Constructor && item.child(.Parameters) is .Some(params) {
+            for param in params.children { if param.flags.parameter_property && !param.text.is_empty() { let _ = c.one_name(p, param, param.text.clone(), 3, mut seen) } }
+        }
+        if !named_member(item) { continue }
+        let hidden_name = item.text.starts_with("#")
+        let bits = member_bits(item) + if hidden_name && item.flags.is_static { 16u64 } else { 0 }
+        if is_class && item.flags.is_static && item.text == "prototype" && !n.flags.ambient && !p.files[p.file_of(n)].declaration {
+            c.error(p, item, 2699, "Static property 'prototype' conflicts with built-in property 'Function.prototype' of constructor function '${n.text}'.")
+        }
+        if !c.one_name(p, item, if item.flags.is_static && !hidden_name { "static ${item.text}" } else { item.text.clone() }, bits, mut seen) {
+            for old in n.children {
+                if old.pos.offset >= item.pos.offset { break }
+                if named_member(old) && old.text == item.text && old.flags.is_static == item.flags.is_static { c.error(p, old, 2300, "Duplicate identifier '${old.text}'.") }
+            }
+        }
+    }
+}
+
+// False when the name is taken by something it cannot share it with.
+priv fn Checker.one_name(mut c: Checker, p: Program, n: Node, move key: str, bits: u64, mut seen: std.Map<str, u64>) -> bool {
+    let before = seen.get_cloned_str(key) ?? 0
+    if before == 0 { seen.insert(move key, bits); return true }
+    if (before & 16) != (bits & 16) {
+        c.error(p, n, 2804, "Duplicate identifier '${n.text}'. Static and instance elements cannot share the same private name.")
+        return true
+    }
+    let clash = if ((before | bits) & METHOD) != 0 { (before & METHOD) != (bits & METHOD) } else { (before & bits & 3) != 0 }
+    if clash { c.error(p, n, 2300, "Duplicate identifier '${n.text}'.") } else { seen.insert(move key, before | bits) }
+    !clash
+}

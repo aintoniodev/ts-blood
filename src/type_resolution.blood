@@ -45,7 +45,7 @@ fn Checker.type_of(mut c: Checker, p: Program, n: Node) -> TyId {
 fn Checker.lazy(mut c: Checker, p: Program, kind: TypeKind, n: Node) -> TyId {
     let node = inner_scope(n)
     let env = c.capture(p, node)
-    c.pool.alloc(TyData { kind, node, env: move env, lazy: true, bivariant: n.kind is .Method | .Constructor, is_abstract: n.flags.is_abstract })
+    c.pool.alloc(TyData { kind, node, env: move env, lazy: true, bivariant: n.kind is .Method | .Constructor, is_abstract: n.flags.is_abstract && n.kind != .Method })
 }
 
 priv fn Checker.resolve_type(mut c: Checker, p: Program, n: Node) -> TyId {
@@ -55,11 +55,14 @@ priv fn Checker.resolve_type(mut c: Checker, p: Program, n: Node) -> TyId {
         .LiteralType => c.pool.literal(n.text),
         .Union => {
             let result = ty(.Union)
+            let nullish = TY_NEVER
             for item in n.children {
                 let member = c.type_of(p, item)
+                // Without strict nulls they are part of every type.
+                if !c.nulls && c.pool.is_nullish(member) && member != TY_VOID { nullish = member; continue }
                 c.pool.include(mut result, member)
             }
-            c.pool.collapse(move result)
+            if result.kind == .Union && result.parts.is_empty() { nullish } else { c.pool.collapse(move result) }
         },
         .Intersection => {
             let parts: Vec<TyId> = []
@@ -170,6 +173,13 @@ priv fn Checker.import_type(mut c: Checker, p: Program, n: Node) -> TyId {
     if !p.bindings.symbol(symbol).type_name { return TY_ANY }
     let args = c.arguments(p, member)
     c.instantiate(p, symbol, args)
+}
+
+// `import("m")` gives a CommonJS module a default too, which is itself.
+fn Checker.imported_whole(mut c: Checker, t: TyId) -> TyId {
+    let whole = c.pool.get(t).to_owned()
+    whole.readonly = true
+    c.pool.alloc(move whole)
 }
 
 // A module as a value: its first exported symbol stands in for the file.
@@ -300,6 +310,7 @@ fn Checker.instantiate(mut c: Checker, p: Program, key: SymbolRef, move args: Ve
     let slot = InstanceKey { symbol: key, args: c.pool.list(args) }
     if c.instances.lookup(slot) is .Some(known) { return known }
     let sym = p.bindings.symbol(key)
+    let cycles = c.cycles
     let result = TY_ANY
     for site in sym.sites {
         if site.kind is .Interface | .Class {
@@ -311,7 +322,7 @@ fn Checker.instantiate(mut c: Checker, p: Program, key: SymbolRef, move args: Ve
         if site.kind == .EnumMember { result = c.enum_member(p, key); break }
         if site.kind == .TypeParameter { return c.parameter_type(p, key) }
     }
-    if !c.overflowed() { c.instances.insert(slot, result) }
+    if !c.overflowed() && c.cycles == cycles { c.instances.insert(slot, result) }
     result
 }
 
@@ -328,10 +339,19 @@ priv fn Checker.alias(mut c: Checker, p: Program, key: SymbolRef, decl: Node, sl
     if written == "intrinsic" && args.len() == 1 {
         return if decl.text == "NoInfer" { args[0] } else { c.casing(p, decl.text, args[0]) }
     }
-    if c.resolving.contains(slot) { c.circular = .Some(key); return TY_ANY }
+    for i in 0..c.resolving.len() {
+        if c.resolving[i] != slot { continue }
+        // Reached through the members of some other type, the alias does not
+        // stand for itself: the member can wait until the alias is known.
+        if c.shaping.len() > c.resolving_at[i] { return c.pool.alloc(TyData { kind: .Deferred, target: .Some(key), name: c.pool.intern(decl.text), parts: move args }) }
+        c.circular = .Some(key)
+        return TY_ANY
+    }
     if c.resolving.len() >= MAX_INSTANCES { c.overflow = 2589; return TY_ANY }
     c.resolving.push(slot)
+    c.resolving_at.push(c.shaping.len())
     let frame = c.open_env()
+    let cycles = c.cycles
     c.bind_parameters(p, decl, args)
     let result = c.annotation(p, decl)
     // Remember the alias for messages, unless the type has a name already.
@@ -350,7 +370,8 @@ priv fn Checker.alias(mut c: Checker, p: Program, key: SymbolRef, decl: Node, sl
     }
     c.close_env(frame)
     c.resolving.truncate(c.resolving.len() - 1)
-    if !c.overflowed() { c.instances.insert(slot, result) }
+    c.resolving_at.truncate(c.resolving.len())
+    if !c.overflowed() && c.cycles == cycles { c.instances.insert(slot, result) }
     result
 }
 
@@ -360,9 +381,20 @@ fn Checker.force(mut c: Checker, p: Program, t: TyId) -> TyId {
     let kind = c.pool.kind(t)
     if !kind.pending() { return if kind == .Intersection { c.reduced(p, t) } else { t } }
     if c.forced.lookup(t) is .Some(known) { return known }
-    if c.forcing.contains(t) || c.too_deep() { return TY_ANY }
+    for i in 0..c.forcing.len() {
+        if c.forcing[i] != t { continue }
+        if !(kind is .Initializer | .ValueOf) { return TY_ANY }
+        c.cycles = c.cycles + 1
+        c.oldest_cycle = std.num.min(c.oldest_cycle, c.forcing_at[i])
+        return TY_ANY
+    }
+    if c.too_deep() { return TY_ANY }
+    let at = c.evaluating.len() + c.forcing.len() + c.deciding.len()
     c.forcing.push(t)
+    c.forcing_at.push(at)
     c.depth = c.depth + 1
+    let cycles = c.cycles
+    let oldest = std.mem.replace(mut c.oldest_cycle, NOTHING_ASSUMED)
     let result = match kind {
         .Deferred => if c.pool.get(t).target is .Some(key) { c.instantiate(p, key, c.pool.get(t).parts.clone()) } else { TY_ANY },
         .MappedValue => c.mapped_value(p, t),
@@ -372,7 +404,9 @@ fn Checker.force(mut c: Checker, p: Program, t: TyId) -> TyId {
     result = c.force(p, result)
     c.depth = c.depth - 1
     c.forcing.truncate(c.forcing.len() - 1)
-    if !c.overflowed() { c.forced.insert(t, result) }
+    c.forcing_at.truncate(c.forcing.len())
+    let settled = c.settle_cycles(at, cycles, oldest)
+    if !c.overflowed() && settled { c.forced.insert(t, result) }
     result
 }
 
@@ -382,8 +416,10 @@ priv fn Checker.reduced(mut c: Checker, p: Program, t: TyId) -> TyId {
     if c.forced.lookup(t) is .Some(known) { return known }
     if c.forcing.contains(t) || c.too_deep() { return t }
     let plain = 0u64
-    for part in c.pool.get(t).parts { if c.pool.kind(part) is .Object && !c.pool.get(part).open { plain = plain + 1 } }
+    for part in c.pool.get(t).parts { if part != TY_EMPTY && c.pool.kind(part) is .Object && !c.pool.get(part).open { plain = plain + 1 } }
     if plain < 2 { return t }
+    let cycles = c.cycles
+    c.forcing_at.push(c.evaluating.len() + c.forcing.len() + c.deciding.len())
     c.forcing.push(t)
     let result = t
     for i in 1..c.pool.arity(t) {
@@ -392,17 +428,21 @@ priv fn Checker.reduced(mut c: Checker, p: Program, t: TyId) -> TyId {
         let shape = c.shape(p, part)
         for j in 0..c.pool.get(shape).fields.len() {
             let field = c.pool.get(shape).fields[j]
-            if field.flags.optional || field.index || !c.unit_like(field.ty) { continue }
+            if field.flags.optional || field.index { continue }
             for k in 0..i {
                 let other = c.pool.part(t, k)
                 if c.pool.kind(other) != .Object || c.pool.get(other).open { continue }
-                if c.find_own(p, other, field.name) is .Some(prior) && !prior.flags.optional && c.unit_like(prior.ty) &&
-                    c.pool.intersect(prior.ty, field.ty) == TY_NEVER { result = TY_NEVER }
+                // Most names are in one part only, and need no look at their type.
+                if c.pool.get(c.shape(p, other)).field(field.name) is .Some(prior) && !prior.flags.optional && c.unit_like(c.force(p, field.ty)) {
+                    let held = c.force(p, prior.ty)
+                    if c.unit_like(held) && c.pool.intersect(held, c.force(p, field.ty)) == TY_NEVER { result = TY_NEVER }
+                }
             }
         }
     }
     c.forcing.truncate(c.forcing.len() - 1)
-    if !c.overflowed() { c.forced.insert(t, result) }
+    c.forcing_at.truncate(c.forcing.len())
+    if !c.overflowed() && c.cycles == cycles { c.forced.insert(t, result) }
     result
 }
 
@@ -474,6 +514,10 @@ priv fn Checker.constant(mut c: Checker, p: Program, decl: Node, n: Node, depth:
                     return c.constant(p, decl, init.children[0], depth + 1)
                 }
             }
+            let elsewhere = n.kind == .Identifier && p.value_key(n.scope_id, n.text).is_none()
+            if elsewhere { if p.other_member(n) is .Some(found) {
+                return if found.child(.Initializer) is .Some(init) { c.constant(p, decl, init.children[0], depth + 1) } else { TY_NUMBER }
+            } }
             c.quiet = c.quiet + 1
             let value = c.expression(p, n)
             c.quiet = c.quiet - 1
@@ -482,6 +526,21 @@ priv fn Checker.constant(mut c: Checker, p: Program, decl: Node, n: Node, depth:
         },
         _ => TY_NUMBER,
     }
+}
+
+// A member named in an earlier or later block of the enum around `n`.
+fn Program.other_member(p: Program, n: Node) -> Option<view Node> from { p } {
+    let id = n.scope_id
+    while id != 0 && p.bindings.scopes[id].kind != .Enum { id = p.bindings.scopes[id].parent }
+    if id == 0 { return .None }
+    let decl = p.node_at(id)
+    let key = p.bindings.lookup(decl.scope_id, decl.text)?
+    for site in p.bindings.symbol(key).sites {
+        if site.kind != .Enum { continue }
+        let block = p.decl(site)
+        for i in 0..block.children.len() { if block.children[i].text == n.text { return .Some(block.children[i]) } }
+    }
+    .None
 }
 
 // The type of one member, given the symbol of the member itself.

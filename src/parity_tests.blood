@@ -1,0 +1,353 @@
+namespace tsblood
+
+// The expected codes are those of tsc 7.1.2 for the same source and options.
+
+test "unused locals, types, members and destructured names" {
+    assert codes_with(r#"
+        export {};
+        const used = 1; const unused = 2; used;
+        type Gone = 1; interface Lost { a: 1 }
+        function idle() { idle(); }
+        let written = 1; written = 2;
+        const { a, b } = { a: 1, b: 2 };
+        const { c, ...others } = { c: 1, d: 2 }; others;
+        class K { private secret = 1; private kept = 2; #hidden = 3; read() { return this.kept; } }
+        new K();
+        for (const _ of [1]) {}
+    "#, Options { unused_locals: true }) == [6133, 6196, 6196, 6133, 6133, 6198, 6133, 6133]
+    assert codes(r#"
+        export {}; const unused = 1; function f(x: number) {} f(1);
+    "#).is_empty()
+}
+
+test "unused parameters unless their name starts with an underscore" {
+    assert codes_with(r#"
+        export function f(a: number, _b: number, c: number) { return c; }
+        export const g = (x: number, { y, z }: { y: 1; z: 2 }) => y;
+        export declare function h(q: number): void;
+        export class A { constructor(private kept: number, gone: number) { this.kept; } }
+    "#, Options { unused_parameters: true }) == [6133, 6133, 6133, 6133]
+}
+
+test "unused type parameters" {
+    assert codes_with(r#"
+        export function f<T, U>(x: T) { return x; } export type A<T> = 1; export interface B<T> { a: T }
+    "#, Options { unused_parameters: true }) == [6196, 6196]
+}
+
+test "parameters without a type or a context are implicitly any" {
+    assert codes(r#"
+        export {};
+        function f(a, { b }, [c], ...d) {}
+        const g = (x) => x;
+        const h: (x: number) => number = (x) => x;
+        [1].map((x) => x);
+        ((x) => x)(1);
+        declare function take<T>(cb: (x: T) => void): void;
+        take((x) => {});
+        const o: { m(a: string): void } = { m(a) { const n: number = a; } };
+        class B { get v(): number { return 1; } set v(x) { x.a; } }
+    "#) == [7006, 7031, 7031, 7019, 7006, 2322, 2339]
+}
+
+test "type arguments satisfy their constraints" {
+    assert codes(r#"
+        export {};
+        type Box<T extends string> = { v: T };
+        type A = Box<number>; type B = Box<"a">;
+        type Own<T, K extends keyof T> = T[K];
+        type C<T> = Own<T, keyof T>; type D<T> = Own<T, "a">; type E<T extends { a: 1 }> = Own<T, "a">;
+        type F<T> = T extends string ? Box<T> : never;
+        type G<T extends unknown[]> = { [K in keyof T]: Box<T[K]> };
+        type H<K extends string> = { [P in K]: Box<P> };
+    "#) == [2344, 2344, 2344]
+}
+
+test "interfaces extend only what they stay compatible with" {
+    assert codes(r#"
+        export {};
+        interface A { a: number; m(x: string): void }
+        interface B extends A { a: string }
+        interface C extends A { a: 1 }
+        interface D extends A { m(): void }
+        interface E<T> { v: T } interface F extends E<string> { v: "x" } interface G extends E<string> { v: number }
+    "#) == [2430, 2430]
+}
+
+test "satisfies checks and keeps the narrow type" {
+    assert codes(r#"
+        export {};
+        const a = { x: 1, y: "b" } satisfies { x: number; y: "b" | "c" }; const y: "b" = a.y;
+        const b = { x: 1 } satisfies { x: string };
+        const c = 1 satisfies string;
+        const d = { x: 1, z: 2 } satisfies { x: number };
+    "#) == [2322, 1360, 2353]
+}
+
+test "a switch over every member needs no return after it" {
+    assert codes(r#"
+        export {};
+        type S = { k: "a" } | { k: "b" };
+        function f(s: S): number { switch (s.k) { case "a": return 1; case "b": return 2; } }
+        function g(s: S): number { switch (s.k) { case "a": return 1; } }
+        function h(s: S): number { switch (s.k) { case "a": return 1; case "b": return 2; default: const n: never = s; return n; } }
+    "#) == [2366]
+}
+
+test "break, continue and labels" {
+    assert codes(r#"
+        break;
+    "#) == [1105]
+    assert codes(r#"
+        while (true) { function f() { continue; } break; }
+    "#) == [1107]
+    assert codes(r#"
+        a: while (true) { break a; }
+    "#).is_empty()
+}
+
+test "rules on names, bodies and modifiers" {
+    assert codes(r#"
+        export function f(): void; export const a = 1;
+    "#) == [2391]
+    assert codes(r#"
+        export class A { m(): void; n() {} }
+    "#) == [2389]
+    assert codes(r#"
+        export class A { a = 1; a = 2; }
+    "#) == [2300, 2300]
+    assert codes(r#"
+        export class A { constructor(); }
+    "#) == [2390]
+    assert codes(r#"
+        export class B {} export class C extends B { constructor() { this; super(); } }
+    "#) == [17009]
+    assert codes(r#"
+        export class A<T> { static x: T; }
+    "#) == [2302]
+    assert codes(r#"
+        export const a = 1; 1, a; if (null ?? a) {}
+    "#) == [2695, 2871]
+}
+
+test "parameter initializers see only the parameters before them" {
+    assert codes(r#"
+        function f1(a = b, b = 1) {}
+        function f2(a: number = a) {}
+        function f3({ x = y, y }: any) {}
+        function f4(a = () => b, b = 1) {}
+        function f5(a = (() => b)(), b = 1) {}
+        function f6(a = (x = b) => 1, b = 2) {}
+        function f7(y = class { static c = x; d = x; [x]() { return x } }, x = "") {}
+        function f8(a: typeof b = 1, b = 1) {}
+        const g = (a: number, b = a, c = { d }, d = 1) => {};
+        function ov(a = 1): void;
+        function ov(a = 1) {}
+        let t: (a = 1) => void;
+        class K { m(a = 1): void; m(a = 1) {} }
+        function f10(a = 1, b = (function () { return c })(), c = 2, d = (async () => e)(), e = 1) {}
+        declare function amb(a = 1): void;
+    "#) == [2373, 2372, 2373, 2373, 2373, 2373, 2373, 2371, 2371, 2371, 2373, 2371]
+}
+
+test "properties and accessors do not override each other" {
+    assert codes(r#"
+        class A { get p() { return 1 } q = 1; private r = 1; get s() { return 1 } m() {} static get z() { return 1 } w() {} }
+        class B extends A { p = 2; get q() { return 1 } static z = 1 }
+        class C extends A { set s(v: number) {} }
+        class D extends B { q = 3 }
+        class E extends A { constructor(public p: number) { super() } }
+        abstract class F { abstract a: number; abstract get b(): number; abstract c: number }
+        class G extends F { get a() { return 1 } b = 1; c = 2 }
+        interface I { i: number }
+        class H implements I { get i() { return 1 } }
+        class J extends A { m = () => {} ; get w() { return () => {} } }
+        class L extends A { q() { return 1 } }
+        class M extends A { declare p: number }
+        class N extends A { p() { return 1 } }
+        class P<T> { get v(): T { return null! } }
+        class Q extends P<number> { v = 1 }
+    "#) == [2610, 2611, 2610, 2610, 2423, 2416, 2425, 2610, 2416, 2426, 2610]
+}
+
+test "a spread that always overwrites a member written before it" {
+    assert codes(r#"
+        declare let a: { a: string }; declare let b: { a?: string }; declare let c: { a: string | undefined }; declare let d: { a?: string | undefined };
+        declare let t: boolean; declare let u: any;
+        let a1 = { a: 123, ...a };
+        let b1 = { a: 123, ...b };
+        let c1 = { a: 123, ...c };
+        let d1 = { a: 123, ...d };
+        let a2 = { a: 123, ...(t ? a : {}) };
+        let a3 = { a: 123, ...(t ? a : { a: 1 }) };
+        let a4 = { ...a, ...a };
+        let a5 = { a: 1, ...u };
+        let a6 = { a: 1, ...(t && a) };
+        let a7 = { "a": 1, b: 2, ...a, ...{ b: 3 } };
+        let a8 = { a() {}, ...a };
+        let a9 = { get a() { return 1 }, ...a };
+        function f<T extends { a: string }>(x: T) { return { a: 1, ...x } }
+        let b0 = { a: 1, ...{ a: 1 }, ...{ a: 2 } };
+        function g<T extends { a: string }>(x: T) { const { a, ...rest } = x; return { a: 1, ...rest } }
+    "#) == [2783, 2783, 2783, 2783, 2783, 2783, 2783, 2783]
+    assert codes_with(r#"
+        declare let a: { a: string }; export const x = { a: 1, ...a };
+    "#, Options { strict: false }).is_empty()
+}
+
+test "export assignment needs a module format that has it" {
+    assert codes(r#"
+        const a = 1; export = a;
+    "#) == [1203]
+    assert codes_with(r#"
+        const a = 1; export = a;
+    "#, Options { module_kind: "commonjs" }).is_empty()
+    assert codes_with(r#"
+        export const b = 1; const a = 1; export = a;
+    "#, Options { module_kind: "commonjs" }) == [2309]
+    assert codes_with(r#"
+        type T = 1; interface I { a: 1 } export type U = 2; const a = 1; export = a; export { T, I };
+    "#, Options { module_kind: "commonjs" }).is_empty()
+}
+
+test "index signatures and overloads agree with the rest of the type" {
+    assert codes(r#"
+        export interface A { [k: string]: number; a: string; b: 1 } export interface B { [k: string]: string; [n: number]: number }
+    "#) == [2411, 2413]
+    assert codes(r#"
+        export function f(a: string): void; export function f(a: number): string; export function f(a: any): string { return ""; }
+    "#).is_empty()
+}
+
+test "unreachable code" {
+    assert codes_with(r#"
+        export function f() { return 1; f(); }
+    "#, Options { allow_unreachable: .Some(false) }) == [7027]
+    assert codes_with(r#"
+        export function f() { return 1; f(); }
+    "#, Options { allow_unreachable: .Some(true) }).is_empty()
+}
+
+test "this inside object literals" {
+    assert codes(r#"
+        export {};
+        const a = { n: 1, get() { return this.n; } };
+        const s: number = a.get();
+        const typed: { n: number; run(): void } = { n: 1, run() { this.n; this.z; } };
+        function free() { return this; }
+        const arrow = { n: 1, f: () => this };
+    "#) == [2339, 2683]
+}
+
+test "keys of for-in" {
+    assert codes(r#"
+        export {};
+        function f<T extends object>(o: T) { for (const k in o) { const v: T[Extract<keyof T, string>] = o[k]; const n: number = k; } }
+        const o = { a: 1 }; for (const k in o) { const s: string = k; const n: number = k; }
+    "#) == [2322, 2322]
+}
+
+test "indexing with a key the type may lack" {
+    assert codes(r#"
+        export {};
+        function f<T, K extends keyof T>(o: T, k: K, s: string) { o[k]; o[s]; const v: T[K] = o[k]; }
+        type A<T> = T["a"]; type B<T extends { a: 1 }> = T["a"]; type C<T, K> = T[K];
+    "#) == [7053, 2536, 2536]
+}
+
+test "tuples with several variadic parts" {
+    assert codes(r#"
+        export {};
+        type Join<A extends unknown[], B extends unknown[]> = [...A, ...B];
+        const a: Join<[1, 2], [3]> = [1, 2, 3]; const b: Join<[1, ...string[]], [2]> = [1, "a", 2]; const c: Join<[1], [2]> = [1];
+        type Rev<T extends unknown[]> = T extends [infer H, ...infer R] ? [...Rev<R>, H] : [];
+        const d: Rev<[1, 2, 3]> = [3, 2, 1]; const e: Rev<[1, 2]> = [1, 2];
+    "#) == [2322, 2322, 2322]
+}
+
+test "comparisons with unknown and type parameters" {
+    assert codes(r#"
+        export {};
+        declare const u: unknown; declare const n: number; declare const s: string; declare const l: "a" | "b";
+        u === n; n === u; n === s; l === "c"; l === "a";
+        function f<T>(a: T, b: number) { return a === b; }
+    "#) == [2367, 2367]
+}
+
+test "writes in a loop widen what the next turn sees" {
+    assert codes(r#"
+        export {};
+        declare function next(): string | undefined;
+        let a: string | undefined = "x"; while (a) { a.length; a = next(); } a.length;
+        let b: string | number = 1; for (let i = 0; i < 3; i++) { const n: number = b; b = "s"; }
+    "#) == [18048, 2322]
+}
+
+test "generic callbacks and results of void functions" {
+    assert codes(r#"
+        export {};
+        declare function map<T, U>(x: T[], f: (x: T) => U): U[];
+        const a: string[] = map([1], (x) => x); const b: number[] = map([1], (x) => x);
+        declare function run(cb: () => void): void; run(() => 1); run(() => { return; });
+        const c: () => void = () => 1; const d: () => number = () => { return; };
+        function same<T>(x: T): T { return x; } const e: (x: number) => number = same; const f: (x: number) => string = same;
+    "#) == [2322, 2322, 2322]
+}
+
+test "an index signature of any accepts any object" {
+    assert codes(r#"
+        export {};
+        interface Named { a: number } declare const n: Named;
+        const a: { [k: string]: any } = n; const b: { [k: string]: unknown } = n; const c: Record<string, any> = n;
+    "#) == [2322]
+}
+
+test "enum members widen in mutable places" {
+    assert codes(r#"
+        export {};
+        enum E { A, B } let a = E.A; a = E.B; const b = E.A; const c: E.B = b; const d: E.B = a;
+        enum S { X = "x" } const s: S = "x"; const t: string = S.X;
+    "#) == [2322, 2322]
+}
+
+test "recursive getters and initializers" {
+    assert codes(r#"
+        export const o = { get a(): number { return this.a; } }; export const x = x + 1; export function f() { return f(); }
+    "#) == [7022, 2448]
+}
+
+test "variables read before they are assigned" {
+    assert codes(r#"
+        export {}; let a: number; a; let b: number | undefined; b; let c: number; if (Math) { c = 1; } c; let d: number; d = 1; d; let e!: number; e;
+    "#) == [2454, 2454]
+}
+
+test "fields without an initial value" {
+    assert codes(r#"
+        export class A { a: number; b?: number; c!: number; d = 1; e: number; f: number | undefined; constructor() { this.e = 1; } }
+    "#) == [2564]
+}
+
+test "intersections with an object are truthy" {
+    assert codes(r#"
+        export {}; declare const a: string & { brand: 1 }; const b: 1 = a && 1; declare const c: string; const d: 1 = c && 1;
+    "#) == [2322]
+}
+
+test "a derived type is usable through its conditional bound" {
+    assert codes(r#"
+        export {};
+        type Pick2<T> = T extends { v: infer V extends string } ? V : never;
+        function f<T>(x: Pick2<T>): string { return x; }
+        function g<T>(x: Pick2<T>): number { return x; }
+    "#) == [2322]
+}
+
+test "old and new decorators" {
+    assert codes_with(r#"
+        function dec(t: any, k: string) {} export class A { @dec a = 1; @dec m() {} }
+    "#, Options { legacy_decorators: true }).is_empty()
+    assert codes(r#"
+        function dec(value: unknown, context: { kind: "class" }) {} @dec export class A {}
+    "#).is_empty()
+}

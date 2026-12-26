@@ -9,6 +9,7 @@ fn diagnose_with(source: str, move options: Options, mut stats: Stats) -> Vec<Di
     if errors.is_empty() {
         // One file needs no pool; calling the shard keeps this helper free of `needs`.
         merge_shards([check_shard(p, plan_shards(p.files, [1], 1)[0])], mut stats, mut errors)
+        check_unused(p, mut errors)
     }
     sort_diagnostics(mut errors)
     move errors

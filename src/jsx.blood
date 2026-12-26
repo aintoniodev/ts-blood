@@ -73,6 +73,7 @@ fn Checker.jsx_element(mut c: Checker, p: Program, n: Node) -> TyId {
         if item.kind == .JsxAttribute {
             if item.text.is_empty() && !item.children.is_empty() {
                 let spread = c.force(p, c.contextual(p, item.children[0], expected))
+                c.overwritten(p, n, item, spread)
                 if spread == TY_ANY { loose = true } else { c.spread_into(p, mut actual, c.pool.non_nullable(spread)) }
                 continue
             }

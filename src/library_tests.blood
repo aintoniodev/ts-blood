@@ -150,3 +150,27 @@ test "globals come from the installed library" {
         assert result.codes == [2322, 2339]
     }
 }
+
+test "options that decide which checks run" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        install("work")?
+        write_all([
+            ("work/main.ts", "export const a: string = 1; import \"./missing\";"),
+            ("work/equals.ts", "const a = 1; export = a;"),
+            ("work/unused.ts", "export {}; const a = 1; function f(b: number) {} f(1);"),
+        ])?
+        assert outcome(Options { base: "work", files: ["work/main.ts"] }).codes == [2322, 2882]
+        assert outcome(Options { base: "work", files: ["work/main.ts"], check_side_effects: false }).codes == [2322]
+        assert outcome(Options { base: "work", files: ["work/main.ts"], no_check: true }).codes.is_empty()
+        // Node.js resolution and modules go together, and nothing else is checked until they do.
+        assert outcome(Options { base: "work", files: ["work/main.ts"], module_resolution: "nodenext" }).codes == [5110]
+        assert outcome(Options { base: "work", files: ["work/main.ts"], module_resolution: "nodenext", module_kind: "nodenext", check_side_effects: false }).codes == [2322]
+        assert outcome(Options { base: "work", files: ["work/equals.ts"] }).codes == [1203]
+        assert outcome(Options { base: "work", files: ["work/equals.ts"], module_kind: "preserve" }).codes.is_empty()
+        write_all([("work/tsconfig.json", r#"{"compilerOptions":{"noUnusedLocals":true,"noUnusedParameters":true},"files":["unused.ts"]}"#)])?
+        let errors: Vec<Diagnostic> = []
+        let read = load_config("work", mut errors)
+        assert errors.is_empty()
+        assert outcome(move read).codes == [6133, 6133]
+    }
+}

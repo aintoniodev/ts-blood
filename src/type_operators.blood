@@ -181,8 +181,8 @@ fn Checker.fits_gap(mut c: Checker, p: Program, gap: TyId, text: str) -> bool {
 }
 
 priv fn Checker.key_type(mut c: Checker, field: FieldData) -> TyId {
-    if c.pool.text(field.name).starts_with("[") { return c.pool.alloc(TyData { kind: .UniqueSymbol, name: field.name }) }
-    if numeric_key(c.pool.text(field.name)) { return c.pool.alloc(TyData { kind: .NumberLiteral, name: field.name }) }
+    if symbol_name(c.pool.text(field.name)) { return c.pool.alloc(TyData { kind: .UniqueSymbol, name: field.name }) }
+    if !field.flags.quoted && numeric_key(c.pool.text(field.name)) { return c.pool.alloc(TyData { kind: .NumberLiteral, name: field.name }) }
     c.pool.alloc(TyData { kind: .StringLiteral, name: field.name })
 }
 
@@ -211,7 +211,8 @@ fn Checker.keys_of(mut c: Checker, p: Program, operand: TyId) -> TyId {
         },
         _ => {},
     }
-    if kind == .Object && c.pool.get(t).open {
+    if kind == .Object && c.pool.get(t).node > 0 && (c.pool.get(t).open || p.node_at(c.pool.get(t).node).kind == .MappedType && !p.node_at(c.pool.get(t).node).has(.Remap)) {
+        // A mapped type has the keys it was made from.
         let n = p.node_at(c.pool.get(t).node)
         let frame = c.enter_env(t)
         let keys = if n.child(.Remap) is .None { c.type_of(p, n.children[0]) } else { c.pool.unary(.KeyOf, t) }
@@ -271,12 +272,14 @@ fn Checker.indexed(mut c: Checker, p: Program, whole: TyId, by: TyId) -> Option<
     if kind == .Object && c.pool.get(object).open {
         // { [K in C]: V }[X] is V with X for K.
         let n = p.node_at(c.pool.get(object).node)
-        if !n.has(.Remap) && !n.flags.remove_optional && !n.flags.optional {
+        // What `[number]` gives depends on the elements of a list not known yet.
+        let listed = c.pool.kind(key) == .Number && n.children[0].kind == .KeyOf && c.maps_list(p, object, n)
+        if !listed && (n.child(.Remap) is .None || only_filters(n)) && !n.flags.remove_optional {
             let frame = c.enter_env(object)
             c.bind_type(p.bindings.parameter_key(inner_scope(n), n.text), key)
             let value = c.annotation(p, n)
             c.close_env(frame)
-            return .Some(value)
+            return .Some(if n.flags.optional && c.nulls { c.pool.either(value, TY_UNDEFINED) } else { value })
         }
     }
     if c.pool.get(object).open || c.pool.get(key).open || kind is .Conditional {
@@ -300,6 +303,45 @@ fn Checker.indexed(mut c: Checker, p: Program, whole: TyId, by: TyId) -> Option<
         },
         _ => .None,
     }
+}
+
+// Whether a mapped type goes over the elements of a list yet to be known.
+priv fn Checker.maps_list(mut c: Checker, p: Program, object: TyId, n: Node) -> bool {
+    let frame = c.enter_env(object)
+    let source = c.modifiers_type(p, n)
+    c.close_env(frame)
+    let .Some(from) = source else { return false }
+    let bound = c.apparent(p, from)
+    let first = if c.pool.kind(bound) == .Union && c.pool.arity(bound) > 0 { c.pool.part(bound, 0) } else { bound }
+    c.pool.kind(first) is .Array | .Tuple
+}
+
+// `as K extends X ? never : K` leaves keys out but renames none.
+priv fn only_filters(n: Node) -> bool {
+    let .Some(written) = n.child(.Remap) else { return false }
+    let rule = written.children[0]
+    if rule.kind != .ConditionalType { return false }
+    for i in 2..4 {
+        let part = rule.children[i]
+        if part.kind != .Reference || !(part.text == n.text || part.text == "never") { return false }
+    }
+    true
+}
+
+// (A | B)[K] is A[K] | B[K], and so for an intersection.
+fn Checker.spread_index(mut c: Checker, p: Program, t: TyId) -> TyId {
+    if c.pool.kind(t) != .Indexed { return t }
+    let object = c.force(p, c.pool.part(t, 0))
+    let key = c.pool.part(t, 1)
+    let kind = c.pool.kind(object)
+    if !(kind is .Union | .Intersection) { return t }
+    let result = if kind == .Union { TY_NEVER } else { TY_UNKNOWN }
+    for i in 0..c.pool.arity(object) {
+        let one = c.indexed(p, c.pool.part(object, i), key) ?? (if kind == .Union { return t } else { continue })
+        one = c.spread_index(p, c.force(p, one))
+        result = if kind == .Union { c.pool.either(result, one) } else { c.pool.intersect(result, one) }
+    }
+    result
 }
 
 // Whether a comparison with `t` has to wait for a type parameter.
@@ -354,7 +396,7 @@ priv fn Checker.conditional_one(mut c: Checker, p: Program, n: Node, scope: u64,
     let checked = c.type_of(p, n.children[0])
     let check = c.force(p, checked)
     let target = c.type_of(p, n.children[1])
-    let result = if c.undecided(check) && !(c.pool.kind(target) is .Any | .Unknown) {
+    let result = if c.undecided(check) {
         c.pool.alloc(TyData { kind: .Conditional, node: scope, env: env.clone() })
     } else { c.decide(p, n, scope, env, check, target) }
     c.close_env(frame)
@@ -372,7 +414,7 @@ priv fn Checker.decide(mut c: Checker, p: Program, n: Node, scope: u64, env: Vec
         let found: Vec<Substitution> = []
         for i in 0..count {
             let key = run.slots[i].key
-            let value = c.inferred(p, run, i, TY_UNKNOWN)
+            let value = c.inferred(p, run, i, TY_UNKNOWN, true)
             let decl = p.decl(p.bindings.symbol(key).sites[0])
             if decl.child(.Constraint) is .Some(bound) {
                 let limit = c.type_of(p, bound)
@@ -386,7 +428,7 @@ priv fn Checker.decide(mut c: Checker, p: Program, n: Node, scope: u64, env: Vec
         matched = c.substitute(p, target, c.mapping(found))
         for item in found { c.env.push(item) }
     }
-    if c.undecided(matched) && check != TY_ANY && holds && !c.assignable(p, check, matched) {
+    if c.undecided(matched) && check != TY_ANY && holds && check != matched {
         return c.pool.alloc(TyData { kind: .Conditional, node: scope, env: env.clone() })
     }
     if check == TY_ANY && !(c.pool.kind(matched) is .Any | .Unknown) {
@@ -394,11 +436,41 @@ priv fn Checker.decide(mut c: Checker, p: Program, n: Node, scope: u64, env: Vec
         let no = c.type_of(p, n.children[3])
         return c.pool.either(yes, no)
     }
-    if holds && c.assignable(p, check, matched) { return c.type_of(p, n.children[2]) }
+    if holds && c.answers(p, check, matched) { return c.type_of(p, n.children[2]) }
     if holds && (c.pool.get(check).generic || c.pool.get(matched).generic) && c.may_hold(p, env, check, matched) {
         return c.pool.alloc(TyData { kind: .Conditional, node: scope, env: env.clone() })
     }
     c.type_of(p, n.children[3])
+}
+
+// Whether the test of a conditional type holds. A comparison in progress takes
+// what it depends on for granted, which must not decide a type for good.
+priv fn Checker.answers(mut c: Checker, p: Program, check: TyId, target: TyId) -> bool {
+    if c.pending.is_empty() { return c.assignable(p, check, target) }
+    let pair = TypePair { left: check, right: target }
+    let seen = 0u64
+    for i in 0..c.deciding.len() {
+        if c.deciding[i].pair != pair { continue }
+        seen = seen + 1
+        if seen < 2 { continue }
+        c.cycles = c.cycles + 1
+        c.oldest_cycle = std.num.min(c.oldest_cycle, c.deciding[i].at)
+        return false
+    }
+    let at = c.evaluating.len() + c.forcing.len() + c.deciding.len()
+    c.deciding.push(Deciding { pair, at })
+    let cycles = c.cycles
+    let oldest = std.mem.replace(mut c.oldest_cycle, NOTHING_ASSUMED)
+    let pending = std.mem.take(mut c.pending)
+    let assumed = std.mem.take(mut c.assumed)
+    let lowest = std.mem.replace(mut c.lowest, NOTHING_ASSUMED)
+    let result = c.assignable(p, check, target)
+    c.pending = move pending
+    c.assumed = move assumed
+    c.lowest = lowest
+    c.deciding.truncate(c.deciding.len() - 1)
+    let _ = c.settle_cycles(at, cycles, oldest)
+    result
 }
 
 // Whether a test that fails for now could succeed once the type parameters
@@ -444,6 +516,28 @@ priv fn Checker.parsed_literal(mut c: Checker, value: TyId, limit: TyId) -> TyId
 }
 
 // Any value of a waiting conditional type has one of its branches' types.
+// The first branch of the waiting conditional type whose names are in scope.
+// What was tested is also what it extends there.
+fn Checker.true_branch(mut c: Checker, p: Program, scope: u64) -> TyId {
+    let n = p.node_at(scope)
+    let saved = c.env.len()
+    if p.distributes(n) is .Some(key) {
+        if c.bound(key) is .Some(value) && p.bindings.scopes[scope].symbols.is_empty() {
+            let limit = c.type_of(p, n.children[1])
+            c.bind_type(key, c.pool.intersect(value, limit))
+        }
+        let yes = c.type_of(p, n.children[2])
+        c.env.truncate(saved)
+        return yes
+    }
+    let yes = c.type_of(p, n.children[2])
+    if c.pool.kind(yes) == .Indexed && yes == c.type_of(p, n.children[0]) {
+        let limit = c.type_of(p, n.children[1])
+        return c.pool.intersect(yes, limit)
+    }
+    yes
+}
+
 fn Checker.conditional_bound(mut c: Checker, p: Program, t: TyId) -> TyId {
     let scope = c.pool.get(t).node
     let n = p.node_at(scope)
@@ -452,7 +546,16 @@ fn Checker.conditional_bound(mut c: Checker, p: Program, t: TyId) -> TyId {
         let env = c.pool.get(t).env.clone()
         for i in 0..env.len() {
             if env[i].key != key { continue }
-            let bound = c.constraint_of(p, env[i].value)
+            // `T & A` is what T's bound and A are together.
+            let one = env[i].value
+            let plain = c.pool.kind(one) == .Intersection && for j in 0..c.pool.arity(one) {
+                let part = c.pool.part(one, j)
+                if c.pool.kind(part) != .Variable { if c.pool.get(part).open { break false }; continue }
+                // Large unions would multiply.
+                let limit = c.force(p, c.constraint_of(p, part))
+                if c.pool.kind(limit) == .Union && c.pool.arity(limit) > 8 { break false }
+            } else { true }
+            let bound = if plain { c.apparent(p, env[i].value) } else { c.constraint_of(p, env[i].value) }
             if bound == TY_UNKNOWN || bound == env[i].value { break }
             env[i].value = bound
             let decided = c.conditional_in(p, scope, env)
@@ -467,11 +570,7 @@ fn Checker.conditional_bound(mut c: Checker, p: Program, t: TyId) -> TyId {
         let bound = if p.decl(p.bindings.symbol(key).sites[0]).child(.Constraint) is .Some(limit) { c.type_of(p, limit) } else { TY_UNKNOWN }
         c.bind_type(key, bound)
     }
-    if over is .Some(key) && c.bound(key) is .Some(value) && p.bindings.scopes[scope].symbols.is_empty() {
-        let limit = c.type_of(p, n.children[1])
-        c.bind_type(key, c.pool.intersect(value, limit))
-    }
-    let yes = c.type_of(p, n.children[2])
+    let yes = c.true_branch(p, scope)
     c.env.truncate(saved)
     let no = c.type_of(p, n.children[3])
     c.close_env(frame)
@@ -509,8 +608,23 @@ fn Checker.mapped_in(mut c: Checker, p: Program, scope: u64, env: Vec<Substituti
     id
 }
 
+// Whether the bound of a type parameter only allows arrays and tuples.
+fn Checker.lists_only(mut c: Checker, p: Program, key: SymbolRef) -> bool {
+    let slot = c.pool.variable(key, p.bindings.symbol(key).name)
+    let bound = c.apparent(p, slot)
+    if c.pool.kind(bound) != .Union { return c.pool.kind(bound) is .Array | .Tuple }
+    for i in 0..c.pool.arity(bound) { if !(c.pool.kind(c.apparent(p, c.pool.part(bound, i))) is .Array | .Tuple) { return false } }
+    true
+}
+
 // Mapping over a union, array, tuple or primitive gives one of the same kind.
 priv fn Checker.mapped_over(mut c: Checker, p: Program, n: Node, scope: u64, env: Vec<Substitution>, key: SymbolRef, value: TyId) -> Option<TyId> {
+    // What has to be a list is one when it is not known either.
+    if value == TY_ANY && !n.has(.Remap) && c.lists_only(p, key) {
+        let one = env.clone()
+        for item in mut one { if item.key == key { item.value = c.pool.unary(.Array, TY_ANY) } }
+        return .Some(c.mapped_in(p, scope, one, NO_NAME, .None, []))
+    }
     let kind = c.pool.kind(value)
     if kind.primitive() || kind == .Never { return .Some(value) }
     if kind == .Union {
@@ -611,6 +725,7 @@ priv fn Checker.mapped_field(mut c: Checker, mut result: TyData, key: TyId, ty: 
         return
     }
     if c.key_name(key) is .Some(name) {
+        flags.quoted = c.pool.kind(key) == .StringLiteral && numeric_key(c.pool.text(name))
         if result.fields.len() < 32 { result.put(FieldData { name, ty, flags }) } else { result.fields.push(FieldData { name, ty, flags }) }
         return
     }

@@ -120,7 +120,10 @@ fn Parser.leaf(mut p: Parser, kind: Kind) -> Node {
 fn Parser.name(mut p: Parser, kind: Kind) -> Node {
     if p.is_name() || p.look(0).kind is .String | .Number {
         let n = p.leaf(kind)
-        if quote_mark(n.text) { n.text = unquote(n.text) }
+        if quote_mark(n.text) {
+            n.text = unquote(n.text)
+            n.flags.quoted = numeric_key(n.text)
+        }
         return move n
     }
     p.error(1003, "Identifier expected.")
