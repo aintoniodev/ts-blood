@@ -173,14 +173,16 @@ fn Checker.imports(mut c: Checker, p: Program, n: Node) {
     }
 }
 
-// Declaration files are always scanned, parsed, bound and visited, including
-// under skipLibCheck. The switch suppresses their semantic diagnostics only.
+// Every file is scanned, parsed and bound. Under skipLibCheck, declaration
+// files are not visited here: a reference from source code resolves the bound
+// declaration on demand. `error` still drops diagnostics located inside them.
 pub fn check_program(p: Program, mut stats: Stats, mut errors: Vec<Diagnostic>) {
     let allocs = std.perf.heap_allocs()
     let bytes = std.perf.heap_bytes()
     let copies = std.perf.buffer_copies()
     let c = Checker { strict: p.options.strict, pool: TyPool.new() }
     for file in p.files {
+        if file.declaration && p.options.skip_lib_check { continue }
         for statement in file.tree.children { c.check_statement(p, statement) }
         c.locals.clear()
         c.facts.clear()
