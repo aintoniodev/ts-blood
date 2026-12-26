@@ -10,7 +10,8 @@ fn primitive(name: str) -> Option<TypeKind> {
 }
 
 fn Checker.type_of(mut c: Checker, p: Program, n: Node) -> Ty {
-    if c.depth >= 96 { return any_type() }
+    if c.depth >= 96 { c.trace.leaks = c.trace.leaks + 1; return any_type() }
+    c.work = c.work + 1
     c.depth = c.depth + 1
     c.type_count = c.type_count + 1
     let result = c.resolve_type(p, n)
@@ -45,25 +46,30 @@ fn Checker.resolve_type(mut c: Checker, p: Program, n: Node) -> Ty {
             move result
         },
         .ObjectType => {
-            let result = ty(.Object)
+            let result = Ty { kind: .Object, fields: Vec.with_capacity<Field>(n.children.len()) }
             c.fill_object(p, n, mut result, false)
             move result
         },
         .FunctionType | .ConstructorType => c.signature(p, n, false),
         .KeyOf => {
             c.key_queries = c.key_queries + 1
+            if c.operand_slot(n.children[0]) is .Some(slot) { return c.substitutions[slot].value.keys() }
             let operand = c.type_of(p, n.children[0])
             c.demand(p, move operand, n).keys()
         },
         .IndexedAccess => {
             c.indexed_accesses = c.indexed_accesses + 1
+            if c.operand_slot(n.children[0]) is .Some(slot) {
+                let key = c.type_of(p, n.children[1])
+                if c.substitutions[slot].value.indexed(key, c.strict) is .Some(value) { return move value }
+                let obj = c.substitutions[slot].value.clone()
+                return c.bad_index(p, n, obj, key)
+            }
             let obj = c.type_of(p, n.children[0])
             obj = c.demand(p, move obj, n)
             let key = c.type_of(p, n.children[1])
             if obj.indexed(key, c.strict) is .Some(value) { return move value }
-            if key.is_literal() { c.no_property(p, n.children[1], obj, key.name) }
-            else { c.error(p, n, 2536, "Type '${key.display()}' cannot be used to index type '${obj.display()}'.") }
-            any_type()
+            c.bad_index(p, n, obj, key)
         },
         .MappedType => c.mapped(p, n),
         .ConditionalType => c.conditional(p, n),
@@ -87,6 +93,12 @@ fn Checker.resolve_type(mut c: Checker, p: Program, n: Node) -> Ty {
     }
 }
 
+fn Checker.bad_index(mut c: Checker, p: Program, n: Node, obj: Ty, key: Ty) -> Ty {
+    if key.is_literal() { c.no_property(p, n.children[1], obj, key.name) }
+    else { c.error(p, n, 2536, "Type '${key.display()}' cannot be used to index type '${obj.display()}'.") }
+    any_type()
+}
+
 fn Checker.annotation(mut c: Checker, p: Program, n: Node) -> Ty {
     if n.child(.Annotation) is .Some(ann) { return c.type_of(p, ann.children[0]) }
     any_type()
@@ -95,6 +107,7 @@ fn Checker.annotation(mut c: Checker, p: Program, n: Node) -> Ty {
 fn Checker.arguments(mut c: Checker, p: Program, n: Node) -> Vec<Ty> {
     let result: Vec<Ty> = []
     if n.child(.TypeArguments) is .Some(args) {
+        result.reserve(args.children.len())
         for arg in args.children { result.push(c.type_of(p, arg)) }
     }
     move result
@@ -104,6 +117,7 @@ fn Checker.reference(mut c: Checker, p: Program, n: Node) -> Ty {
     if primitive(n.text) is .Some(k) { return ty(k) }
     if n.text == "object" { return Ty { kind: .Object, name: "object" } }
     if n.text == "this" {
+        c.trace.leaks = c.trace.leaks + 1
         if !c.receivers.is_empty() { return c.receivers[c.receivers.len() - 1].clone() }
         if !c.resolving.is_empty() {
             return Ty { kind: .Deferred, target: .Some(c.resolving[c.resolving.len() - 1]), name: "this" }
@@ -191,18 +205,36 @@ fn type_name(name: str, args: Vec<Ty>) -> str {
 
 fn Checker.instantiate(mut c: Checker, p: Program, key: SymbolRef, args: Vec<Ty>, at: Node) -> Ty {
     let sym = p.bindings.symbol(key)
-    c.instantiations = c.instantiations + 1
-    if c.resolving.is_empty() { c.expansion_start = c.type_count }
+    if c.resolving.is_empty() { c.expansion_start = c.work }
     // A dense, mutually recursive declaration graph can have exponentially
     // many distinct simple paths. Keep a named edge once an expansion is
     // large, then unfold it only when a member or relation demands it.
-    let expanded = c.type_count - c.expansion_start
-    let large = (c.resolving.len() >= 8 && expanded > 8192) ||
-        (c.resolving.len() >= 2 && expanded > 512 && args.is_empty() &&
-        sym.sites[0].kind == .Interface && p.decl(sym.sites[0]).children.len() > 16)
-    if c.resolving.contains(key) || large {
+    let expanded = c.work - c.expansion_start
+    let level = c.resolving.len()
+    let wide = args.is_empty() && sym.sites[0].kind == .Interface && p.decl(sym.sites[0]).children.len() > 16
+    let cycle = c.closes_cycle(key)
+    c.trace.depth = std.num.max(c.trace.depth, level)
+    if wide { c.trace.wide_depth = std.num.max(c.trace.wide_depth, level) }
+    c.note_visit(key)
+    let large = (level >= 8 && expanded > 8192) || (level >= 2 && expanded > 512 && wide)
+    if cycle || large {
+        if !cycle { c.trace.cuts = c.trace.cuts + 1 }
         return Ty { kind: .Deferred, target: .Some(key), name: type_name(sym.name, args), parts: args.clone() }
     }
+    if !(sym.sites[0].kind is .Alias | .Interface | .Class | .Enum) || !p.bindings.module_level(key) {
+        return c.expand(p, key, args, at)
+    }
+    let slot = cache_key(key, args, false)
+    if c.recall(slot, args) is .Some(known) { return move known }
+    let frame = c.open_frame()
+    let result = c.expand(p, key, args, at)
+    c.close_frame(frame, slot, args, result)
+    move result
+}
+
+fn Checker.expand(mut c: Checker, p: Program, key: SymbolRef, args: Vec<Ty>, at: Node) -> Ty {
+    let sym = p.bindings.symbol(key)
+    c.instantiations = c.instantiations + 1
     c.resolving.push(key)
     let result = Ty { kind: .Object, target: .Some(key), name: type_name(sym.name, args), parts: args.clone() }
     for site in sym.sites {
@@ -216,7 +248,10 @@ fn Checker.instantiate(mut c: Checker, p: Program, key: SymbolRef, args: Vec<Ty>
                     result.name = type_name(decl.text, args)
                     result.target = .Some(key)
                 }
-            } else { c.fill_object(p, decl, mut result, false) }
+            } else {
+                result.fields.reserve(decl.children.len())
+                c.fill_object(p, decl, mut result, false)
+            }
         } else if decl.kind == .TypeParameter {
             result = Ty { kind: .Variable, name: decl.text.clone() }
             if decl.child(.Constraint) is .Some(bound) { result.parts.push(c.type_of(p, bound)) }
@@ -295,9 +330,9 @@ fn enum_type(decl: Node, key: SymbolRef, as_value: bool) -> Ty {
 fn Checker.demand(mut c: Checker, p: Program, move t: Ty, at: Node) -> Ty {
     if t.kind != .Deferred { return move t }
     let .Some(key) = t.target else { return move t }
-    if c.resolving.contains(key) { return move t }
+    if c.closes_cycle(key) { return move t }
     let start = c.expansion_start
-    c.expansion_start = c.type_count
+    c.expansion_start = c.work
     let structure = c.instantiate(p, key, t.parts, at)
     c.expansion_start = start
     move structure

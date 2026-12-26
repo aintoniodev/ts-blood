@@ -94,6 +94,10 @@ fn narrow_member(value: Ty, name: str, guard: Guard) -> Ty {
     move result
 }
 
+fn narrow_subject(existing: Ty, subject: Node, guard: Guard) -> Ty {
+    if subject.kind == .Member { narrow_member(existing, subject.text, guard) } else { narrowed(existing, guard) }
+}
+
 fn Checker.refine(mut c: Checker, p: Program, subject: Node, guard: Guard) {
     if subject.kind == .Group { c.refine(p, subject.children[0], guard); return }
     let member = subject.kind == .Member
@@ -101,8 +105,9 @@ fn Checker.refine(mut c: Checker, p: Program, subject: Node, guard: Guard) {
     if member && subject.children[0].kind != .Identifier { return }
     if !member && subject.kind != .Identifier { return }
     let .Some(key) = p.bindings.lookup(subject.scope_id, base) else { return }
-    let existing = if find_value(c.facts, key) is .Some(found) { move found } else { c.value(p, p.follow(key)) }
-    let value = if member { narrow_member(existing, subject.text, guard) } else { narrowed(existing, guard) }
+    let value = if find_slot(c.facts, key) is .Some(i) { narrow_subject(c.facts[i].value, subject, guard) }
+        else if find_slot(c.locals, p.follow(key)) is .Some(i) { narrow_subject(c.locals[i].value, subject, guard) }
+        else { narrow_subject(c.value(p, p.follow(key)), subject, guard) }
     c.facts.push(Fact { key, value: move value })
 }
 

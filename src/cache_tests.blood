@@ -1,0 +1,100 @@
+namespace tsblood
+
+fn checked(source: str) -> Stats {
+    let errors: Vec<Diagnostic> = []
+    let files: Vec<SourceFile> = [fixture("sample.ts", source, mut errors)]
+    let bindings = bind(mut files, mut errors)
+    let p = Program { files: move files, bindings: move bindings, options: Options {} }
+    let stats = Stats {}
+    check_program(p, mut stats, mut errors)
+    assert errors.is_empty()
+    move stats
+}
+
+test "a repeated instantiation is resolved once" {
+    let once = checked(r#"
+        interface Order { id: string; total: number }
+        interface Store<T> { get(id: string): T; all: T[]; patch: { [K in keyof T]?: T[K] } }
+        declare const a: Store<Order>;
+        const x = a.all;
+    "#)
+    let often = checked(r#"
+        interface Order { id: string; total: number }
+        interface Store<T> { get(id: string): T; all: T[]; patch: { [K in keyof T]?: T[K] } }
+        declare const a: Store<Order>;
+        const x = a.all;
+        declare const b: Store<Order>;
+        const y = b.all;
+        declare const c: Store<Order>;
+        const z = c.all;
+    "#)
+    assert once.instantiations > 0
+    assert often.instantiations == once.instantiations
+    assert often.mapped_types == once.mapped_types
+}
+
+test "a faulty type reports at every use, not only the first" {
+    let errors = codes(r#"
+        interface Named { name: string }
+        interface Box<T extends Named> { value: T }
+        declare const a: Box<number>;
+        declare const b: Box<number>;
+        const x = a; const y = b;
+    "#)
+    assert errors.len() == 2
+    assert errors[0] == 2344
+    assert errors[1] == 2344
+}
+
+test "arguments that print alike are still different types" {
+    let errors = codes(r#"
+        namespace A { export interface Item { size: number } }
+        namespace B { export interface Item { size: string } }
+        interface Box<T> { value: T }
+        declare const a: Box<A.Item>;
+        declare const b: Box<B.Item>;
+        const x: number = a.value.size;
+        const y: string = b.value.size;
+        const z: number = b.value.size;
+    "#)
+    assert errors.len() == 1
+    assert errors[0] == 2322
+}
+
+test "a type cut short by an enclosing cycle is not reused outside it" {
+    let errors = codes(r#"
+        class Tree { leaf: Leaf | undefined; grow(): Leaf | undefined { return this.leaf } }
+        interface Leaf { parent: Tree; size: number }
+        declare const leaf: Leaf;
+        const ok: number | undefined = leaf.parent.leaf?.size;
+        const bad: string = leaf.size;
+    "#)
+    assert errors.len() == 1
+    assert errors[0] == 2322
+}
+
+test "a declaration does not see the type parameters of whoever refers to it" {
+    let errors = codes(r#"
+        type T = string;
+        interface Label { text: T }
+        interface Box<T> { label: Label; value: T }
+        declare const box: Box<number>;
+        const ok: string = box.label.text;
+        const bad: number = box.label.text;
+    "#)
+    assert errors.len() == 1
+    assert errors[0] == 2322
+}
+
+test "narrowing one variable leaves the cached declaration alone" {
+    let errors = codes(r#"
+        interface Row { note: string | undefined }
+        declare const a: Row;
+        declare const b: Row;
+        if (a.note) { const ok: string = a.note; const bad: string = b.note; }
+        const wide: string = a.note;
+    "#)
+    assert errors.len() == 2
+    assert errors[0] == 2322
+    assert errors[1] == 2322
+}

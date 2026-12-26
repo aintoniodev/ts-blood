@@ -5,7 +5,8 @@ fn Checker.expression(mut c: Checker, p: Program, n: Node) -> Ty {
 }
 
 fn Checker.contextual(mut c: Checker, p: Program, n: Node, expected: Ty) -> Ty {
-    if c.depth >= 96 { return any_type() }
+    if c.depth >= 96 { c.trace.leaks = c.trace.leaks + 1; return any_type() }
+    c.work = c.work + 1
     c.type_count = c.type_count + 1
     c.depth = c.depth + 1
     let value = c.expression_inner(p, n, expected)
@@ -17,6 +18,7 @@ fn Checker.expression_inner(mut c: Checker, p: Program, n: Node, expected: Ty) -
     match n.kind {
         .Identifier => c.identifier(p, n),
         .This => {
+            c.trace.leaks = c.trace.leaks + 1
             if c.receivers.is_empty() { any_type() }
             else { c.receivers[c.receivers.len() - 1].clone() }
         },

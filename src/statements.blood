@@ -170,7 +170,7 @@ fn Checker.check_declaration(mut c: Checker, p: Program, n: Node) {
     c.type_params(p, n, [], n, false)
     let key = p.bindings.lookup(n.scope_id, n.text)
     let resolving = c.resolving.len()
-    if resolving == 0 { c.expansion_start = c.type_count }
+    if resolving == 0 { c.expansion_start = c.work }
     if key is .Some(sym) { c.resolving.push(sym) }
     if n.kind == .Alias {
         let _ = c.annotation(p, n)

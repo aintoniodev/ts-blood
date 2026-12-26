@@ -1,0 +1,195 @@
+namespace tsblood
+
+// Per-Checker memo of resolved module-level declarations.
+//
+// A resolved type is a function of its symbol and arguments, but also of the
+// state it was resolved in: a cycle stops at whatever is on the active stack, a
+// large expansion is cut by a budget, `this` and `typeof` read the receiver and
+// the flow state, and a faulty declaration reports at every use. An entry is
+// stored only when none of that leaked into it, and reused only where resolving
+// again would take the same path, so a hit is indistinguishable from a miss.
+
+@derive(Copy, Eq, Hash)
+struct CacheKey { symbol: SymbolRef, args: u64, value: bool }
+
+struct CacheEntry {
+    args: Vec<Ty>,
+    result: Ty,
+    visits: Vec<SymbolRef>,   // every declaration the resolution entered
+    cost: u64,                // types it resolved, charged to the budget on a hit
+    depth: u64,               // deepest stack below the entry
+    wide_depth: u64,          // same, for the interfaces with the smaller budget
+    rooted: bool,             // cut by the budget: valid only on an empty stack
+    next: Option<u64>,        // next entry whose arguments share a fingerprint
+}
+
+struct TypeCache {
+    heads: Map<CacheKey, u64> = Map.new<CacheKey, u64>(),
+    entries: Vec<CacheEntry> = [],
+}
+
+// What the resolution in progress has depended on so far. Frames nest: each one
+// starts from a blank trace and folds it into its parent when it ends.
+@derive(Copy)
+struct Trace {
+    reached: u64 = 18446744073709551615,  // lowest stack slot that closed a cycle
+    leaks: u64 = 0,                       // reads of receivers, locals or facts
+    cuts: u64 = 0,                        // expansions stopped by the budget
+    depth: u64 = 0,
+    wide_depth: u64 = 0,
+}
+
+struct CacheFrame { outer: Trace, visits: u64, work: u64, errors: u64, barrier: u64 }
+
+fn Bindings.module_level(b: Bindings, key: SymbolRef) -> bool {
+    let id = key.scope_id
+    while id != 0 {
+        if !(b.scopes[id].kind is .SourceFile | .Namespace) { return false }
+        id = b.scopes[id].parent
+    }
+    true
+}
+
+@overflow(wrap)
+fn mix(a: u64, b: u64) -> u64 { (a ^ b) * 0x9E3779B97F4A7C15 ^ (a >> 29) }
+
+fn Ty.fingerprint(t: Ty, seed: u64, level: u64) -> u64 {
+    let h = std.hash.xxh64(t.name, mix(seed, t.kind.hash()))
+    if t.target is .Some(key) { h = mix(h, mix(key.scope_id, key.index)) }
+    h = mix(h, t.parts.len())
+    h = mix(h, t.fields.len())
+    if level > 0 {
+        for part in t.parts { h = part.fingerprint(h, level - 1) }
+        for f in t.fields { h = f.ty.fingerprint(std.hash.xxh64(f.name, h), level - 1) }
+    }
+    h
+}
+
+fn cache_key(symbol: SymbolRef, args: Vec<Ty>, value: bool) -> CacheKey {
+    let h = args.len()
+    for arg in args { h = arg.fingerprint(h, 1) }
+    CacheKey { symbol, args: h, value }
+}
+
+// Unlike `same`, which is type identity, this compares everything a later
+// diagnostic or relation could observe: two results may differ only if the
+// arguments do.
+fn Ty.identical(t: Ty, other: Ty) -> bool {
+    if t.kind != other.kind || t.target != other.target || t.readonly != other.readonly || t.fresh != other.fresh ||
+        t.parts.len() != other.parts.len() || t.fields.len() != other.fields.len() || t.name != other.name { return false }
+    for i in 0..t.parts.len() { if !t.parts[i].identical(other.parts[i]) { return false } }
+    for i in 0..t.fields.len() {
+        let a = t.fields[i]
+        let b = other.fields[i]
+        if a.index != b.index || a.pos != b.pos || a.flags != b.flags || a.owner != b.owner || a.name != b.name ||
+            !a.ty.identical(b.ty) { return false }
+    }
+    true
+}
+
+fn TypeCache.find(cache: TypeCache, key: CacheKey, args: Vec<Ty>) -> Option<u64> {
+    let at = cache.heads.lookup(key)
+    while at is .Some(i) {
+        let entry = cache.entries[i]
+        let equal = for j in 0..args.len() {
+            if !entry.args[j].identical(args[j]) { break false }
+        } else { true }
+        if equal { return .Some(i) }
+        at = entry.next
+    }
+    .None
+}
+
+fn Checker.reusable(c: Checker, entry: CacheEntry) -> bool {
+    let level = c.resolving.len()
+    if level == 0 { return true }
+    if entry.rooted { return false }
+    let spent = c.work - c.expansion_start + entry.cost
+    if level + entry.depth >= 8 && spent > 8192 { return false }
+    if level + entry.wide_depth >= 2 && entry.wide_depth > 0 && spent > 512 { return false }
+    for active in c.resolving { if entry.visits.contains(active) { return false } }
+    true
+}
+
+fn Checker.recall(mut c: Checker, key: CacheKey, args: Vec<Ty>) -> Option<Ty> {
+    let i = c.cache.find(key, args)?
+    if !c.reusable(c.cache.entries[i]) { return .None }
+    let level = c.resolving.len()
+    let entry = c.cache.entries[i]
+    let result = entry.result.clone()
+    if c.recording > 0 {
+        for visit in entry.visits { c.visits.push(visit) }
+        c.trace.depth = std.num.max(c.trace.depth, level + entry.depth)
+        if entry.wide_depth > 0 { c.trace.wide_depth = std.num.max(c.trace.wide_depth, level + entry.wide_depth) }
+        if entry.rooted { c.trace.cuts = c.trace.cuts + 1 }
+    }
+    c.work = c.work + entry.cost
+    .Some(move result)
+}
+
+fn Checker.note_visit(mut c: Checker, key: SymbolRef) { if c.recording > 0 { c.visits.push(key) } }
+
+fn Checker.closes_cycle(mut c: Checker, key: SymbolRef) -> bool {
+    for i in 0..c.resolving.len() {
+        if c.resolving[i] == key {
+            c.trace.reached = std.num.min(c.trace.reached, i)
+            return true
+        }
+    }
+    false
+}
+
+// The names visible in a module-level declaration are its own parameters and
+// its module's, never the parameters of whoever refers to it.
+fn Checker.open_frame(mut c: Checker) -> CacheFrame {
+    let frame = CacheFrame { outer: c.trace, visits: c.visits.len(), work: c.work, errors: c.errors.len(), barrier: c.barrier }
+    c.trace = Trace {}
+    c.recording = c.recording + 1
+    c.barrier = c.substitutions.len()
+    move frame
+}
+
+fn Checker.close_frame(mut c: Checker, frame: CacheFrame, key: CacheKey, args: Vec<Ty>, result: Ty) {
+    let level = c.resolving.len()
+    let inner = c.trace
+    let seen = Set.new<SymbolRef>()
+    for i in frame.visits..c.visits.len() { let _ = seen.insert(c.visits[i]) }
+    c.visits.truncate(frame.visits)
+    for visit in seen.items_view() { c.visits.push(visit) }
+    let pure = inner.leaks == 0 && inner.reached >= level && c.errors.len() == frame.errors
+    let rooted = inner.cuts > 0
+    if pure && (!rooted || level == 0) {
+        let known = c.cache.find(key, args)
+        if known is .Some(i) {
+            // A cut entry gives way to a complete one.
+            if c.cache.entries[i].rooted && !rooted { c.cache.entries[i] = c.entry(inner, frame, args, result, seen, c.cache.entries[i].next) }
+        } else {
+            let next = c.cache.heads.lookup(key)
+            let entry = c.entry(inner, frame, args, result, seen, next)
+            c.cache.heads.insert(key, c.cache.entries.len())
+            c.cache.entries.push(move entry)
+        }
+    }
+    c.trace = Trace {
+        reached: std.num.min(frame.outer.reached, inner.reached),
+        leaks: frame.outer.leaks + inner.leaks,
+        cuts: frame.outer.cuts + inner.cuts,
+        depth: std.num.max(frame.outer.depth, inner.depth),
+        wide_depth: std.num.max(frame.outer.wide_depth, inner.wide_depth),
+    }
+    c.barrier = frame.barrier
+    c.recording = c.recording - 1
+    if c.recording == 0 { c.visits.clear() }
+}
+
+fn Checker.entry(c: Checker, inner: Trace, frame: CacheFrame, args: Vec<Ty>, result: Ty, seen: Set<SymbolRef>, next: Option<u64>) -> CacheEntry {
+    let level = c.resolving.len()
+    let visits: Vec<SymbolRef> = []
+    for visit in seen.items_view() { visits.push(visit) }
+    CacheEntry {
+        args: args.clone(), result: result.clone(), visits: move visits, cost: c.work - frame.work,
+        depth: if inner.depth > level { inner.depth - level } else { 0 },
+        wide_depth: if inner.wide_depth > level { inner.wide_depth - level } else { 0 },
+        rooted: inner.cuts > 0, next,
+    }
+}

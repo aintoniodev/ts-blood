@@ -91,6 +91,7 @@ fn Checker.utility(mut c: Checker, p: Program, n: Node, args: Vec<Ty>) -> Option
             if name == "Pick" && !assignable(args[1], first.keys(), c.strict) && first.kind != .Variable {
                 c.error(p, n, 2344, "Type '${args[1].display()}' does not satisfy the constraint 'keyof ${first.display()}'.")
             }
+            obj.fields.reserve(first.fields.len())
             for field in first.fields {
                 if name == "Pick" && !args[1].contains_key(field.name) { continue }
                 if name == "Omit" && args[1].contains_key(field.name) { continue }
@@ -124,26 +125,36 @@ fn case_name(op: str, s: str) -> str {
     move out
 }
 
+fn field_flags(t: Ty, name: str) -> Modifiers {
+    if t.field(name) is .Some(field) { return field.flags }
+    Modifiers {}
+}
+
 fn Checker.mapped(mut c: Checker, p: Program, n: Node) -> Ty {
     c.mapped_types = c.mapped_types + 1
     let input = n.children[0]
     let keys = c.type_of(p, input)
-    let original = if input.kind == .KeyOf { c.type_of(p, input.children[0]) } else { ty(.Never) }
+    // A homomorphic mapped type keeps the modifiers of the operand of its keyof.
+    let slot = if input.kind == .KeyOf { c.operand_slot(input.children[0]) } else { Option<u64>.None }
+    let original = if input.kind == .KeyOf && slot.is_none() { c.type_of(p, input.children[0]) } else { ty(.Never) }
     let result = ty(.Object)
-    if keys.kind == .Union {
-        for key in keys.parts { c.mapped_field(p, n, key, original, mut result) }
-    } else if keys.kind != .Never { c.mapped_field(p, n, keys, original, mut result) }
+    let count = if keys.kind == .Union { keys.parts.len() } else if keys.kind == .Never { 0 } else { 1 }
+    result.fields.reserve(count)
+    for i in 0..count {
+        let key = if keys.kind == .Union { keys.parts[i] } else { keys }
+        let flags = if slot is .Some(at) { field_flags(c.substitutions[at].value, key.name) } else { field_flags(original, key.name) }
+        c.mapped_field(p, n, key, flags, mut result)
+    }
     move result
 }
 
-fn Checker.mapped_field(mut c: Checker, p: Program, n: Node, key: Ty, original: Ty, mut result: Ty) {
+fn Checker.mapped_field(mut c: Checker, p: Program, n: Node, key: Ty, original: Modifiers, mut result: Ty) {
     let saved = c.substitutions.len()
     c.bind_type(n.text, key.clone())
     let name = if n.child(.Remap) is .Some(remap) { c.type_of(p, remap) } else { key.clone() }
     let value = c.annotation(p, n)
     c.substitutions.truncate(saved)
-    let flags = Modifiers {}
-    if original.field(key.name) is .Some(old) { flags = old.flags }
+    let flags = original
     if n.flags.optional { flags.optional = true }
     if n.flags.readonly { flags.readonly = true }
     if n.flags.remove_readonly { flags.readonly = false }

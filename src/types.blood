@@ -1,6 +1,6 @@
 namespace tsblood
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, Hash)
 pub enum TypeKind {
     Any, Unknown, Never, Void, Undefined, Null, String, Number, Boolean, BigInt, Symbol,
     StringLiteral, NumberLiteral, BooleanLiteral, BigIntLiteral,
@@ -33,7 +33,7 @@ fn ty(kind: TypeKind) -> Ty { Ty { kind } }
 fn any_type() -> Ty { ty(.Any) }
 
 fn unary_type(kind: TypeKind, move element: Ty) -> Ty {
-    let result = ty(kind)
+    let result = Ty { kind, parts: Vec.with_capacity<Ty>(1) }
     result.parts.push(move element)
     move result
 }

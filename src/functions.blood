@@ -5,8 +5,9 @@ namespace tsblood
 fn Checker.signature(mut c: Checker, p: Program, decl: Node, instantiated: bool) -> Ty {
     let save = c.substitutions.len()
     if !instantiated { c.type_params(p, decl, [], decl, false) }
-    let sig = ty(.Function)
+    let sig = Ty { kind: .Function, parts: Vec.with_capacity<Ty>(1) }
     if decl.child(.Parameters) is .Some(params) {
+        sig.fields.reserve(params.children.len())
         for param in params.children {
             if param.text == "this" { continue }
             let flags = param.flags
@@ -118,11 +119,16 @@ fn Checker.check_function(mut c: Checker, p: Program, n: Node, contextual: Ty) -
 fn Checker.return_value(mut c: Checker, p: Program, at: Node, expr: Node) {
     if c.returns.is_empty() { c.error(p, at, 1108, "A 'return' statement can only be used within a function body."); return }
     let i = c.returns.len() - 1
-    let expected = c.returns[i].expected.clone()
+    // Only this frame reads its expected type, and not while evaluating `expr`.
+    let expected = std.mem.replace(mut c.returns[i].expected, any_type())
     let actual = if expr.kind == .Return { ty(.Undefined) } else { c.contextual(p, expr, expected) }
     if c.returns[i].is_async { actual = actual.awaited() }
-    if c.returns[i].annotated { c.compare(p, at, actual, expected, 2322) }
-    c.returns[i].inferred.include(actual.widen())
+    if c.returns[i].annotated {
+        c.compare(p, at, actual, expected, 2322)
+        // An annotated function needs to know that it returned, not what.
+        if actual.kind != .Never { c.returns[i].inferred = any_type() }
+    } else { c.returns[i].inferred.include(actual.widen()) }
+    c.returns[i].expected = move expected
 }
 
 fn infer_bindings(formal: Ty, actual: Ty, mut candidates: Vec<Substitution>) {
@@ -162,11 +168,15 @@ fn substituted(t: Ty, bindings: Vec<Substitution>) -> Ty {
     }
     let out = Ty { kind: t.kind, name: t.name.clone(), target: t.target, readonly: t.readonly, fresh: t.fresh }
     for part in t.parts { out.parts.push(substituted(part, bindings)) }
+    substitute_fields(t, bindings, mut out)
+    move out
+}
+
+fn substitute_fields(t: Ty, bindings: Vec<Substitution>, mut out: Ty) {
     for field in t.fields {
         out.fields.push(Field { name: field.name.clone(), ty: substituted(field.ty, bindings),
             flags: field.flags, pos: field.pos, index: field.index, owner: field.owner })
     }
-    move out
 }
 
 fn Checker.specialize(mut c: Checker, p: Program, n: Node, sig: Ty, explicit: Vec<Ty>, candidates: Vec<Substitution>) -> Ty {
@@ -207,23 +217,31 @@ fn Checker.specialize(mut c: Checker, p: Program, n: Node, sig: Ty, explicit: Ve
         args.push(value.clone())
         bindings.push(Substitution { name: slot.name.clone(), value: move value })
     }
-    let result = substituted(sig, bindings)
     if sig.target is .Some(key) {
         let decl = p.decl(p.bindings.symbol(key).sites[0])
         if decl.kind == .Class {
-            result.parts[0] = c.instantiate(p, key, args, n)
-        } else if decl.kind == .Function {
+            let result = Ty { kind: sig.kind, name: sig.name.clone(), target: sig.target, readonly: sig.readonly, fresh: sig.fresh }
+            result.parts.push(c.instantiate(p, key, args, n))
+            result.parts.append_move(move args)
+            substitute_fields(sig, bindings, mut result)
+            return move result
+        }
+        if decl.kind == .Function {
             // Re-evaluate dependent results such as T[K] and conditional types
             // once the arguments are known; substituting the result is not enough.
             let save = c.substitutions.len()
             c.type_params(p, decl, args, n, false)
             let applied = c.signature(p, decl, true)
-            if decl.has(.Annotation) { result.parts[0] = applied.result() }
-            result.fields = move applied.fields
             c.substitutions.truncate(save)
+            if !decl.has(.Annotation) { applied.parts[0] = substituted(sig.parts[0], bindings) }
+            applied.kind = sig.kind
+            applied.name = sig.name.clone()
+            applied.target = sig.target
+            applied.parts.append_move(move args)
+            return move applied
         }
     }
-    move result
+    substituted(sig, bindings)
 }
 
 fn Checker.call(mut c: Checker, p: Program, n: Node) -> Ty {
@@ -257,11 +275,11 @@ fn Checker.call(mut c: Checker, p: Program, n: Node) -> Ty {
     for i in begin..n.children.len() {
         let arg = n.children[i]
         let index = i - begin
-        let expected = sig.parameter(index)
-        if !candidates.is_empty() { expected = substituted(expected, candidates) }
-        let value = c.contextual(p, arg, expected)
+        let formal = sig.parameter(index)
+        let value = if candidates.is_empty() { c.contextual(p, arg, formal) }
+            else { c.contextual(p, arg, substituted(formal, candidates)) }
         if arg.kind == .Spread { spread = true }
-        if sig.parts.len() > 1 { infer_bindings(sig.parameter(index), value, mut candidates) }
+        if sig.parts.len() > 1 { infer_bindings(formal, value, mut candidates) }
         actuals.push(move value)
     }
     if sig.kind == .Any { return any_type() }
@@ -276,7 +294,7 @@ fn Checker.call(mut c: Checker, p: Program, n: Node) -> Ty {
     if sig.target is .Some(key) && p.bindings.symbol(key).sites.len() > 1 {
         if c.select_overload(p, n, key, actuals) is .Some(found) { sig = move found }
     }
-    let applied = c.specialize(p, n, sig, explicit, candidates)
+    let applied = if sig.parts.len() <= 1 && explicit.is_empty() { move sig } else { c.specialize(p, n, sig, explicit, candidates) }
     let required = applied.min_args()
     let total = applied.fields.len()
     let got = actuals.len()
@@ -289,9 +307,10 @@ fn Checker.call(mut c: Checker, p: Program, n: Node) -> Ty {
         for i in 0..got {
             let at = n.children[i + begin]
             if at.kind == .Spread { continue }
-            let expected = applied.parameter(i)
             if i < applied.fields.len() && applied.fields[i].flags.optional && actuals[i].kind == .Undefined { continue }
-            c.compare(p, at, actuals[i], expected, 2345)
+            if i < applied.fields.len() && !(applied.variadic() && i + 1 == applied.fields.len()) {
+                c.compare(p, at, actuals[i], applied.fields[i].ty, 2345)
+            } else { c.compare(p, at, actuals[i], applied.parameter(i), 2345) }
         }
     }
     if nullable && optional { return either(applied.result(), ty(.Undefined)) }

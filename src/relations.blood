@@ -1,8 +1,14 @@
 namespace tsblood
 
-// Structural assignability, deliberately recomputed for each relation. The
-// active stack in the type resolver bounds recursive declarations, not a cache.
+// Structural assignability. The active stack in the type resolver bounds
+// recursive declarations. Every type is assignable to itself, so two copies of
+// one declaration skip the field-by-field search; the name alone would not do,
+// since narrowing rewrites fields and two modules can share a type name.
 pub fn assignable(source: Ty, target: Ty, strict: bool) -> bool {
+    if source.kind == target.kind {
+        if source.kind is .String | .Number | .Boolean | .BigInt | .Symbol | .Null | .Undefined | .Void { return true }
+        if source.kind == .Object && source.target.is_some() && source.identical(target) { return true }
+    }
     if source.kind == .Never || target.kind is .Any | .Unknown { return true }
     if target.kind == .Never { return false }
     if source.kind == .Any { return true }
@@ -167,7 +173,15 @@ fn Ty.keys(t: Ty) -> Ty {
             if t.property(f.name, true).is_some() { result.include(string_literal(f.name)) }
         }
     } else {
+        let mapped = t.kind is .Object | .Intersection
+        result.parts.reserve(t.fields.len())
         for f in t.fields {
+            // Property names are unique: no search for duplicates is needed
+            // until an index signature adds a type that could absorb them.
+            if mapped && !f.index && f.flags.visibility == .Public && (result.parts.is_empty() || result.parts[0].is_literal()) {
+                result.parts.push(string_literal(f.name))
+                continue
+            }
             if f.flags.visibility != .Public { continue }
             if f.index {
                 if f.name == "string" { result.include(ty(.String)) }

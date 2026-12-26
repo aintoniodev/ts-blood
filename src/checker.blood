@@ -22,11 +22,21 @@ struct Checker {
     evaluating: Vec<SymbolRef> = [],
     depth: u64 = 0,
     in_constructor: bool = false,
+    cache: TypeCache = TypeCache {},
+    trace: Trace = Trace {},
+    visits: Vec<SymbolRef> = [],
+    recording: u64 = 0,
+    barrier: u64 = 0,
+    work: u64 = 0,
 }
 
 fn Checker.error(mut c: Checker, p: Program, n: Node, code: u64, move message: str) {
     let file = p.files[p.file_of(n)]
-    if file.declaration && p.options.skip_lib_check { return }
+    if file.declaration && p.options.skip_lib_check {
+        // Unreported here, but the same declaration must still report elsewhere.
+        c.trace.leaks = c.trace.leaks + 1
+        return
+    }
     report(mut c.errors, file.path, n.pos, code, move message)
 }
 
@@ -34,21 +44,43 @@ fn Checker.bind_type(mut c: Checker, name: str, move value: Ty) {
     c.substitutions.push(Substitution { name: name.clone(), value: move value })
 }
 
-fn Checker.substitution(c: Checker, name: str) -> Option<Ty> {
+fn Checker.binding_slot(c: Checker, name: str) -> Option<u64> {
     let i = c.substitutions.len()
+    while i > c.barrier {
+        i = i - 1
+        if c.substitutions[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+fn Checker.substitution(c: Checker, name: str) -> Option<Ty> {
+    if c.binding_slot(name) is .Some(i) { return .Some(c.substitutions[i].value.clone()) }
+    .None
+}
+
+// The slot `type_of` would copy for a bare type parameter. Operators that only
+// inspect their operand (`keyof T`, `T[K]`) read it in place instead.
+fn Checker.operand_slot(mut c: Checker, n: Node) -> Option<u64> {
+    if n.kind != .Reference || c.depth >= 96 || n.text == "object" || n.text == "this" || n.text == "intrinsic" ||
+        primitive(n.text).is_some() { return .None }
+    let slot = c.binding_slot(n.text)?
+    if c.substitutions[slot].value.kind == .Deferred { return .None }
+    c.type_count = c.type_count + 1
+    c.work = c.work + 1
+    .Some(slot)
+}
+
+fn find_slot(values: Vec<Fact>, key: SymbolRef) -> Option<u64> {
+    let i = values.len()
     while i > 0 {
         i = i - 1
-        if c.substitutions[i].name == name { return .Some(c.substitutions[i].value.clone()) }
+        if values[i].key == key { return .Some(i) }
     }
     .None
 }
 
 fn find_value(values: Vec<Fact>, key: SymbolRef) -> Option<Ty> {
-    let i = values.len()
-    while i > 0 {
-        i = i - 1
-        if values[i].key == key { return .Some(values[i].value.clone()) }
-    }
+    if find_slot(values, key) is .Some(i) { return .Some(values[i].value.clone()) }
     .None
 }
 

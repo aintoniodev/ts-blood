@@ -70,7 +70,10 @@ tests/conformance/assignment.ts(1,14): error TS2322: Type 'string' is not assign
 | Report and emit | `src/diagnostics.blood` formats diagnostics. `src/emitter.blood` applies source edits, removes type-only bindings, and lowers runtime enums, namespaces and constructor parameter properties. |
 
 Names and type structures are owned, scopes use linear lookup, and relations
-and key sets are computed recursively without persistent caches. Named edges
+and key sets are computed recursively. `src/cache.blood` keeps resolved
+module-level declarations and generic instantiations for the whole check, but
+only those that did not depend on where they were resolved (an enclosing cycle,
+the expansion budget, `this`, flow state) and that reported no error. Named edges
 bound recursive expansion. Declaration files are scanned, parsed, bound and
 visited even with `--skipLibCheck`; that flag suppresses their semantic
 diagnostics. There is no SIMD scanner, type interning arena, sharding, or

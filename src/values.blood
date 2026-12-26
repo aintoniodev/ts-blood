@@ -2,6 +2,7 @@ namespace tsblood
 
 fn Checker.identifier(mut c: Checker, p: Program, n: Node) -> Ty {
     if n.text == "undefined" { return ty(.Undefined) }
+    c.trace.leaks = c.trace.leaks + 1
     if p.bindings.lookup(n.scope_id, n.text) is .Some(origin) {
         let local = p.bindings.symbol(origin)
         if !local.value && n.kind != .TypeQuery {
@@ -35,8 +36,22 @@ fn Checker.query(mut c: Checker, p: Program, n: Node) -> Ty {
 }
 
 fn Checker.value(mut c: Checker, p: Program, key: SymbolRef) -> Ty {
+    c.trace.leaks = c.trace.leaks + 1
     if find_value(c.locals, key) is .Some(value) { return move value }
     if c.evaluating.contains(key) || c.evaluating.len() > 64 { return any_type() }
+    if !(p.bindings.symbol(key).sites[0].kind is .Function | .Class | .Variable | .Enum) || !p.bindings.module_level(key) {
+        return c.evaluate_symbol(p, key)
+    }
+    let slot = cache_key(key, [], true)
+    if c.recall(slot, []) is .Some(known) { return move known }
+    let frame = c.open_frame()
+    c.note_visit(key)
+    let result = c.evaluate_symbol(p, key)
+    c.close_frame(frame, slot, [], result)
+    move result
+}
+
+fn Checker.evaluate_symbol(mut c: Checker, p: Program, key: SymbolRef) -> Ty {
     let sym = p.bindings.symbol(key)
     c.evaluating.push(key)
     let result = any_type()
@@ -118,7 +133,38 @@ fn Checker.null_check(mut c: Checker, p: Program, n: Node, value: Ty) {
     }
 }
 
+// `row.id` for a variable or `this` whose type is at hand: read one property
+// without copying the whole object. Anything unusual takes the general path.
+fn Checker.direct_property(mut c: Checker, p: Program, n: Node) -> Option<Ty> {
+    let left = n.children[0]
+    if n.kind != .Member || c.depth >= 96 { return .None }
+    let found = if left.kind == .This {
+        if c.receivers.is_empty() { return .None }
+        plain_property(c.receivers[c.receivers.len() - 1], n.text, c.receivers[c.receivers.len() - 1].target, c.strict)?
+    } else if left.kind == .Identifier && left.text != "undefined" {
+        let origin = p.bindings.lookup(left.scope_id, left.text)?
+        if !p.bindings.symbol(origin).value { return .None }
+        if find_slot(c.facts, origin) is .Some(i) { plain_property(c.facts[i].value, n.text, .None, c.strict)? }
+        else {
+            let i = find_slot(c.locals, p.follow(origin))?
+            plain_property(c.locals[i].value, n.text, .None, c.strict)?
+        }
+    } else { return .None }
+    c.trace.leaks = c.trace.leaks + 1
+    c.type_count = c.type_count + 1
+    c.work = c.work + 1
+    .Some(move found)
+}
+
+fn plain_property(t: Ty, name: str, inside: Option<SymbolRef>, strict: bool) -> Option<Ty> {
+    if !(t.kind is .Object | .Intersection) { return .None }
+    let field = t.field(name)?
+    if field.flags.visibility != .Public && (inside.is_none() || field.owner != inside) { return .None }
+    t.property(name, strict)
+}
+
 fn Checker.member(mut c: Checker, p: Program, n: Node) -> Ty {
+    if c.direct_property(p, n) is .Some(found) { return move found }
     let base = c.expression(p, n.children[0])
     let nullish = base.has_kind(.Null) || base.has_kind(.Undefined)
     let optional = n.flags.optional || chain_optional(n.children[0])
