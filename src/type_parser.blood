@@ -15,9 +15,9 @@ fn Parser.type_parameters(mut p: Parser, mut owner: Node) {
             p.bump()
         }
         let item = p.name(.TypeParameter)
-        item.flags.constant = is_const
-        item.flags.consumed = consumed
-        item.flags.produced = produced
+        item.flags.set(IS_CONSTANT, is_const)
+        item.flags.set(IS_CONSUMED, consumed)
+        item.flags.set(IS_PRODUCED, produced)
         if p.take("extends") { item.add(wrap(.Constraint, p.parse_type())) }
         if p.take("=") { item.add(wrap(.DefaultType, p.parse_type())) }
         params.add(p.finish(move item))
@@ -36,7 +36,6 @@ fn Parser.type_arguments(mut p: Parser) -> Node {
         // The second '<' opens the type parameters of the first argument.
         let i = p.index
         p.tokens[i].text = "<"
-        p.tokens[i].pos.column = p.tokens[i].pos.column + 1
         p.tokens[i].pos.offset = p.tokens[i].pos.offset + 1
     } else { p.expect("<") }
     let saved = p.enter()
@@ -134,7 +133,7 @@ fn Parser.primary_type(mut p: Parser) -> Node {
     if p.take("typeof") {
         if p.at("import") {
             let module_type = p.import_type()
-            module_type.flags.is_static = true
+            module_type.flags.set(IS_STATIC, true)
             module_type.pos = pos
             return move module_type
         }
@@ -152,7 +151,7 @@ fn Parser.primary_type(mut p: Parser) -> Node {
     if p.at("asserts") && p.names_next() && !p.next_is("is") {
         p.bump()
         let ty = p.name(.Predicate)
-        ty.flags.is_static = true
+        ty.flags.set(IS_STATIC, true)
         if p.take("is") { ty.add(p.parse_type()) }
         return p.finish(move ty)
     }
@@ -168,7 +167,7 @@ fn Parser.primary_type(mut p: Parser) -> Node {
     }
     if p.at("(") || p.at("<") || p.at("new") || (p.at("abstract") && p.next_is("new")) {
         let n = p.start(.FunctionType)
-        n.flags.is_abstract = p.take("abstract")
+        n.flags.set(IS_ABSTRACT, p.take("abstract"))
         if p.take("new") { n.kind = .ConstructorType }
         p.type_parameters(mut n)
         n.add(p.parameters())
@@ -231,14 +230,14 @@ fn Parser.tuple_type(mut p: Parser) -> Node {
     while !p.eof() && !p.at("]") {
         let before = p.index
         let item = p.start(.TupleElement)
-        item.flags.rest = p.take("...")
+        item.flags.set(IS_REST, p.take("..."))
         if p.is_name() && (p.next_is(":") || (p.next_is("?") && p.look(2).text == ":")) {
             item.text = p.word()
-            item.flags.optional = p.take("?")
+            item.flags.set(IS_OPTIONAL, p.take("?"))
             p.expect(":")
         }
         item.add(p.parse_type())
-        if p.take("?") { item.flags.optional = true }
+        if p.take("?") { item.flags.set(IS_OPTIONAL, true) }
         n.add(p.finish(move item))
         p.progress(before)
         if !p.take(",") { break }
@@ -259,17 +258,17 @@ fn Parser.object_type(mut p: Parser) -> Node {
     let ro = p.take("readonly")
     if p.at("[") && p.look(2).text == "in" {
         n.kind = .MappedType
-        n.flags.readonly = ro && !minus
-        n.flags.remove_readonly = minus
+        n.flags.set(IS_READONLY, ro && !minus)
+        n.flags.set(IS_REMOVE_READONLY, minus)
         p.bump()
         n.text = p.name(.Identifier).text
         p.expect("in")
         n.add(p.parse_type())
         if p.take("as") { n.add(wrap(.Remap, p.parse_type())) }
         p.expect("]")
-        n.flags.remove_optional = p.take("-")
+        n.flags.set(IS_REMOVE_OPTIONAL, p.take("-"))
         if p.at("+") { p.bump() }
-        n.flags.optional = p.take("?") && !n.flags.remove_optional
+        n.flags.set(IS_OPTIONAL, p.take("?") && !n.flags.has(IS_REMOVE_OPTIONAL))
         p.annotation(mut n)
         if p.at(";") || p.at(",") { p.bump() }
     } else {

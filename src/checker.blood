@@ -25,7 +25,7 @@ struct ReturnFrame {
 
 // An expression's type depends on what is expected of it and on the names in view.
 @derive(Copy, Eq, Hash)
-struct MemoKey { file: u64, start: u64, end: u64, expected: TyId, context: u64 }
+struct MemoKey { file: u32, start: u32, end: u32, expected: TyId, context: u64 }
 
 @derive(Copy, Eq, Hash)
 struct LocalKey { symbol: SymbolRef, context: u64 }
@@ -94,7 +94,7 @@ struct Checker {
     barrier: u64 = 0,
     this_used: bool = false,
     free_keys: Vec<SymbolRef> = [],
-    free_spans: Map<u64, Span> = Map.new<u64, Span>(),
+    free_spans: Map<u32, Span> = Map.new<u32, Span>(),
     // Aliases being resolved, and the one found to contain itself.
     resolving: Vec<InstanceKey> = [],
     // The members a type declares itself, while those it inherits are found.
@@ -279,7 +279,7 @@ fn Checker.mismatch(mut c: Checker, p: Program, n: Node, source: TyId, target: T
     c.error(p, n, code, move message)
 }
 
-priv fn field_at(pos: Position, scope_id: u64) -> Node { Node { kind: .Field, pos, scope_id } }
+priv fn field_at(pos: Position, scope_id: u32) -> Node { Node { kind: .Field, pos, scope_id } }
 
 // Whether a literal may spell this property where `t` is expected.
 fn Checker.known_property(mut c: Checker, p: Program, t: TyId, name: Name) -> bool {
@@ -291,7 +291,7 @@ fn Checker.known_property(mut c: Checker, p: Program, t: TyId, name: Name) -> bo
     if kind.primitive() || kind == .Never { return false }
     if !(kind is .Object | .Array | .Tuple) || c.pool.get(t).open || t == TY_EMPTY { return true }
     let whole = c.shape(p, t)
-    if c.pool.get(whole).fields.is_empty() || c.pool.get(t).target.is_some() && c.pool.get(t).target == c.globals.object { return true }
+    if c.pool.fields(whole).is_empty() || c.pool.get(t).target.is_some() && c.pool.get(t).target == c.globals.object { return true }
     if c.find_own(p, t, name).is_some() || c.index_for(p, t, name).is_some() { return true }
     // A string index takes a member named by a symbol too.
     symbol_name(c.pool.text(name)) && c.index_of(p, t, NAME_STRING).is_some()
@@ -306,11 +306,11 @@ fn Checker.discriminated(mut c: Checker, p: Program, target: TyId, literal: TyId
         if c.pool.kind(part).primitive() { continue }
         let fits = true
         if c.pool.kind(part) is .Object | .Intersection {
-            for j in 0..c.pool.get(literal).fields.len() {
-                let field = c.pool.get(literal).fields[j]
+            for j in 0..c.pool.fields(literal).len() {
+                let field = c.pool.fields(literal)[j]
                 if field.index || !c.unit_like(field.ty) { continue }
                 if c.find_own(p, part, field.name) is .Some(wanted) && c.unit_like(wanted.ty) && !c.overlaps(p, field.ty, wanted.ty) &&
-                    !(wanted.flags.optional && field.ty == TY_UNDEFINED) { fits = false; break }
+                    !(wanted.flags.has(IS_OPTIONAL) && field.ty == TY_UNDEFINED) { fits = false; break }
             }
         }
         if fits { result.parts.push(part) }
@@ -343,8 +343,8 @@ fn Checker.excess(mut c: Checker, p: Program, n: Node, source: TyId, wanted: TyI
     }
     if from != .Object || !c.pool.get(source).fresh || !(to is .Object | .Union | .Intersection) { return false }
     let choices = c.discriminated(p, target, source)
-    for i in 0..c.pool.get(source).fields.len() {
-        let field = c.pool.get(source).fields[i]
+    for i in 0..c.pool.fields(source).len() {
+        let field = c.pool.fields(source)[i]
         if field.index || field.pos.offset == 0 { continue }
         let at = field_at(field.pos, n.scope_id)
         if !c.known_property(p, choices, field.name) {
@@ -366,9 +366,9 @@ priv fn Checker.elaborate(mut c: Checker, p: Program, expr: Node, source: TyId, 
             let choices = c.discriminated(p, target, source)
             let found = false
             for field in expr.children {
-                if !(field.kind is .Field | .Method) || field.flags.computed || field.children.is_empty() { continue }
+                if !(field.kind is .Field | .Method) || field.flags.has(IS_COMPUTED) || field.children.is_empty() { continue }
                 let name = c.pool.intern(field.text)
-                let .Some(actual) = c.pool.get(source).field(name) else { continue }
+                let .Some(actual) = c.pool.field_named(source, name) else { continue }
                 let .Some(wanted) = c.property(p, choices, name) else { continue }
                 if c.assignable(p, actual.ty, wanted) { continue }
                 found = true
@@ -416,8 +416,8 @@ fn Checker.weak(mut c: Checker, p: Program, t: TyId) -> bool {
     }
     if c.pool.kind(t) != .Object || c.pool.get(t).open { return false }
     let whole = c.shape(p, t)
-    if c.pool.get(whole).fields.is_empty() { return false }
-    for f in c.pool.get(whole).fields { if !f.flags.optional || f.index { return false } }
+    if c.pool.fields(whole).is_empty() { return false }
+    for f in c.pool.fields(whole) { if !f.flags.has(IS_OPTIONAL) || f.index { return false } }
     true
 }
 
@@ -427,7 +427,7 @@ fn Checker.unlike_weak(mut c: Checker, p: Program, source: TyId, target: TyId) -
     if !(kind.primitive() || kind.object_like() || kind == .Intersection) || kind.is_nullish() || kind == .NonPrimitive || source == TY_EMPTY { return false }
     if !c.weak(p, target) { return false }
     let whole = if kind == .Object { c.shape(p, source) } else { source }
-    if kind == .Object && c.pool.get(whole).fields.is_empty() { return false }
+    if kind == .Object && c.pool.fields(whole).is_empty() { return false }
     let names: Vec<Name> = []
     c.property_names(p, target, mut names)
     for name in names { if c.property(p, source, name).is_some() { return false } }
@@ -454,7 +454,7 @@ fn Checker.compare_at(mut c: Checker, p: Program, n: Node, expr: Option<view Nod
         c.property_names(p, target, mut names)
         for name in names {
             if name == NAME_CALL || name == NAME_NEW { continue }
-            if c.find_field(p, target, name) is .Some(wanted_field) && !wanted_field.flags.optional && c.property(p, source, name).is_none() {
+            if c.find_field(p, target, name) is .Some(wanted_field) && !wanted_field.flags.has(IS_OPTIONAL) && c.property(p, source, name).is_none() {
                 missing.push(c.pool.text(name).to_owned())
             }
         }

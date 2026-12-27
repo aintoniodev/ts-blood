@@ -6,7 +6,7 @@ struct Parser {
     file: str,
     tokens: Vec<Token>,
     source: str,
-    split_end: u64 = 0,
+    split_end: u32 = 0,
     index: u64 = 0,
     errors: Vec<Diagnostic> = [],
     edits: Vec<Edit> = [],
@@ -25,6 +25,8 @@ struct Parser {
     // Inside `declare` or a .d.ts, so bodies are absent by design.
     ambient: bool = false,
     declaration: bool = false,
+    // Record how to turn the file into JavaScript.
+    emitting: bool = false,
     decorators: Vec<Node> = [],
     requests: Vec<str> = [],
     depth: u64 = 0,
@@ -56,7 +58,7 @@ fn Parser.look(p: Parser, ahead: u64) -> view Token {
 }
 
 fn Parser.pos(p: Parser) -> Position { p.tokens[p.index].pos }
-fn Parser.end(p: Parser) -> u64 {
+fn Parser.end(p: Parser) -> u32 {
     if p.index == 0 { return 0 }
     std.num.max(p.tokens[p.index - 1].end, p.split_end)
 }
@@ -122,7 +124,7 @@ fn Parser.name(mut p: Parser, kind: Kind) -> Node {
         let n = p.leaf(kind)
         if quote_mark(n.text) {
             n.text = unquote(n.text)
-            n.flags.quoted = numeric_key(n.text)
+            n.flags.set(IS_QUOTED, numeric_key(n.text))
         }
         return move n
     }
@@ -135,9 +137,13 @@ fn Parser.finish(p: Parser, move n: Node) -> Node {
     move n
 }
 
-fn Parser.erase(mut p: Parser, start: u64) {
+fn Parser.erase(mut p: Parser, start: u32) {
     let end = p.end()
-    if end > start { p.edits.push(Edit { start, end }) }
+    if end > start { p.edit(start, end, "") }
+}
+
+fn Parser.edit(mut p: Parser, start: u32, end: u32, move replacement: str) {
+    if p.emitting { p.edits.push(Edit { start, end, replacement: move replacement }) }
 }
 
 fn Parser.skip_type_token(mut p: Parser) {
@@ -155,7 +161,6 @@ fn Parser.close_angle(mut p: Parser) {
     let i = p.index
     let s = p.tokens[i].text.clone()
     p.tokens[i].text = copy_range(s, 1, s.len())
-    p.tokens[i].pos.column = p.tokens[i].pos.column + 1
     p.tokens[i].pos.offset = p.tokens[i].pos.offset + 1
     p.split_end = p.tokens[i].pos.offset
 }
@@ -185,8 +190,8 @@ fn Parser.block(mut p: Parser) -> Node {
 fn Parser.function_body(mut p: Parser, flags: Modifiers) -> Node {
     let was_async = p.in_async
     let was_generator = p.in_generator
-    p.in_async = flags.is_async
-    p.in_generator = flags.generator
+    p.in_async = flags.has(IS_ASYNC)
+    p.in_generator = flags.has(IS_GENERATOR)
     let body = p.block()
     p.in_async = was_async
     p.in_generator = was_generator
@@ -245,7 +250,7 @@ fn Parser.statement_inner(mut p: Parser) -> Node {
     if p.take("export") {
         if p.depth == 1 { p.is_module = true }
         if p.depth > 1 { p.erase(start.offset) }
-        flags.exported = true
+        flags.set(IS_EXPORTED, true)
         if p.at("import") { return p.import_decl(start, true) }
         if p.at("=") { return p.export_assignment(start) }
         if p.at("as") && p.next_is("namespace") {
@@ -256,19 +261,19 @@ fn Parser.statement_inner(mut p: Parser) -> Node {
             p.erase(start.offset)
             return Node { kind: .Empty, pos: start, end: p.end(), text: move n.text }
         }
-        flags.is_default = p.take("default")
-        if !flags.is_default && (p.at("{") || p.at("*") || (p.at("type") && (p.next_is("{") || p.next_is("*")))) {
+        flags.set(IS_DEFAULT, p.take("default"))
+        if !flags.has(IS_DEFAULT) && (p.at("{") || p.at("*") || (p.at("type") && (p.next_is("{") || p.next_is("*")))) {
             return p.export_list(start)
         }
         p.read_decorators()
     }
     p.misplaced_modifiers()
-    if p.at("declare") && p.names_next() && p.starts_declaration(p.index + 1) { flags.ambient = true; p.bump() }
-    if p.at("abstract") && p.next_is("class") { flags.is_abstract = true; p.skip_type_token() }
-    if p.at("async") && p.next_is("function") && p.names_next() { flags.is_async = true; p.bump() }
-    if p.at("const") && p.next_is("enum") { flags.constant = true; p.skip_type_token() }
+    if p.at("declare") && p.names_next() && p.starts_declaration(p.index + 1) { flags.set(IS_AMBIENT, true); p.bump() }
+    if p.at("abstract") && p.next_is("class") { flags.set(IS_ABSTRACT, true); p.skip_type_token() }
+    if p.at("async") && p.next_is("function") && p.names_next() { flags.set(IS_ASYNC, true); p.bump() }
+    if p.at("const") && p.next_is("enum") { flags.set(IS_CONSTANT, true); p.skip_type_token() }
     let was_ambient = p.ambient
-    p.ambient = was_ambient || flags.ambient
+    p.ambient = was_ambient || flags.has(IS_AMBIENT)
     let decorated = !p.decorators.is_empty()
     let result = if p.at("class") || (p.at("interface") && p.names_next()) { p.class_decl(flags, false) }
     else if p.at("type") && p.names_next() { p.alias_decl(flags) }
@@ -285,7 +290,7 @@ fn Parser.statement_inner(mut p: Parser) -> Node {
     } else {
         let n = p.start(.ExpressionStatement)
         n.flags = flags
-        n.add(p.expr(if flags.is_default { 2 } else { 1 }))
+        n.add(p.expr(if flags.has(IS_DEFAULT) { 2 } else { 1 }))
         p.semi()
         p.finish(move n)
     }
@@ -294,7 +299,7 @@ fn Parser.statement_inner(mut p: Parser) -> Node {
         if result.kind != .Missing { report(mut p.errors, p.file, p.decorators[0].pos, 1206, "Decorators are not valid here.") }
         p.decorators.clear()
     }
-    if result.kind is .Interface | .Alias || result.flags.ambient { p.erase(start.offset) }
+    if result.kind is .Interface | .Alias || result.flags.has(IS_AMBIENT) { p.erase(start.offset) }
     move result
 }
 
@@ -416,7 +421,7 @@ fn Parser.control(mut p: Parser) -> Node {
 
 fn Parser.for_statement(mut p: Parser) -> Node {
     let n = p.leaf(.For)
-    n.flags.is_async = p.take("await")
+    n.flags.set(IS_ASYNC, p.take("await"))
     p.expect("(")
     let old = p.no_in
     p.no_in = true
@@ -439,19 +444,20 @@ fn Parser.for_statement(mut p: Parser) -> Node {
     p.finish(move n)
 }
 
-pub fn parse(move path: str, move source: str, move scanned: Scan, mut errors: Vec<Diagnostic>) -> SourceFile {
+pub fn parse(move path: str, move source: str, move scanned: Scan, mut errors: Vec<Diagnostic>, emitting: bool = true) -> SourceFile {
     let declaration = is_declaration(path)
     let p = Parser {
         file: path.clone(), source: move source, tokens: move scanned.tokens, errors: move scanned.errors, tsx: jsx_file(path),
-        ambient: declaration, declaration,
+        ambient: declaration, declaration, emitting: emitting && !declaration,
         is_module: !declaration && (path.ends_with(".mts") || path.ends_with(".cts") || path.ends_with(".mjs") || path.ends_with(".cjs")),
     }
-    let tree = Node { kind: .SourceFile, pos: Position {}, end: p.source.len() }
+    let tree = Node { kind: .SourceFile, pos: Position {}, end: p.source.len().to_u32() }
     tree.children.reserve(p.tokens.len() / 64 + 4)
-    if !declaration { p.edits.reserve(p.tokens.len() / 8) }
+    if p.emitting { p.edits.reserve(p.tokens.len() / 8) }
     p.statements(mut tree, false)
     // Inside a module these add to a module that has to be there.
     if p.is_module { for stmt in tree.children { if stmt.kind == .Namespace && stmt.text.starts_with("\"") { p.request(copy_range(stmt.text, 1, stmt.text.len() - 1)) } } }
+    compact(mut tree.children)
     let references = read_references(p.source, if p.tokens.len() > 0 { p.tokens[0].pos.offset } else { 0 })
     errors.append_move(move p.errors)
     SourceFile {
@@ -462,7 +468,7 @@ pub fn parse(move path: str, move source: str, move scanned: Scan, mut errors: V
 }
 
 // Only comments above the first token can hold references.
-priv fn read_references(source: str, end: u64) -> Vec<Reference> {
+priv fn read_references(source: str, end: u32) -> Vec<Reference> {
     let found: Vec<Reference> = []
     let head: view str = source[0..end]
     if !head.contains("///") { return move found }

@@ -84,6 +84,7 @@ fn cli(args: Vec<str>, mut kept: Option<Program>, home: str = "", lib_dir: str =
     }
     stats.total = std.perf.now_ns() - start
     sort_diagnostics(mut errors)
+    locate(p.files, mut errors)
     for i in 0..errors.len() {
         if i > 0 && duplicate(errors[i], errors[i - 1]) { continue }
         print_line(errors[i].format())?

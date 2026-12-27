@@ -31,20 +31,20 @@ fn Parser.member_modifiers(mut p: Parser, parameter: bool) -> Modifiers {
     while p.is_name() && p.modifies(parameter) {
         p.modifier_order(seen)
         seen = "$seen ${p.look(0).text} "
-        if p.at("readonly") { mods.readonly = true; mods.parameter_property = true }
-        else if p.at("private") { mods.visibility = .Private; mods.parameter_property = true }
-        else if p.at("protected") { mods.visibility = .Protected; mods.parameter_property = true }
-        else if p.at("public") { mods.parameter_property = true }
-        else if p.at("override") { mods.parameter_property = true }
+        if p.at("readonly") { mods.set(IS_READONLY, true); mods.set(IS_PARAMETER_PROPERTY, true) }
+        else if p.at("private") { mods.set_visibility(.Private); mods.set(IS_PARAMETER_PROPERTY, true) }
+        else if p.at("protected") { mods.set_visibility(.Protected); mods.set(IS_PARAMETER_PROPERTY, true) }
+        else if p.at("public") { mods.set(IS_PARAMETER_PROPERTY, true) }
+        else if p.at("override") { mods.set(IS_PARAMETER_PROPERTY, true) }
         else if parameter { break }
-        else if p.at("abstract") { mods.is_abstract = true }
-        else if p.at("declare") { mods.ambient = true }
+        else if p.at("abstract") { mods.set(IS_ABSTRACT, true) }
+        else if p.at("declare") { mods.set(IS_AMBIENT, true) }
         else if p.at("const") { p.error(1248, "A class member cannot have the 'const' keyword.") }
-        else if p.take("static") { mods.is_static = true; continue }
-        else if p.take("async") { mods.is_async = true; continue }
+        else if p.take("static") { mods.set(IS_STATIC, true); continue }
+        else if p.take("async") { mods.set(IS_ASYNC, true); continue }
         else if p.take("accessor") { continue }
-        else if p.take("get") { mods.getter = true; continue }
-        else if p.take("set") { mods.setter = true; continue }
+        else if p.take("get") { mods.set(IS_GETTER, true); continue }
+        else if p.take("set") { mods.set(IS_SETTER, true); continue }
         else { break }
         p.skip_type_token()
     }
@@ -68,7 +68,7 @@ fn Parser.binding(mut p: Parser, kind: Kind) -> Node {
         if !obj && p.at(",") { pattern.add(p.leaf(.Empty)); continue }
         let rest = p.take("...")
         let el = if obj && !rest { p.property_name(.BindingElement) } else { p.binding(.BindingElement) }
-        el.flags.rest = rest
+        el.flags.set(IS_REST, rest)
         if obj && p.take(":") { el.add(p.binding(.BindingElement)) }
         p.initializer(mut el)
         pattern.add(p.finish(move el))
@@ -105,10 +105,10 @@ fn Parser.parameters(mut p: Parser) -> Node {
             p.error(1090, "'${p.look(0).text}' modifier cannot appear on a parameter.")
             p.skip_type_token()
         }
-        mods.rest = p.take("...")
+        mods.set(IS_REST, p.take("..."))
         let param = p.binding(.Parameter)
         param.flags = mods
-        if p.at("?") { param.flags.optional = true; p.skip_type_token() }
+        if p.at("?") { param.flags.set(IS_OPTIONAL, true); p.skip_type_token() }
         p.annotation(mut param)
         p.initializer(mut param)
         for item in move decorators { param.add(move item) }
@@ -134,15 +134,15 @@ fn Parser.function_decl(mut p: Parser, flags: Modifiers, expression: bool) -> No
     let start = p.pos().offset
     p.expect("function")
     let generator = p.take("*")
-    let n = if (expression || flags.is_default) && !p.is_name() { p.start(.Function) } else { p.name(.Function) }
+    let n = if (expression || flags.has(IS_DEFAULT)) && !p.is_name() { p.start(.Function) } else { p.name(.Function) }
     n.flags = flags
-    n.flags.generator = generator
+    n.flags.set(IS_GENERATOR, generator)
     p.signature(mut n)
     if p.at("{") { n.add(p.function_body(n.flags)) }
     else {
         // `definite` tells an overload from a function declared elsewhere.
-        n.flags.definite = !flags.ambient && !p.ambient
-        n.flags.ambient = true
+        n.flags.set(IS_DEFINITE, !flags.has(IS_AMBIENT) && !p.ambient)
+        n.flags.set(IS_AMBIENT, true)
         p.semi()
         p.erase(start)
     }
@@ -153,8 +153,8 @@ fn Parser.variable_list(mut p: Parser, flags: Modifiers) -> Node {
     if p.at("await") { p.bump() }
     let n = p.leaf(.VariableList)
     n.flags = flags
-    n.flags.constant = n.text is "const" | "using"
-    n.flags.ambient = flags.ambient || p.ambient
+    n.flags.set(IS_CONSTANT, n.text is "const" | "using")
+    n.flags.set(IS_AMBIENT, flags.has(IS_AMBIENT) || p.ambient)
     while !p.eof() {
         if p.look(0).kind is .Operator && !p.at("{") && !p.at("[") {
             // `for (var of xs)` and `var;` declare nothing at all.
@@ -163,7 +163,7 @@ fn Parser.variable_list(mut p: Parser, flags: Modifiers) -> Node {
         }
         let item = p.binding(.Variable)
         item.flags = n.flags
-        if p.at("!") { item.flags.definite = true; p.skip_type_token() }
+        if p.at("!") { item.flags.set(IS_DEFINITE, true); p.skip_type_token() }
         p.annotation(mut item)
         p.initializer(mut item)
         n.add(p.finish(move item))
@@ -184,7 +184,7 @@ priv fn computed_name(key: Node) -> str {
 // `a.b.c` as text, when the expression is made of names only.
 fn entity_name(n: Node) -> Option<str> {
     if n.kind == .Identifier && !n.text.starts_with("#") { return .Some(n.text.clone()) }
-    if n.kind == .Member && !n.flags.optional {
+    if n.kind == .Member && !n.flags.has(IS_OPTIONAL) {
         let left = entity_name(n.children[0])?
         return .Some("$left.${n.text}")
     }
@@ -199,7 +199,7 @@ fn Parser.property_name(mut p: Parser, kind: Kind) -> Node {
         let key = p.expr(1)
         p.leave(saved)
         item.text = computed_name(key)
-        item.flags.computed = item.text.starts_with("[")
+        item.flags.set(IS_COMPUTED, item.text.starts_with("["))
         item.add(move key)
         p.expect("]")
         return p.finish(move item)
@@ -248,22 +248,22 @@ fn Parser.members(mut p: Parser, mut owner: Node, is_class: bool) {
         } else if p.at("(") || p.at("<") {
             item.kind = .Method
         } else {
-            flags.generator = p.take("*")
+            flags.set(IS_GENERATOR, p.take("*"))
             item = p.property_name(.Property)
         }
-        flags.computed = item.flags.computed
+        flags.set(IS_COMPUTED, item.flags.has(IS_COMPUTED))
         item.flags = flags
-        if p.at("?") { item.flags.optional = true; p.skip_type_token() }
-        else if p.at("!") { item.flags.definite = true; p.skip_type_token() }
+        if p.at("?") { item.flags.set(IS_OPTIONAL, true); p.skip_type_token() }
+        else if p.at("!") { item.flags.set(IS_DEFINITE, true); p.skip_type_token() }
         if p.at("(") || p.at("<") {
-            item.kind = if is_class && item.text == "constructor" && !item.flags.is_static { .Constructor } else { .Method }
+            item.kind = if is_class && item.text == "constructor" && !item.flags.has(IS_STATIC) { .Constructor } else { .Method }
             p.signature(mut item)
-            if p.at("{") && (is_class || item.flags.getter || item.flags.setter) {
+            if p.at("{") && (is_class || item.flags.has(IS_GETTER) || item.flags.has(IS_SETTER)) {
                 let body = p.function_body(item.flags)
                 if item.kind == .Constructor { p.parameter_properties(item, body) }
                 item.add(move body)
             } else {
-                item.flags.ambient = true
+                item.flags.set(IS_AMBIENT, true)
                 if p.at(";") || p.at(",") { p.bump() }
                 else if !p.line_before() && !p.at("}") && !p.eof() { p.error(1005, "';' expected.") }
             }
@@ -273,7 +273,7 @@ fn Parser.members(mut p: Parser, mut owner: Node, is_class: bool) {
             if p.at(";") || p.at(",") { p.bump() }
             else if !p.line_before() && !p.at("}") && !p.eof() { p.error(1005, "';' expected.") }
         }
-        if item.flags.ambient || item.flags.is_abstract || item.kind == .IndexSignature { p.erase(start) }
+        if item.flags.has(IS_AMBIENT) || item.flags.has(IS_ABSTRACT) || item.kind == .IndexSignature { p.erase(start) }
         for decorator in move decorators { item.add(move decorator) }
         owner.add(p.finish(move item))
         p.progress(before)
@@ -289,9 +289,9 @@ fn Parser.parameter_properties(mut p: Parser, ctor: Node, body: Node) {
     }
     let replacement = ""
     for param in params.children {
-        if param.flags.parameter_property { replacement.push("this.${param.text} = ${param.text};") }
+        if param.flags.has(IS_PARAMETER_PROPERTY) { replacement.push("this.${param.text} = ${param.text};") }
     }
-    if !replacement.is_empty() { p.edits.push(Edit { start: at, end: at, replacement: move replacement }) }
+    if !replacement.is_empty() { p.edit(at, at, move replacement) }
 }
 
 // Whether a class extends something other than `a.b<T>`, such as a call.
@@ -331,7 +331,7 @@ fn Parser.class_decl(mut p: Parser, flags: Modifiers, expression: bool) -> Node 
     let kind: Kind = if is_class { .Class } else { .Interface }
     p.bump()
     let unnamed = !p.is_name() || p.at("extends") || (p.at("implements") && p.look(1).kind is .Identifier | .Keyword && !p.next_is("implements"))
-    let n = if (expression || flags.is_default) && unnamed { p.start(kind) } else { p.name(kind) }
+    let n = if (expression || flags.has(IS_DEFAULT)) && unnamed { p.start(kind) } else { p.name(kind) }
     n.flags = flags
     p.type_parameters(mut n)
     while p.at("extends") || p.at("implements") {
@@ -376,8 +376,8 @@ fn Parser.enum_decl(mut p: Parser, flags: Modifiers) -> Node {
     }
     p.expect("}")
     let result = p.finish(move n)
-    if !p.ambient {
-        p.edits.push(Edit { start, end: result.end, replacement: emit_enum(result, p.source) })
+    if !p.ambient && p.emitting {
+        p.edit(start, result.end, emit_enum(result, p.source))
     }
     move result
 }
@@ -395,7 +395,7 @@ fn Parser.namespace_decl(mut p: Parser, flags: Modifiers) -> Node {
     }
     while !quoted && p.take(".") { path.push(p.name(.Namespace)) }
     path[0].flags = flags
-    for i in 1..path.len() { path[i].flags = Modifiers { exported: true, ambient: flags.ambient } }
+    for i in 1..path.len() { path[i].flags = Modifiers {}.with(IS_EXPORTED, true).with(IS_AMBIENT, flags.has(IS_AMBIENT)) }
     let last = path.len() - 1
     if p.at("{") {
         let open = p.look(0).end
@@ -412,8 +412,8 @@ fn Parser.namespace_decl(mut p: Parser, flags: Modifiers) -> Node {
             }
             let name = path[0].text
             suffix.push("})($name || ($name = {}));")
-            p.edits.push(Edit { start, end: open, replacement: move prefix })
-            p.edits.push(Edit { start: body.end - 1, end: body.end, replacement: move suffix })
+            p.edit(start, open, move prefix)
+            p.edit(body.end - 1, body.end, move suffix)
         }
         path[last].add(move body)
     } else { p.semi() }

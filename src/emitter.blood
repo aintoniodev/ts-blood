@@ -40,7 +40,7 @@ fn emit_edits(file: SourceFile, move edits: Vec<Edit>) -> str {
         if edit.start >= cursor && edit.end <= file.source.len() {
             result.push(file.source[cursor..edit.start])
             result.push(edit.replacement)
-            cursor = edit.end
+            cursor = edit.end.to_u64()
         }
     }
     result.push(file.source[cursor..file.source.len()])
@@ -67,7 +67,7 @@ fn write_outputs(p: Program, mut errors: Vec<Diagnostic>) needs { std.sys.Fs } f
 }
 
 fn enum_expression(source: str, init: Node, name: str, defined: Vec<str>) -> str {
-    let raw = copy_range(source, init.pos.offset, init.end)
+    let raw = copy_range(source, init.pos.offset.to_u64(), init.end.to_u64())
     let tokens = scan("", raw)
     let result = ""
     let cursor = 0u64
@@ -76,7 +76,7 @@ fn enum_expression(source: str, init: Node, name: str, defined: Vec<str>) -> str
         if token.kind == .Identifier && defined.contains(token.text) && (i == 0 || tokens.tokens[i - 1].text != ".") {
             result.push(raw[cursor..token.pos.offset])
             result.push("$name.")
-            cursor = token.pos.offset
+            cursor = token.pos.offset.to_u64()
         }
     }
     result.push(raw[cursor..raw.len()])
@@ -86,7 +86,7 @@ fn enum_expression(source: str, init: Node, name: str, defined: Vec<str>) -> str
 fn namespace_exports(name: str, body: Node) -> str {
     let out = ""
     for stmt in body.children {
-        if !stmt.flags.exported || stmt.flags.ambient { continue }
+        if !stmt.flags.has(IS_EXPORTED) || stmt.flags.has(IS_AMBIENT) { continue }
         if stmt.kind == .VariableList {
             for item in stmt.children { out.push(" $name.${item.text} = ${item.text};") }
         } else if stmt.kind is .Class | .Function | .Namespace | .Enum {
@@ -101,7 +101,7 @@ fn namespace_exports(name: str, body: Node) -> str {
 fn value_use(n: Node, name: str) -> bool {
     if n.kind == .Export && !n.text.is_empty() { return false }
     if n.kind is .Alias | .Interface | .Annotation | .TypeParameters | .TypeArguments |
-        .Import | .Implements | .TypeQuery | .Reference | .ObjectType || n.flags.type_only || n.flags.ambient { return false }
+        .Import | .Implements | .TypeQuery | .Reference | .ObjectType || n.flags.has(IS_TYPE_ONLY) || n.flags.has(IS_AMBIENT) { return false }
     if n.kind == .Identifier && n.text == name { return true }
     if n.kind is .JsxElement | .Heritage && (n.text == name || n.text.starts_with("$name.")) { return true }
     for child in n.children { if value_use(child, name) { return true } }
@@ -109,7 +109,7 @@ fn value_use(n: Node, name: str) -> bool {
 }
 
 fn runtime_specifier(p: Program, file: SourceFile, stmt: Node, spec: Node) -> bool {
-    if spec.flags.type_only { return false }
+    if spec.flags.has(IS_TYPE_ONLY) { return false }
     if stmt.kind == .Import {
         if p.bindings.local(stmt.scope_id, spec.text) is .Some(key) && !p.bindings.symbol(p.follow(key)).value { return false }
         return value_use(file.tree, spec.text)
@@ -129,7 +129,7 @@ fn runtime_specifier(p: Program, file: SourceFile, stmt: Node, spec: Node) -> bo
 fn emit_checked(p: Program, file: SourceFile) -> str {
     let extra: Vec<Edit> = []
     for stmt in file.tree.children {
-        if !(stmt.kind is .Import | .Export) || stmt.flags.type_only { continue }
+        if !(stmt.kind is .Import | .Export) || stmt.flags.has(IS_TYPE_ONLY) { continue }
         let named: Vec<str> = []
         let bindings: Vec<str> = []
         let removed = false

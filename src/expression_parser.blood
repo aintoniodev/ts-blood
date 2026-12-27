@@ -63,7 +63,7 @@ fn Parser.expr(mut p: Parser, minimum: u64) -> Node {
 
 fn Parser.arrow(mut p: Parser, is_async: bool) -> Node {
     let n = p.start(.Arrow)
-    n.flags.is_async = is_async
+    n.flags.set(IS_ASYNC, is_async)
     if is_async { p.bump() }
     p.type_parameters(mut n)
     if p.at("(") {
@@ -111,7 +111,7 @@ fn Parser.prefix(mut p: Parser) -> Node {
     }
     if p.is_yield() {
         let n = p.leaf(.Unary)
-        if p.at("*") && !p.line_before() { p.bump(); n.flags.generator = true; n.add(p.expr(2)) }
+        if p.at("*") && !p.line_before() { p.bump(); n.flags.set(IS_GENERATOR, true); n.add(p.expr(2)) }
         else if !p.line_before() && p.starts_expression(p.index) { n.add(p.expr(2)) }
         return p.finish(move n)
     }
@@ -161,7 +161,7 @@ fn Parser.postfix(mut p: Parser, move base: Node, constructing: bool) -> Node {
         let optional = !constructing && p.take("?.")
         if p.take(".") || (optional && p.is_name()) {
             let n = p.name(.Member)
-            n.flags.optional = optional
+            n.flags.set(IS_OPTIONAL, optional)
             n.add(move base)
             base = p.finish(move n)
             continue
@@ -169,7 +169,7 @@ fn Parser.postfix(mut p: Parser, move base: Node, constructing: bool) -> Node {
         if p.at("[") && !p.in_decorator {
             p.bump()
             let n = wrap(.Element, move base)
-            n.flags.optional = optional
+            n.flags.set(IS_OPTIONAL, optional)
             let saved = p.enter()
             if p.at("]") { p.error(1011, "An element access expression should take an argument."); n.add(p.start(.Missing)) }
             else { n.add(p.expr(1)) }
@@ -182,7 +182,7 @@ fn Parser.postfix(mut p: Parser, move base: Node, constructing: bool) -> Node {
             let args = p.type_arguments()
             let kind: Kind = if constructing { .New } else if p.at("(") { .Call } else { .Instantiation }
             let n = wrap(kind, move base)
-            n.flags.optional = optional
+            n.flags.set(IS_OPTIONAL, optional)
             n.add(move args)
             if p.at("(") { p.call_arguments(mut n) }
             base = p.finish(move n)
@@ -191,7 +191,7 @@ fn Parser.postfix(mut p: Parser, move base: Node, constructing: bool) -> Node {
         }
         if p.at("(") {
             let n = wrap(if constructing { .New } else { .Call }, move base)
-            n.flags.optional = optional
+            n.flags.set(IS_OPTIONAL, optional)
             p.call_arguments(mut n)
             base = p.finish(move n)
             if constructing { return move base }
@@ -263,7 +263,7 @@ fn Parser.atom(mut p: Parser) -> Node {
         return p.finish(move n)
     }
     if p.at("function") || (p.at("async") && p.next_is("function") && p.names_next()) {
-        let flags = Modifiers { is_async: p.take("async") }
+        let flags = Modifiers {}.with(IS_ASYNC, p.take("async"))
         return p.function_decl(flags, true)
     }
     if p.at("class") { return p.class_decl(Modifiers {}, true) }
@@ -301,12 +301,12 @@ fn Parser.object_expr(mut p: Parser) -> Node {
         if p.at("...") { n.add(p.expr(2)) }
         else {
             let flags = p.member_modifiers(false)
-            if p.take("*") { flags.generator = true }
+            if p.take("*") { flags.set(IS_GENERATOR, true) }
             let item = p.property_name(.Field)
-            item.flags.is_async = flags.is_async
-            item.flags.generator = flags.generator
-            item.flags.getter = flags.getter
-            item.flags.setter = flags.setter
+            item.flags.set(IS_ASYNC, flags.has(IS_ASYNC))
+            item.flags.set(IS_GENERATOR, flags.has(IS_GENERATOR))
+            item.flags.set(IS_GETTER, flags.has(IS_GETTER))
+            item.flags.set(IS_SETTER, flags.has(IS_SETTER))
             if p.at("?") || p.at("!") { p.skip_type_token() }
             if p.take(":") { item.add(p.expr(2)) }
             else if p.at("(") || p.at("<") {

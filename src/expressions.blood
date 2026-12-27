@@ -41,14 +41,14 @@ priv fn Checker.put_off(mut c: Checker, p: Program, n: Node, sig: TyId, cycles: 
     }
     let plain = c.signature(p, c.lazy(p, .Function, n))
     if !n.has(.Annotation) || n.has(.TypeParameters) { return plain }
-    let later = c.pool.get(plain).to_owned()
+    let later = c.pool.thaw(plain)
     let node = inner_scope(n)
     let env = c.capture(p, node)
     // What it gives may depend on type parameters it does not mention.
     let id = p.bindings.scopes[node].parent
     while id != 0 {
         for index in 0..p.bindings.scopes[id].symbols.len() {
-            let key = SymbolRef { scope_id: id, index }
+            let key = symbol_at(id, index)
             if !p.bindings.type_parameter(key) { continue }
             let known = for item in env { if item.key == key { break true } } else { false }
             if !known { env.push(Substitution { key, value: c.parameter_type(p, key) }) }
@@ -249,7 +249,7 @@ fn Checker.narrow_expected(mut c: Checker, p: Program, n: Node, expected: TyId) 
     if c.pool.kind(base) != .Union { return expected }
     let known = ty(.Object)
     for field in n.children {
-        if field.kind != .Field || field.flags.computed || field.children.is_empty() { continue }
+        if field.kind != .Field || field.flags.has(IS_COMPUTED) || field.children.is_empty() { continue }
         let value = field.children[field.children.len() - 1]
         if value.kind is .String | .Number | .Boolean | .Null || value.text == "undefined" {
             known.put(FieldData { name: c.pool.intern(field.text), ty: c.expression(p, value) })
@@ -262,22 +262,22 @@ fn Checker.narrow_expected(mut c: Checker, p: Program, n: Node, expected: TyId) 
 // Copy the members of a spread object over those written before it.
 fn Checker.spread_into(mut c: Checker, p: Program, mut result: TyData, value: TyId) {
     if c.pool.kind(value) is .Array | .Tuple { result.put(FieldData { name: NAME_NUMBER, ty: c.element_of(p, value) ?? TY_ANY, index: true }) }
-    let parts: Vec<TyId> = if c.pool.kind(value) == .Intersection { c.pool.get(value).parts.clone() } else { [value] }
+    let parts: Vec<TyId> = if c.pool.kind(value) == .Intersection { c.pool.parts(value).to_vec() } else { [value] }
     for part in parts {
         let one = c.apparent(p, part)
         if c.pool.kind(one).primitive() || c.pool.kind(one) is .Array | .Tuple | .Function { continue }
         let whole = c.shape(p, one)
-        for i in 0..c.pool.get(whole).fields.len() {
-            let field = c.pool.get(whole).fields[i]
-            if !field.index && (field.name == NAME_CALL || field.name == NAME_NEW) || field.flags.visibility != .Public { continue }
-            field.flags.readonly = false
+        for i in 0..c.pool.fields(whole).len() {
+            let field = c.pool.fields(whole)[i]
+            if !field.index && (field.name == NAME_CALL || field.name == NAME_NEW) || field.flags.visibility() != .Public { continue }
+            field.flags.set(IS_READONLY, false)
             field.owner = 0
             // Only what the literal itself spells out can be one too many.
             field.pos = Position {}
-            if field.flags.optional && !field.index && result.field(field.name) is .Some(before) {
+            if field.flags.has(IS_OPTIONAL) && !field.index && result.field(field.name) is .Some(before) {
                 let given = c.without_undefined(p, field.ty)
                 field.ty = c.pool.either(c.force(p, before.ty), given)
-                field.flags.optional = before.flags.optional
+                field.flags.set(IS_OPTIONAL, before.flags.has(IS_OPTIONAL))
             }
             result.put(field)
         }
@@ -351,7 +351,7 @@ fn Checker.object_literal(mut c: Checker, p: Program, n: Node, wanted: TyId) -> 
             c.spread_into(p, mut result, value)
             continue
         }
-        if field.flags.computed {
+        if field.flags.has(IS_COMPUTED) {
             c.computed_field(p, field, expected, mut result)
             continue
         }
@@ -366,8 +366,8 @@ fn Checker.object_literal(mut c: Checker, p: Program, n: Node, wanted: TyId) -> 
         c.marked_this = TY_ANY
         if !c.wants_literal(p, context, value) { value = c.pool.widen(value) }
         if !c.nulls && context == TY_ANY && c.pool.is_nullish(value) { value = TY_ANY }
-        let flags = Modifiers { readonly: field.flags.getter, quoted: field.flags.quoted }
-        if field.flags.setter && result.field(name) is .Some(getter) { value = getter.ty; flags.readonly = false }
+        let flags = Modifiers {}.with(IS_READONLY, field.flags.has(IS_GETTER)).with(IS_QUOTED, field.flags.has(IS_QUOTED))
+        if field.flags.has(IS_SETTER) && result.field(name) is .Some(getter) { value = getter.ty; flags.set(IS_READONLY, false) }
         for version in mut earlier { version.put(FieldData { name, ty: value, flags, pos: field.pos }) }
         result.put(FieldData { name, ty: value, flags, pos: field.pos })
     }
@@ -390,8 +390,8 @@ priv fn Checker.object_method(mut c: Checker, p: Program, field: Node, context: 
     let whole = c.check_function(p, field, context)
     let sig = c.put_off(p, field, whole, cycles)
     c.receivers.truncate(c.receivers.len() - 1)
-    if field.flags.getter { return if sig == whole { c.force(p, c.pool.result(sig)) } else { c.pool.result(sig) } }
-    if field.flags.setter && !c.pool.get(sig).fields.is_empty() { return c.pool.get(sig).fields[0].ty }
+    if field.flags.has(IS_GETTER) { return if sig == whole { c.force(p, c.pool.result(sig)) } else { c.pool.result(sig) } }
+    if field.flags.has(IS_SETTER) && !c.pool.fields(sig).is_empty() { return c.pool.field_type(sig, 0) }
     sig
 }
 
@@ -399,15 +399,15 @@ priv fn Checker.object_method(mut c: Checker, p: Program, field: Node, context: 
 fn Checker.overwritten(mut c: Checker, p: Program, n: Node, spread: Node, value: TyId) {
     if c.quiet > 0 || !c.nulls || value == TY_ANY || value == TY_UNKNOWN || value == TY_NEVER || c.pool.get(value).open && !(c.pool.kind(value) is .Variable | .Intersection) { return }
     // `rest` of a generic `{ a, ...rest }` keeps the type of the whole.
-    if c.pool.get(value).open && p.value_key(spread.scope_id, spread.children[0].text) is .Some(key) && p.decl(p.bindings.symbol(key).sites[0]).flags.rest { return }
+    if c.pool.get(value).open && p.value_key(spread.scope_id, spread.children[0].text) is .Some(key) && p.decl(p.bindings.symbol(key).sites[0]).flags.has(IS_REST) { return }
     let several = c.pool.kind(value) == .Union
     for field in n.children {
         if field.pos.offset >= spread.pos.offset { return }
-        if !(field.kind is .Field | .Method | .JsxAttribute) || field.flags.computed || field.flags.getter || field.flags.setter || field.text.is_empty() { continue }
+        if !(field.kind is .Field | .Method | .JsxAttribute) || field.flags.has(IS_COMPUTED) || field.flags.has(IS_GETTER) || field.flags.has(IS_SETTER) || field.text.is_empty() { continue }
         let name = c.pool.intern(field.text)
         let always = for i in 0..(if several { c.pool.arity(value) } else { 1 }) {
             let part = c.force(p, if several { c.pool.part(value, i) } else { value })
-            if c.pool.kind(part).primitive() || !(c.find_field(p, part, name) is .Some(found) && !found.flags.optional && !found.index) { break false }
+            if c.pool.kind(part).primitive() || !(c.find_field(p, part, name) is .Some(found) && !found.flags.has(IS_OPTIONAL) && !found.index) { break false }
         } else { true }
         if always { c.error(p, field, 2783, "'${field.text}' is specified more than once, so this usage will be overwritten.") }
     }
@@ -424,10 +424,10 @@ priv fn Checker.shared_members(mut c: Checker, p: Program, t: TyId) -> TyId {
         for i in 0..c.pool.arity(t) {
             if c.find_own(p, c.pool.part(t, i), name) is .Some(field) {
                 c.pool.include(mut merged, field.ty)
-                missing = missing || field.flags.optional
+                missing = missing || field.flags.has(IS_OPTIONAL)
             } else { missing = true }
         }
-        result.put(FieldData { name, ty: c.pool.collapse(move merged), flags: Modifiers { optional: missing } })
+        result.put(FieldData { name, ty: c.pool.collapse(move merged), flags: Modifiers {}.with(IS_OPTIONAL, missing) })
     }
     c.pool.alloc(move result)
 }
@@ -476,7 +476,7 @@ fn Checker.array_literal(mut c: Checker, p: Program, n: Node, expected: TyId) ->
             let value = c.apparent(p, c.contextual(p, item.children[0], if tuple { TY_ANY } else { expected }))
             let element = c.iterated(p, value, false)
             if element.is_none() && value != TY_UNKNOWN { c.not_iterable(p, item.children[0], value) }
-            if tuple { parts.push(if c.pool.kind(value) is .Array | .Tuple { value } else { c.pool.unary(.Array, element ?? TY_ANY) }); flags.push(Modifiers { rest: true }) }
+            if tuple { parts.push(if c.pool.kind(value) is .Array | .Tuple { value } else { c.pool.unary(.Array, element ?? TY_ANY) }); flags.push(Modifiers {}.with(IS_REST, true)) }
             else { c.pool.include(mut members, element ?? TY_ANY) }
             continue
         }
@@ -515,10 +515,10 @@ fn Checker.reduced_union(mut c: Checker, p: Program, move members: TyData) -> Ty
 // Whether a member with a single possible value differs, which is quick to see.
 priv fn Checker.told_apart(mut c: Checker, p: Program, a: TyId, b: TyId) -> bool {
     if c.pool.kind(a) != .Object || c.pool.kind(b) != .Object || c.pool.get(a).lazy || c.pool.get(b).lazy { return false }
-    for i in 0..c.pool.get(a).fields.len() {
-        let mine = c.pool.get(a).fields[i]
+    for i in 0..c.pool.fields(a).len() {
+        let mine = c.pool.fields(a)[i]
         if !c.pool.kind(mine.ty).unit() || mine.index { continue }
-        return c.pool.get(b).field(mine.name) is .Some(theirs) && c.pool.kind(theirs.ty).unit() && !c.pool.same(c.pool.regular(mine.ty), c.pool.regular(theirs.ty))
+        return c.pool.field_named(b, mine.name) is .Some(theirs) && c.pool.kind(theirs.ty).unit() && !c.pool.same(c.pool.regular(mine.ty), c.pool.regular(theirs.ty))
     }
     false
 }
@@ -537,7 +537,7 @@ priv fn Checker.unrelated_classes(mut c: Checker, p: Program, a: TyId, b: TyId) 
 
 priv fn Checker.is_const_parameter(c: Checker, p: Program, own: SymbolRef) -> bool {
     let key = c.origin(own)
-    key.scope_id < p.bindings.scopes.len() && p.decl(p.bindings.symbol(key).sites[0]).flags.constant
+    key.scope_id < p.bindings.scopes.len() && p.decl(p.bindings.symbol(key).sites[0]).flags.has(IS_CONSTANT)
 }
 
 // Whether a literal expected to be `t` keeps everything about itself, as one
@@ -548,7 +548,7 @@ fn Checker.asks_const(mut c: Checker, p: Program, t: TyId, depth: u64) -> bool {
         .Variable => c.pool.get(t).target is .Some(own) && c.is_const_parameter(p, own),
         .Union | .Intersection => for i in 0..c.pool.arity(t) { if c.asks_const(p, c.pool.part(t, i), depth + 1) { break true } } else { false },
         .Indexed => c.asks_const(p, c.pool.part(t, 0), depth + 1),
-        .Tuple => for i in 0..c.pool.arity(t) { if c.pool.get(t).fields[i].flags.rest && c.asks_const(p, c.pool.part(t, i), depth + 1) { break true } } else { false },
+        .Tuple => for i in 0..c.pool.arity(t) { if c.pool.fields(t)[i].flags.has(IS_REST) && c.asks_const(p, c.pool.part(t, i), depth + 1) { break true } } else { false },
         _ => false,
     }
 }
@@ -574,7 +574,7 @@ fn Checker.const_expr(mut c: Checker, p: Program, n: Node, expected: TyId) -> Ty
             if item.kind == .Spread {
                 let value = c.apparent(p, c.const_expr(p, item.children[0], TY_ANY))
                 parts.push(if c.pool.kind(value) is .Array | .Tuple { value } else { c.pool.unary(.Array, c.iterated(p, value, false) ?? TY_ANY) })
-                flags.push(Modifiers { rest: true })
+                flags.push(Modifiers {}.with(IS_REST, true))
             } else { parts.push(c.const_expr(p, item, context)); flags.push(Modifiers {}) }
         }
         return c.tuple(p, parts, flags, !c.asks_mutable(p, expected))
@@ -590,7 +590,7 @@ fn Checker.const_expr(mut c: Checker, p: Program, n: Node, expected: TyId) -> Ty
                 continue
             }
             if field.children.is_empty() { continue }
-            if field.flags.computed {
+            if field.flags.has(IS_COMPUTED) {
                 let made = ty(.Object)
                 c.computed_field(p, field, TY_ANY, mut made)
                 for one in made.fields { result.put(one) }
@@ -599,7 +599,7 @@ fn Checker.const_expr(mut c: Checker, p: Program, n: Node, expected: TyId) -> Ty
             let name = c.pool.intern(field.text)
             let context = c.expected_member(p, expected, name)
             let value = if field.kind == .Method { c.object_method(p, field, context) } else { c.const_expr(p, field.children[field.children.len() - 1], context) }
-            result.put(FieldData { name, flags: Modifiers { readonly: true, quoted: field.flags.quoted }, ty: value, pos: field.pos })
+            result.put(FieldData { name, flags: Modifiers {}.with(IS_READONLY, true).with(IS_QUOTED, field.flags.has(IS_QUOTED)), ty: value, pos: field.pos })
         }
         return c.pool.alloc(move result)
     }
@@ -630,8 +630,8 @@ fn Checker.unary(mut c: Checker, p: Program, n: Node) -> TyId {
                 let base = c.pool.non_nullable(c.expression(p, operand.children[0]))
                 c.quiet = c.quiet - 1
                 if base != TY_ANY && c.find_own(p, base, c.pool.intern(operand.text)) is .Some(field) {
-                    if field.flags.readonly { c.error(p, operand, 2704, "The operand of a 'delete' operator cannot be a read-only property.") }
-                    else if !field.flags.optional && field.ty != TY_ANY && field.ty != TY_UNKNOWN && field.ty != TY_NEVER && !c.pool.has_kind(field.ty, .Undefined) { c.error(p, operand, 2790, "The operand of a 'delete' operator must be optional.") }
+                    if field.flags.has(IS_READONLY) { c.error(p, operand, 2704, "The operand of a 'delete' operator cannot be a read-only property.") }
+                    else if !field.flags.has(IS_OPTIONAL) && field.ty != TY_ANY && field.ty != TY_UNKNOWN && field.ty != TY_NEVER && !c.pool.has_kind(field.ty, .Undefined) { c.error(p, operand, 2790, "The operand of a 'delete' operator must be optional.") }
                 }
             }
             TY_BOOLEAN
@@ -685,10 +685,10 @@ priv fn Checker.setter_type(mut c: Checker, p: Program, receiver: TyId, name: st
 
 priv fn Checker.written_setter(mut c: Checker, p: Program, decl: Node, owner: TyId, name: str, is_static: bool) -> Option<TyId> {
     for member in decl.children {
-        if !member.flags.setter || member.text != name || member.flags.is_static != is_static { continue }
+        if !member.flags.has(IS_SETTER) || member.text != name || member.flags.has(IS_STATIC) != is_static { continue }
         let params = member.child(.Parameters)?
         if params.children.is_empty() || !params.children[0].has(.Annotation) { return .None }
-        let args = c.pool.get(owner).parts.clone()
+        let args = c.pool.parts(owner).to_vec()
         let frame = c.enter_env(owner)
         c.bind_parameters(p, decl, args)
         c.bind_type(THIS_KEY, owner)
@@ -707,7 +707,7 @@ fn Checker.writable(mut c: Checker, p: Program, left: Node) -> TyId {
             let declaration = p.decl(p.bindings.symbol(key).sites[0])
             let symbol = p.bindings.symbol(key)
             let kind = symbol.sites[0].kind
-            if declaration.flags.constant && kind is .Variable | .BindingElement { c.error(p, left, 2588, "Cannot assign to '${left.text}' because it is a constant."); return TY_ANY }
+            if declaration.flags.has(IS_CONSTANT) && kind is .Variable | .BindingElement { c.error(p, left, 2588, "Cannot assign to '${left.text}' because it is a constant."); return TY_ANY }
             let code: u64 = if alias_kind(kind) { 2632 } else if !symbol.value { 2693 } else { match kind { .Function => 2630, .Class => 2629, .Enum => 2628, .Namespace => 2631, _ => 0 } }
             if code == 2693 { return c.identifier(p, left) }
             if code > 0 {
@@ -727,7 +727,7 @@ fn Checker.writable(mut c: Checker, p: Program, left: Node) -> TyId {
                 let index = if c.key_name(key) is .Some(name) {
                     if c.find_own(p, whole, name) is .Some(field) { Option<FieldData>.Some(field) } else { c.index_for(p, whole, name) }
                 } else { c.index_of(p, whole, if c.pool.base(key) == .Number { NAME_NUMBER } else { NAME_STRING }) }
-                if index is .Some(field) && field.flags.readonly && field.ty != TY_ANY {
+                if index is .Some(field) && field.flags.has(IS_READONLY) && field.ty != TY_ANY {
                     if field.index { c.error(p, left, 2542, "Index signature in type '${c.show(receiver)}' only permits reading.") }
                     else { c.error(p, left.children[1], 2540, "Cannot assign to '${c.pool.text(field.name)}' because it is a read-only property.") }
                     return TY_ANY
@@ -736,12 +736,12 @@ fn Checker.writable(mut c: Checker, p: Program, left: Node) -> TyId {
             }
             let name = c.pool.intern(left.text)
             if c.find_field(p, receiver, name) is .Some(prop) {
-                if prop.flags.readonly && !(c.in_constructor && left.children[0].kind == .This && !prop.flags.getter) {
+                if prop.flags.has(IS_READONLY) && !(c.in_constructor && left.children[0].kind == .This && !prop.flags.has(IS_GETTER)) {
                     c.error(p, left, 2540, "Cannot assign to '${left.text}' because it is a read-only property.")
                     return TY_ANY
                 }
-                if prop.flags.getter && c.setter_type(p, receiver, left.text) is .Some(wanted) { return wanted }
-                return if prop.flags.optional && c.nulls { c.pool.either(prop.ty, TY_UNDEFINED) } else { prop.ty }
+                if prop.flags.has(IS_GETTER) && c.setter_type(p, receiver, left.text) is .Some(wanted) { return wanted }
+                return if prop.flags.has(IS_OPTIONAL) && c.nulls { c.pool.either(prop.ty, TY_UNDEFINED) } else { prop.ty }
             }
             c.unnarrowed(p, left)
         },
@@ -912,7 +912,7 @@ priv fn Checker.operator_error(mut c: Checker, p: Program, n: Node, a: TyId, b: 
 }
 
 fn chain_optional(n: Node) -> bool {
-    if n.kind is .Member | .Element | .Call { return n.flags.optional || chain_optional(n.children[0]) }
+    if n.kind is .Member | .Element | .Call { return n.flags.has(IS_OPTIONAL) || chain_optional(n.children[0]) }
     n.kind == .NonNull && chain_optional(n.children[0])
 }
 

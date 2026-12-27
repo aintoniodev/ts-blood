@@ -95,7 +95,7 @@ test "parallel loading matches --singleThreaded in file order, nodes and diagnos
             assert parallel.bindings.symbol_count == serial.bindings.symbol_count
             assert stats.lines == serial_stats.lines
             assert errors.len() == serial_errors.len()
-            for i in 0..errors.len() { assert errors[i].format() == serial_errors[i].format() }
+            for i in 0..errors.len() { assert errors[i].format() == serial_errors[i].format() && errors[i].pos.offset == serial_errors[i].pos.offset }
         }
     }
 }

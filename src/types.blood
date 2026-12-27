@@ -17,7 +17,7 @@ pub enum TypeKind {
 @derive(Copy, Eq)
 struct Substitution { key: SymbolRef, value: TyId }
 
-// One node of the type graph; edges are handles into the TyPool. Meaning by kind:
+// A node of the type graph as it is built, before a TyPool stores it; edges are handles into the TyPool. Meaning by kind:
 //   Object      a reference (target, parts = type arguments), syntax still to be
 //               read (node, env), or a plain list of fields.
 //   Function    fields = parameters, parts[0] = result, parts[1..] = its own type
@@ -38,7 +38,7 @@ pub struct TyData {
     target: Option<SymbolRef> = .None,
     // The scope opened by the syntax a lazy type is read from, and what the type
     // parameters mentioned there stand for. On a union, env has alias arguments.
-    node: u64 = 0,
+    node: u32 = 0,
     env: Vec<Substitution> = [],
     lazy: bool = false,
     readonly: bool = false,
@@ -54,6 +54,33 @@ pub struct TyData {
     shape: u64 = 0,            // hash of what `same` compares; set by alloc
 }
 
+// A range of one of the lists of a TyPool.
+@derive(Copy)
+struct Range { start: u32, len: u32 }
+
+// A stored TyData, whose lists are ranges of the lists all types share. There
+// can be millions of them, so nothing in it has storage of its own.
+@derive(Copy)
+struct Ty {
+    kind: TypeKind,
+    name: Name,
+    target: Option<SymbolRef>,
+    node: u32,
+    parts: Range,
+    fields: Range,
+    env: Range,
+    lazy: bool,
+    readonly: bool,
+    fresh: bool,
+    literal: bool,
+    bivariant: bool,
+    is_abstract: bool,
+    generic: bool,
+    open: bool,
+    units: bool,
+    shape: u64,
+}
+
 @derive(Copy, Eq)
 pub struct FieldData {
     name: Name,
@@ -65,19 +92,25 @@ pub struct FieldData {
 }
 
 fn owner_id(target: Option<SymbolRef>) -> u64 {
-    if target is .Some(key) { ((key.scope_id + 1) << 32) | key.index } else { 0 }
+    if target is .Some(key) { ((key.scope_id.to_u64() + 1) << 32) | key.index.to_u64() } else { 0 }
 }
 
 fn ty(kind: TypeKind) -> TyData { TyData { kind } }
 
-fn TyData.field(t: TyData, name: Name) -> Option<FieldData> {
-    for f in t.fields { if f.name == name && !f.index { return .Some(f) } }
+priv fn named(fields: [FieldData], name: Name) -> Option<FieldData> {
+    for f in fields { if f.name == name && !f.index { return .Some(f) } }
     .None
 }
 
-fn TyData.index_type(t: TyData, numeric: bool) -> Option<FieldData> {
+fn TyData.field(t: TyData, name: Name) -> Option<FieldData> { named(t.fields, name) }
+fn TyPool.field_named(pool: TyPool, t: TyId, name: Name) -> Option<FieldData> { named(pool.fields(t), name) }
+
+fn TyData.index_type(t: TyData, numeric: bool) -> Option<FieldData> { index_in(t.fields, numeric) }
+fn TyPool.index_type(pool: TyPool, t: TyId, numeric: bool) -> Option<FieldData> { index_in(pool.fields(t), numeric) }
+
+priv fn index_in(fields: [FieldData], numeric: bool) -> Option<FieldData> {
     let general: Option<FieldData> = .None
-    for f in t.fields {
+    for f in fields {
         if !f.index { continue }
         if numeric && f.name == NAME_NUMBER { return .Some(f) }
         if f.name == NAME_STRING { general = .Some(f) }
@@ -97,21 +130,27 @@ fn TyData.put(mut t: TyData, field: FieldData) {
 
 fn TyData.with_field(mut t: TyData, name: Name, value: TyId) { t.put(FieldData { name, ty: value }) }
 
-fn TyData.identical(t: TyData, other: TyData) -> bool {
-    t.shape == other.shape && t.kind == other.kind && t.name == other.name && t.target == other.target && t.node == other.node &&
-        t.lazy == other.lazy && t.readonly == other.readonly && t.fresh == other.fresh && t.literal == other.literal && t.bivariant == other.bivariant &&
-        t.is_abstract == other.is_abstract && t.parts == other.parts && t.fields == other.fields && t.env == other.env
+fn TyPool.identical(pool: TyPool, t: TyId, data: TyData) -> bool {
+    let known = pool.get(t)
+    known.shape == data.shape && known.kind == data.kind && known.name == data.name && known.target == data.target && known.node == data.node &&
+        known.lazy == data.lazy && known.readonly == data.readonly && known.fresh == data.fresh && known.literal == data.literal &&
+        known.bivariant == data.bivariant && known.is_abstract == data.is_abstract &&
+        pool.parts(t) == data.parts.view_of() && pool.fields(t) == data.fields.view_of() && pool.env(t) == data.env.view_of()
 }
 
-fn TyData.min_args(t: TyData) -> u64 {
+fn TyPool.min_args(pool: TyPool, t: TyId) -> u64 {
     let required = 0u64
-    for i in 0..t.fields.len() {
-        if !t.fields[i].flags.optional && !t.fields[i].flags.rest { required = i + 1 }
+    let fields = pool.fields(t)
+    for i in 0..fields.len() {
+        if !fields[i].flags.has(IS_OPTIONAL) && !fields[i].flags.has(IS_REST) { required = i + 1 }
     }
     required
 }
 
-fn TyData.variadic(t: TyData) -> bool { !t.fields.is_empty() && t.fields[t.fields.len() - 1].flags.rest }
+fn TyPool.variadic(pool: TyPool, t: TyId) -> bool {
+    let fields = pool.fields(t)
+    fields.len() > 0 && fields[fields.len() - 1].flags.has(IS_REST)
+}
 
 fn TypeKind.is_literal(k: TypeKind) -> bool {
     k is .StringLiteral | .NumberLiteral | .BooleanLiteral | .BigIntLiteral
@@ -145,7 +184,7 @@ fn TyPool.base(pool: TyPool, t: TyId) -> TypeKind {
         .Enum => if pool.arity(t) > 0 { pool.base(pool.part(t, 0)) } else { .Number },
         .Union => {
             let first = pool.base(pool.part(t, 0))
-            for part in pool.get(t).parts { if pool.base(part) != first { return .Union } }
+            for part in pool.parts(t) { if pool.base(part) != first { return .Union } }
             first
         },
         _ => kind,
@@ -165,7 +204,7 @@ fn TyPool.widen(mut pool: TyPool, t: TyId) -> TyId {
     if kind == .Enum && pool.get(t).fresh { return pool.part(t, 1) }
     if kind == .UniqueSymbol { return TY_SYMBOL }
     if kind != .Union { return t }
-    let plain = for part in pool.get(t).parts { if pool.kind(part) == .UniqueSymbol || pool.get(part).fresh && !(pool.kind(part) == .Object) { break false } } else { true }
+    let plain = for part in pool.parts(t) { if pool.kind(part) == .UniqueSymbol || pool.get(part).fresh && !(pool.kind(part) == .Object) { break false } } else { true }
     if plain { return t }
     let result = ty(.Union)
     let last = TY_NEVER
@@ -195,7 +234,7 @@ fn TyPool.generalize(mut pool: TyPool, t: TyId) -> TyId {
 fn TyPool.has_kind(pool: TyPool, t: TyId, kind: TypeKind) -> bool {
     if pool.kind(t) == kind { return true }
     if pool.kind(t) == .Union {
-        for part in pool.get(t).parts { if pool.kind(part) == kind { return true } }
+        for part in pool.parts(t) { if pool.kind(part) == kind { return true } }
     }
     false
 }
@@ -205,7 +244,7 @@ fn TyPool.non_nullable(mut pool: TyPool, t: TyId) -> TyId {
     if pool.kind(t) == .Unknown { return TY_EMPTY }
     if pool.get(t).open && pool.kind(t) is .Variable | .Indexed | .Conditional { return pool.intersect(t, TY_EMPTY) }
     if pool.kind(t) != .Union { return t }
-    let changed = for part in pool.get(t).parts { if pool.is_nullish(part) || pool.get(part).open { break true } } else { false }
+    let changed = for part in pool.parts(t) { if pool.is_nullish(part) || pool.get(part).open { break true } } else { false }
     if !changed { return t }
     let result = ty(.Union)
     for i in 0..pool.arity(t) {
@@ -222,18 +261,18 @@ fn TyPool.same(pool: TyPool, x: TyId, y: TyId) -> bool {
     if t.shape != other.shape || t.kind != other.kind || t.name != other.name || t.readonly != other.readonly { return false }
     // A fresh enum member also carries its enum; the name and target decide.
     if t.kind == .Enum { return t.target == other.target }
-    if t.parts.len() != other.parts.len() || t.fields.len() != other.fields.len() || t.target != other.target { return false }
-    if t.node != other.node || t.lazy != other.lazy || t.env.len() != other.env.len() { return false }
-    for i in 0..t.parts.len() {
-        if !pool.same(t.parts[i], other.parts[i]) { return false }
+    if pool.parts(x).len() != pool.parts(y).len() || pool.fields(x).len() != pool.fields(y).len() || t.target != other.target { return false }
+    if t.node != other.node || t.lazy != other.lazy || pool.env(x).len() != pool.env(y).len() { return false }
+    for i in 0..pool.parts(x).len() {
+        if !pool.same(pool.parts(x)[i], pool.parts(y)[i]) { return false }
     }
-    for i in 0..t.env.len() {
-        if t.env[i].key != other.env[i].key || !pool.same(t.env[i].value, other.env[i].value) { return false }
+    for i in 0..pool.env(x).len() {
+        if pool.env(x)[i].key != pool.env(y)[i].key || !pool.same(pool.env(x)[i].value, pool.env(y)[i].value) { return false }
     }
-    for i in 0..t.fields.len() {
-        let a = t.fields[i]
-        let b = other.fields[i]
-        if a.name != b.name || a.flags.optional != b.flags.optional || a.flags.readonly != b.flags.readonly ||
+    for i in 0..pool.fields(x).len() {
+        let a = pool.fields(x)[i]
+        let b = pool.fields(y)[i]
+        if a.name != b.name || a.flags.has(IS_OPTIONAL) != b.flags.has(IS_OPTIONAL) || a.flags.has(IS_READONLY) != b.flags.has(IS_READONLY) ||
             !pool.same(a.ty, b.ty) { return false }
     }
     true
@@ -246,9 +285,9 @@ fn TyPool.include(pool: TyPool, mut result: TyData, member: TyId) {
     if result.kind != .Union || kind == .Never { return }
     if kind == .Union {
         // The members of a union are already distinct.
-        if result.parts.is_empty() { result.parts = pool.get(member).parts.clone(); return }
-        if result.parts == pool.get(member).parts { return }
-        for item in pool.get(member).parts { pool.include(mut result, item) }
+        if result.parts.is_empty() { result.parts = pool.parts(member).to_vec(); return }
+        if result.parts == pool.parts(member) { return }
+        for item in pool.parts(member) { pool.include(mut result, item) }
         return
     }
     if kind == .Any {
@@ -310,7 +349,7 @@ fn TyPool.intersect(mut pool: TyPool, a: TyId, b: TyId) -> TyId {
         // Two unions of single values share the values in both.
         if left == .Union && right == .Union && pool.get(a).units && pool.get(b).units {
             let shared = ty(.Union)
-            for part in pool.get(a).parts { if pool.contains(b, part) { shared.parts.push(part) } }
+            for part in pool.parts(a) { if pool.contains(b, part) { shared.parts.push(part) } }
             return pool.collapse(move shared)
         }
         let result = ty(.Union)
@@ -334,7 +373,7 @@ fn TyPool.intersect(mut pool: TyPool, a: TyId, b: TyId) -> TyId {
 
 // Members of a large cross product are distinct by construction.
 fn TyPool.append_distinct(pool: TyPool, mut result: TyData, member: TyId) {
-    if pool.kind(member) == .Union { for part in pool.get(member).parts { result.parts.push(part) } }
+    if pool.kind(member) == .Union { for part in pool.parts(member) { result.parts.push(part) } }
     else { result.parts.push(member) }
 }
 
@@ -382,9 +421,9 @@ priv fn TyPool.meet(pool: TyPool, mut result: TyData, member: TyId) -> bool {
 // Whether a union lists a member with this exact value.
 fn TyPool.contains(pool: TyPool, union_type: TyId, member: TyId) -> bool {
     if pool.kind(union_type) != .Union { return false }
-    for part in pool.get(union_type).parts { if part == member { return true } }
+    for part in pool.parts(union_type) { if part == member { return true } }
     if !pool.get(member).fresh { return false }
-    for part in pool.get(union_type).parts { if pool.same(part, member) { return true } }
+    for part in pool.parts(union_type) { if pool.same(part, member) { return true } }
     false
 }
 
@@ -461,7 +500,7 @@ fn TyPool.settled(mut pool: TyPool, t: TyId) -> TyId {
     let kind = pool.kind(t)
     if (kind.is_literal() || kind is .Object | .Enum) && pool.get(t).fresh { return pool.regular(t) }
     if kind != .Union { return t }
-    let plain = for part in pool.get(t).parts { if pool.get(part).fresh { break false } } else { true }
+    let plain = for part in pool.parts(t) { if pool.get(part).fresh { break false } } else { true }
     if plain { return t }
     let result = ty(.Union)
     for i in 0..pool.arity(t) {
@@ -489,15 +528,15 @@ priv fn TyPool.show_signature(pool: TyPool, id: TyId, depth: u64) -> str {
     let t = pool.get(id)
     if t.lazy { return "(...) => ..." }
     let fields = ""
-    for i in 0..t.fields.len() {
-        let f = t.fields[i]
+    for i in 0..pool.fields(id).len() {
+        let f = pool.fields(id)[i]
         if i > 0 { fields.push(", ") }
         if fields.len() > 160 { fields.push("..."); break }
-        let rest = if f.flags.rest { "..." } else { "" }
-        let optional = if f.flags.optional { "?" } else { "" }
+        let rest = if f.flags.has(IS_REST) { "..." } else { "" }
+        let optional = if f.flags.has(IS_OPTIONAL) { "?" } else { "" }
         fields.push("$rest${pool.text(f.name)}$optional: ${pool.show_type(f.ty, depth)}")
     }
-    let slots = if t.parts.len() > 1 { "<${pool.list_types(t.parts[1..t.parts.len()], ", ", depth)}>" } else { "" }
+    let slots = if pool.parts(id).len() > 1 { "<${pool.list_types(pool.parts(id)[1..pool.parts(id).len()], ", ", depth)}>" } else { "" }
     let prefix = if t.kind == .Construct { "new " } else { "" }
     "$prefix$slots($fields) => ${pool.show_type(pool.result(id), depth)}"
 }
@@ -509,10 +548,10 @@ priv fn TyPool.show_type(pool: TyPool, id: TyId, level: u64) -> str {
     if depth > SHOWN_DEPTH && !(t.kind.primitive()) { return "..." }
     if t.name != NO_NAME && t.kind != .Template && t.kind != .Casing && t.kind != .Predicate {
         let name = pool.text(t.name).to_owned()
-        if t.kind is .Object | .Deferred && !t.parts.is_empty() { return "$name<${pool.list_types(t.parts, ", ", depth)}>" }
-        if t.kind == .Union && !t.env.is_empty() {
+        if t.kind is .Object | .Deferred && !pool.parts(id).is_empty() { return "$name<${pool.list_types(pool.parts(id), ", ", depth)}>" }
+        if t.kind == .Union && !pool.env(id).is_empty() {
             let args: Vec<TyId> = []
-            for item in t.env { args.push(item.value) }
+            for item in pool.env(id) { args.push(item.value) }
             return "$name<${pool.list_types(args, ", ", depth)}>"
         }
         return move name
@@ -524,40 +563,40 @@ priv fn TyPool.show_type(pool: TyPool, id: TyId, level: u64) -> str {
         .NumberLiteral | .BigIntLiteral | .BooleanLiteral | .Variable | .Deferred | .Module | .Enum | .Class |
         .Initializer | .MappedValue | .ValueOf | .List | .Mapping => "...",
         .Conditional => "...",
-        .KeyOf => "keyof ${pool.show_type(t.parts[0], depth)}",
-        .Indexed => "${pool.show_type(t.parts[0], depth)}[${pool.show_type(t.parts[1], depth)}]",
-        .Casing => "${pool.text(t.name)}<${pool.show_type(t.parts[0], depth)}>",
-        .Predicate => "${pool.text(t.name)} is ${pool.show_type(t.parts[0], depth)}",
+        .KeyOf => "keyof ${pool.show_type(pool.parts(id)[0], depth)}",
+        .Indexed => "${pool.show_type(pool.parts(id)[0], depth)}[${pool.show_type(pool.parts(id)[1], depth)}]",
+        .Casing => "${pool.text(t.name)}<${pool.show_type(pool.parts(id)[0], depth)}>",
+        .Predicate => "${pool.text(t.name)} is ${pool.show_type(pool.parts(id)[0], depth)}",
         .Template => {
             let text = "`"
-            for f in t.fields { text.push("${pool.text(f.name)}$${${pool.show_type(f.ty, depth)}}") }
+            for f in pool.fields(id) { text.push("${pool.text(f.name)}$${${pool.show_type(f.ty, depth)}}") }
             "$text${pool.text(t.name)}`"
         },
-        .Union => pool.list_types(t.parts, " | ", depth),
-        .Intersection => pool.list_types(t.parts, " & ", depth),
+        .Union => pool.list_types(pool.parts(id), " | ", depth),
+        .Intersection => pool.list_types(pool.parts(id), " & ", depth),
         .Array => {
             let prefix = if t.readonly { "readonly " } else { "" }
             let elem = pool.result(id)
             if pool.kind(elem) is .Union | .Intersection | .Function && pool.get(elem).name == NO_NAME { "${prefix}(${pool.show_type(elem, depth)})[]" }
             else { "${prefix}${pool.show_type(elem, depth)}[]" }
         },
-        .Tuple => "${if t.readonly { "readonly " } else { "" }}[${pool.list_types(t.parts, ", ", depth)}]",
+        .Tuple => "${if t.readonly { "readonly " } else { "" }}[${pool.list_types(pool.parts(id), ", ", depth)}]",
         .Function | .Construct => pool.show_signature(id, depth),
         .Overloads => {
             let parts: Vec<str> = []
-            for part in t.parts { parts.push("${pool.show_signature(part, depth)};") }
+            for part in pool.parts(id) { parts.push("${pool.show_signature(part, depth)};") }
             "{ ${std.text.join(parts, " ")} }"
         },
         .Object => {
             if t.lazy { return "{ ... }" }
-            if t.fields.is_empty() { return "{}" }
+            if pool.fields(id).is_empty() { return "{}" }
             let fields = "{ "
-            for f in t.fields {
+            for f in pool.fields(id) {
                 if fields.len() > 160 { fields.push("... "); break }
                 let name = pool.text(f.name)
                 let key = if f.index { "[key: $name]" } else { name.to_owned() }
-                let ro = if f.flags.readonly { "readonly " } else { "" }
-                let optional = if f.flags.optional { "?" } else { "" }
+                let ro = if f.flags.has(IS_READONLY) { "readonly " } else { "" }
+                let optional = if f.flags.has(IS_OPTIONAL) { "?" } else { "" }
                 fields.push("$ro$key$optional: ${pool.show_type(f.ty, depth)}; ")
             }
             "$fields}"

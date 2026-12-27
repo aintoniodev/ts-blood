@@ -26,7 +26,7 @@ fn Parser.name_at(p: Parser, i: u64) -> bool {
 
 // Whether a line break separates token `i` from the one before it.
 fn Parser.break_before(p: Parser, i: u64) -> bool {
-    if i == 0 || i >= p.tokens.len() || p.tokens[i - 1].pos.line == p.tokens[i].pos.line { return false }
+    if i == 0 || i >= p.tokens.len() || p.tokens[i - 1].line == p.tokens[i].line { return false }
     let end = p.tokens[i - 1].end
     if !(p.tokens[i - 1].kind is .Template | .TemplateTail | .String | .JsxText) { return true }
     // A multi-line literal starts on an earlier line than it ends.

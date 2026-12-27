@@ -243,19 +243,19 @@ fn Checker.check_signature(mut c: Checker, p: Program, n: Node) {
         for param in params.children {
             if param.child(.Annotation) is .Some(written) {
                 c.check_type(p, written)
-                if param.flags.rest {
+                if param.flags.has(IS_REST) {
                     let whole = c.apparent(p, c.with_implied(p, c.type_of(p, written)))
                     let part = for i in 0..(if c.pool.kind(whole) == .Intersection { c.pool.arity(whole) } else { 0 }) { if c.pool.kind(c.apparent(p, c.pool.part(whole, i))) is .Array | .Tuple { break true } } else { false }
                     if !part && !(c.pool.kind(whole) is .Array | .Tuple | .Any | .Union) { c.error(p, param, 2370, "A rest parameter must be of an array type.") }
                 }
             } else if bodiless && c.implicit && !param.has(.Initializer) && param.text != "this" {
-                let code = if param.flags.rest { 7019u64 } else { 7006u64 }
+                let code = if param.flags.has(IS_REST) { 7019u64 } else { 7006u64 }
                 if !param.text.is_empty() { c.error(p, param, code, if code == 7019 { "Rest parameter '${param.text}' implicitly has an 'any[]' type." } else { "Parameter '${param.text}' implicitly has an 'any' type." }) }
             }
         }
     }
-    if n.child(.Annotation) is .Some(written) { c.check_type(p, written); if n.flags.is_async && !n.flags.generator { c.check_async_result(p, n, written) } }
-    else if bodiless && c.implicit && !n.flags.setter && n.kind != .Constructor && !(n.kind is .FunctionType | .ConstructorType) {
+    if n.child(.Annotation) is .Some(written) { c.check_type(p, written); if n.flags.has(IS_ASYNC) && !n.flags.has(IS_GENERATOR) { c.check_async_result(p, n, written) } }
+    else if bodiless && c.implicit && !n.flags.has(IS_SETTER) && n.kind != .Constructor && !(n.kind is .FunctionType | .ConstructorType) {
         if n.text.is_empty() { c.error(p, n, 7020, "Call signature, which lacks return-type annotation, implicitly has an 'any' return type.") }
         else { c.error(p, n, 7010, "'${n.text}', which lacks return-type annotation, implicitly has an 'any' return type.") }
     }
@@ -282,7 +282,7 @@ fn Checker.check_member(mut c: Checker, p: Program, member: Node) {
 
 // `[key]: T` needs a key that is one name, unless `dynamic` is 0.
 fn Checker.check_key(mut c: Checker, p: Program, member: Node, dynamic: u64) {
-    if !member.flags.computed || !(member.kind is .Property | .Method | .Field) || member.children.is_empty() { return }
+    if !member.flags.has(IS_COMPUTED) || !(member.kind is .Property | .Method | .Field) || member.children.is_empty() { return }
     let written = member.children[0]
     let named = entity_name(written)
     // In a type the name is only looked at, as in `typeof name`.
@@ -309,16 +309,16 @@ fn Checker.check_key(mut c: Checker, p: Program, member: Node, dynamic: u64) {
 fn Checker.check_index_members(mut c: Checker, p: Program, n: Node, whole: TyId, is_static: bool) {
     if c.quiet > 0 || whole == TY_ANY { return }
     let shape = c.shape(p, c.apparent(p, whole))
-    let fields = c.pool.get(shape).fields.clone()
+    let fields = c.pool.fields(shape).to_vec()
     let indexed = false
     for field in fields { indexed = indexed || field.index }
     if !indexed { return }
     let local = false
-    for item in n.children { if item.kind == .IndexSignature && item.flags.is_static == is_static { local = true } }
-    if local && c.pool.get(shape).index_type(true) is .Some(by_number) && c.pool.get(shape).index_type(false) is .Some(by_string) &&
+    for item in n.children { if item.kind == .IndexSignature && item.flags.has(IS_STATIC) == is_static { local = true } }
+    if local && c.pool.index_type(shape, true) is .Some(by_number) && c.pool.index_type(shape, false) is .Some(by_string) &&
         !c.assignable(p, by_number.ty, by_string.ty) && !c.overflowed() {
         for item in n.children {
-            if item.kind != .IndexSignature || item.flags.is_static != is_static { continue }
+            if item.kind != .IndexSignature || item.flags.has(IS_STATIC) != is_static { continue }
             if c.annotation(p, item) == by_number.ty { c.error(p, item, 2413, "'number' index type '${c.show(by_number.ty)}' is not assignable to 'string' index type '${c.show(by_string.ty)}'."); break }
         }
     }
@@ -327,9 +327,9 @@ fn Checker.check_index_members(mut c: Checker, p: Program, n: Node, whole: TyId,
         if field.index || field.name == NAME_CALL || field.name == NAME_NEW || field.name == NAME_PROTOTYPE || name.starts_with("#") { continue }
         let .Some(limit) = c.index_for(p, shape, field.name) else { continue }
         let at: Option<u64> = .None
-        for i in 0..n.children.len() { if n.children[i].text == name && n.children[i].flags.is_static == is_static && n.children[i].kind is .Property | .Method { at = .Some(i); break } }
+        for i in 0..n.children.len() { if n.children[i].text == name && n.children[i].flags.has(IS_STATIC) == is_static && n.children[i].kind is .Property | .Method { at = .Some(i); break } }
         if at.is_none() && !local && (n.kind != .Interface || c.inherits_pair(p, n, field.name)) { continue }
-        let value = if field.flags.optional && c.nulls { c.pool.either(field.ty, TY_UNDEFINED) } else { field.ty }
+        let value = if field.flags.has(IS_OPTIONAL) && c.nulls { c.pool.either(field.ty, TY_UNDEFINED) } else { field.ty }
         if c.assignable(p, value, limit.ty) || c.overflowed() { continue }
         c.error(p, if at is .Some(i) { n.children[i] } else { n }, 2411, "Property '$name' of type '${c.show(value)}' is not assignable to '${if limit.name == NAME_NUMBER { "number" } else if limit.name == NAME_SYMBOL { "symbol" } else { "string" }}' index type '${c.show(limit.ty)}'.")
     }
@@ -355,8 +355,8 @@ fn Checker.check_overload(mut c: Checker, p: Program, overload: Node, body: Node
     let actual = c.plain_result(p, given)
     let fits = result == TY_VOID || c.assignable(p, result, actual) || c.assignable(p, actual, result)
     if fits {
-        let target = c.pool.get(wanted).to_owned()
-        let source = c.pool.get(given).to_owned()
+        let target = c.pool.thaw(wanted)
+        let source = c.pool.thaw(given)
         target.parts = [TY_ANY]
         source.parts = [TY_ANY]
         target.bivariant = true
@@ -380,5 +380,5 @@ priv fn Checker.loose_signature(mut c: Checker, p: Program, n: Node) -> TyId {
 
 // Everything in an interface or object type that lacks a type is `any`.
 fn Checker.check_untyped(mut c: Checker, p: Program, member: Node) {
-    if c.implicit && member.kind == .Property && !member.has(.Annotation) && !member.flags.computed { c.error(p, member, 7008, "Member '${member.text}' implicitly has an 'any' type.") }
+    if c.implicit && member.kind == .Property && !member.has(.Annotation) && !member.flags.has(IS_COMPUTED) { c.error(p, member, 7008, "Member '${member.text}' implicitly has an 'any' type.") }
 }

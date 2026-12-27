@@ -8,12 +8,12 @@ namespace tsblood
 struct InstanceKey { symbol: SymbolRef, args: TyId }
 
 // Stands for `this` where a type parameter's own symbol would be.
-const FRESH_SCOPE: u64 = 1099511627776
+const FRESH_SCOPE: u32 = 2147483648
 
 @derive(Copy)
 struct FreshSlot { slot: TyId, mapping: TyId }
 
-const THIS_KEY: SymbolRef = SymbolRef { scope_id: 4294967294, index: 0 }
+const THIS_KEY: SymbolRef = SymbolRef { scope_id: 2147483646, index: 0 }
 
 @derive(Copy)
 struct EnvFrame { len: u64, barrier: u64 }
@@ -22,21 +22,22 @@ struct EnvFrame { len: u64, barrier: u64 }
 struct Span { start: u64, len: u64 }
 
 // The scope a node opens, which its children carry.
-fn inner_scope(n: Node) -> u64 {
+fn inner_scope(n: Node) -> u32 {
     // The checked type of a conditional is outside the scope of its `infer`s.
     let at = if n.kind == .ConditionalType { 1u64 } else { 0u64 }
     if n.children.len() <= at { 0 } else { n.children[at].scope_id }
 }
 
-fn Program.node_at(p: Program, scope: u64) -> view Node from { p } {
-    follow_site(p.files[p.bindings.scopes[scope].file].tree, p.bindings.scopes[scope].trail, 0)
+fn Program.node_at(p: Program, scope: u32) -> view Node from { p } {
+    let s = p.bindings.scopes[scope]
+    follow_site(p.files[s.file].tree, p.bindings.path(s.file, s.trail), 0)
 }
 
 fn Bindings.type_parameter(b: Bindings, key: SymbolRef) -> bool {
     key != THIS_KEY && b.symbol(key).sites[0].kind == .TypeParameter
 }
 
-fn Bindings.inside(b: Bindings, scope: u64, root: u64) -> bool {
+fn Bindings.inside(b: Bindings, scope: u32, root: u32) -> bool {
     let id = scope
     while id != 0 {
         if id == root { return true }
@@ -55,7 +56,7 @@ fn Bindings.module_level(b: Bindings, key: SymbolRef) -> bool {
 }
 
 // The symbol a TypeParameter, MappedType or Infer node declares.
-fn Bindings.parameter_key(b: Bindings, scope: u64, name: str) -> SymbolRef { b.own(scope, name) ?? THIS_KEY }
+fn Bindings.parameter_key(b: Bindings, scope: u32, name: str) -> SymbolRef { b.own(scope, name) ?? THIS_KEY }
 
 fn Checker.bind_type(mut c: Checker, key: SymbolRef, value: TyId) { c.env.push(Substitution { key, value }) }
 
@@ -77,7 +78,7 @@ fn Checker.open_env(mut c: Checker) -> EnvFrame {
 
 fn Checker.enter_env(mut c: Checker, t: TyId) -> EnvFrame {
     let frame = c.open_env()
-    for i in 0..c.pool.get(t).env.len() { c.env.push(c.pool.get(t).env[i]) }
+    for i in 0..c.pool.env(t).len() { c.env.push(c.pool.env(t)[i]) }
     frame
 }
 
@@ -98,19 +99,19 @@ priv fn Checker.add_free(mut c: Checker, key: SymbolRef, first: u64) {
 
 // Every type parameter in scope around `root`, for syntax that may depend on
 // one without naming it.
-priv fn Checker.add_enclosing(mut c: Checker, p: Program, root: u64, first: u64) {
+priv fn Checker.add_enclosing(mut c: Checker, p: Program, root: u32, first: u64) {
     let id = p.bindings.scopes[root].parent
     while id != 0 {
         if p.bindings.scopes[id].kind is .Class | .Interface { c.add_free(THIS_KEY, first) }
         for i in 0..p.bindings.scopes[id].symbols.len() {
-            let key = SymbolRef { scope_id: id, index: i }
+            let key = symbol_at(id, i)
             if p.bindings.type_parameter(key) { c.add_free(key, first) }
         }
         id = p.bindings.scopes[id].parent
     }
 }
 
-priv fn Checker.find_free(mut c: Checker, p: Program, n: Node, root: u64, first: u64) {
+priv fn Checker.find_free(mut c: Checker, p: Program, n: Node, root: u32, first: u64) {
     if n.kind is .Reference | .Heritage | .Implements {
         if n.text == "this" { c.add_free(THIS_KEY, first) }
         else if primitive(n.text).is_none() && !n.text.contains(".") && p.bindings.lookup(n.scope_id, n.text) is .Some(key) &&
@@ -125,7 +126,7 @@ priv fn Checker.find_free(mut c: Checker, p: Program, n: Node, root: u64, first:
 }
 
 // What the outer type parameters mentioned by `scope`'s syntax stand for now.
-fn Checker.capture(mut c: Checker, p: Program, scope: u64) -> Vec<Substitution> {
+fn Checker.capture(mut c: Checker, p: Program, scope: u32) -> Vec<Substitution> {
     let span = c.free_spans.lookup(scope) ?? c.free_span(p, scope)
     let out: Vec<Substitution> = Vec.with_capacity(span.len)
     for i in span.start..span.start + span.len {
@@ -138,7 +139,7 @@ fn Checker.capture(mut c: Checker, p: Program, scope: u64) -> Vec<Substitution> 
     move out
 }
 
-priv fn Checker.free_span(mut c: Checker, p: Program, scope: u64) -> Span {
+priv fn Checker.free_span(mut c: Checker, p: Program, scope: u32) -> Span {
     let start = c.free_keys.len()
     c.find_free(p, p.node_at(scope), scope, start)
     let span = Span { start, len: c.free_keys.len() - start }
@@ -151,16 +152,16 @@ fn Checker.mapping(mut c: Checker, env: Vec<Substitution>) -> TyId {
 }
 
 fn Checker.mapped_to(c: Checker, key: SymbolRef, mapping: TyId) -> Option<TyId> {
-    for item in c.pool.get(mapping).env { if item.key == key { return .Some(item.value) } }
+    for item in c.pool.env(mapping) { if item.key == key { return .Some(item.value) } }
     .None
 }
 
 // `t` with the type parameters in `mapping` replaced.
 fn Checker.substitute(mut c: Checker, p: Program, t: TyId, mapping: TyId) -> TyId {
-    if !c.pool.get(t).generic || c.pool.get(mapping).env.is_empty() { return t }
+    if !c.pool.get(t).generic || c.pool.env(mapping).is_empty() { return t }
     if c.pool.kind(t) == .Variable {
         if c.pool.get(t).target is .Some(key) && c.mapped_to(key, mapping) is .Some(value) { return value }
-        if c.pool.get(t).env.is_empty() { return t }
+        if c.pool.env(t).is_empty() { return t }
     }
     let pair = TypePair { left: t, right: mapping }
     if c.replaced.get_cloned(pair) is .Some(known) { return known }
@@ -174,9 +175,9 @@ fn Checker.substitute(mut c: Checker, p: Program, t: TyId, mapping: TyId) -> TyI
 }
 
 priv fn Checker.replace_env(mut c: Checker, p: Program, t: TyId, mapping: TyId) -> Vec<Substitution> {
-    let out: Vec<Substitution> = Vec.with_capacity(c.pool.get(t).env.len())
-    for i in 0..c.pool.get(t).env.len() {
-        let item = c.pool.get(t).env[i]
+    let out: Vec<Substitution> = Vec.with_capacity(c.pool.env(t).len())
+    for i in 0..c.pool.env(t).len() {
+        let item = c.pool.env(t)[i]
         out.push(Substitution { key: item.key, value: c.substitute(p, item.value, mapping) })
     }
     move out
@@ -228,8 +229,8 @@ priv fn Checker.replace(mut c: Checker, p: Program, t: TyId, mapping: TyId) -> T
         .Template => {
             let texts: Vec<str> = []
             let parts: Vec<TyId> = []
-            for i in 0..c.pool.get(t).fields.len() {
-                let field = c.pool.get(t).fields[i]
+            for i in 0..c.pool.fields(t).len() {
+                let field = c.pool.fields(t)[i]
                 texts.push(c.pool.text(field.name).to_owned())
                 parts.push(c.substitute(p, field.ty, mapping))
             }
@@ -241,25 +242,25 @@ priv fn Checker.replace(mut c: Checker, p: Program, t: TyId, mapping: TyId) -> T
             c.conditional_in(p, c.pool.get(t).node, env)
         },
         .Deferred => {
-            let args = c.substitute_all(p, c.pool.get(t).parts.clone(), mapping)
+            let args = c.substitute_all(p, c.pool.parts(t).to_vec(), mapping)
             let .Some(key) = c.pool.get(t).target else { return t }
             c.instantiate(p, key, args)
         },
         .Tuple => {
-            let parts = c.substitute_all(p, c.pool.get(t).parts.clone(), mapping)
+            let parts = c.substitute_all(p, c.pool.parts(t).to_vec(), mapping)
             let flags: Vec<Modifiers> = []
-            for field in c.pool.get(t).fields { flags.push(field.flags) }
+            for field in c.pool.fields(t) { flags.push(field.flags) }
             let readonly = c.pool.get(t).readonly
             c.tuple(p, parts, flags, readonly)
         },
         _ => {
             let env = c.replace_env(p, t, mapping)
-            let parts = c.substitute_all(p, c.pool.get(t).parts.clone(), mapping)
+            let parts = c.substitute_all(p, c.pool.parts(t).to_vec(), mapping)
             if kind == .Object && c.pool.get(t).node > 0 && p.bindings.scopes[c.pool.get(t).node].kind == .MappedType {
-                let own = c.pool.get(t).to_owned()
+                let own = c.pool.thaw(t)
                 return c.mapped_in(p, own.node, env, own.name, own.target, parts)
             }
-            let out = c.pool.get(t).to_owned()
+            let out = c.pool.thaw(t)
             out.env = move env
             out.parts = move parts
             for field in mut out.fields { field.ty = c.substitute(p, field.ty, mapping) }

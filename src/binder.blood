@@ -1,10 +1,17 @@
 namespace tsblood
 
+// The way from the root of a file to one of its nodes, as child positions. It is
+// a range of the file's list in Bindings.paths, so compare `Bindings.path`s: two
+// ranges can hold the same steps.
+@derive(Copy)
+pub struct Trail { start: u32 = 0, len: u32 = 0 }
+
 // A site points through an ordinary owned tree. Paths remain valid while a
 // Program is checked; no self-referential views or global node arena needed.
+@derive(Copy)
 pub struct Site {
-    file: u64,
-    trail: Vec<u64>,
+    file: u32,
+    trail: Trail,
     kind: Kind,
     pos: Position,
     // Exists at run time.
@@ -23,22 +30,24 @@ pub struct Symbol {
     // Stands for another declaration, in `module_name` unless that is empty.
     alias: bool = false,
     module_name: str = "",
-    namespace_exports: Option<u64> = .None,
+    namespace_exports: Option<u32> = .None,
 }
 
 @derive(Copy, Eq, Hash)
-pub struct SymbolRef { scope_id: u64, index: u64 }
+pub struct SymbolRef { scope_id: u32, index: u32 }
+
+fn symbol_at(scope_id: u32, index: u64) -> SymbolRef { SymbolRef { scope_id, index: index.to_u32() } }
 
 pub struct Scope {
-    parent: u64,
-    file: u64,
+    parent: u32,
+    file: u32,
     kind: Kind,
     // Where the syntax that opens the scope is, as in Site.
-    trail: Vec<u64> = [],
+    trail: Trail = Trail {},
     symbols: Vec<Symbol> = [],
     // Position in Bindings.indexes once the scope outgrows a linear scan.
-    index: Option<u64> = .None,
-    namespace_exports: Option<u64> = .None,
+    index: Option<u32> = .None,
+    namespace_exports: Option<u32> = .None,
     ambient: bool = false,
 }
 
@@ -46,28 +55,53 @@ pub struct Scope {
 pub enum FlowKind { Branch, Loop, Assignment, Switch, Exit }
 
 @derive(Copy)
-pub struct FlowMarker { kind: FlowKind, pos: Position, scope_id: u64 }
+pub struct FlowMarker { kind: FlowKind, pos: Position, scope_id: u32 }
 
 // `name = ...` or `name++`, seen from this scope.
-pub struct Write { scope_id: u64, name: str }
+pub struct Write { scope_id: u32, name: str }
 
 // `name.member = value`, which declares a member when `name` is a function.
-pub struct Expando { scope_id: u64, name: str, member: str, site: Site }
+pub struct Expando { scope_id: u32, name: str, member: str, site: Site }
 
 // What a file exports beyond its own exported declarations. An entry holding
 // .None is a local `export { missing }`, which hides any later `export *`.
 pub struct ExportTable {
-    scope_id: u64 = 0,
+    scope_id: u32 = 0,
     default_symbol: Option<SymbolRef> = .None,
     forwarded: std.Map<str, Option<SymbolRef>> = std.Map.new<str, Option<SymbolRef>>(),
     height: u64 = 0,
 }
 
+// Finds a symbol by name. An open hash table of positions in Scope.symbols, plus
+// one so that zero is a free slot: the names themselves stay in the symbols.
+struct NameIndex { slots: Vec<u32> }
+
+fn NameIndex.new(symbols: Vec<Symbol>) -> NameIndex {
+    let size = 32u64
+    while size < symbols.len() * 2 + 2 { size = size * 2 }
+    let index = NameIndex { slots: Vec.filled(size, 0u32) }
+    for i in 0..symbols.len() {
+        let at = index.slot(symbols, symbols[i].name)
+        index.slots[at] = i.to_u32() + 1
+    }
+    move index
+}
+
+// The slot that holds `name`, or the free one where it belongs.
+fn NameIndex.slot(index: NameIndex, symbols: Vec<Symbol>, name: str) -> u64 {
+    let mask = index.slots.len() - 1
+    let at = mix(name.hash(), 0) & mask
+    while index.slots[at] != 0 && symbols[index.slots[at] - 1].name != name { at = (at + 1) & mask }
+    at
+}
+
 pub struct Bindings {
     scopes: Vec<Scope> = [],
-    // Symbol name -> position in Scope.symbols, for large scopes only. Nearly
-    // all scopes hold a few names, where a map costs more than it saves.
-    indexes: Vec<std.Map<str, u64>> = [],
+    // By file, the steps of every Trail in it.
+    paths: Vec<Vec<u32>> = [],
+    // For large scopes only. Nearly all scopes hold a few names, where a table
+    // costs more than it saves.
+    indexes: Vec<NameIndex> = [],
     exports: Vec<ExportTable> = [],
     // Names of `declare module "a*b"`, quotes included.
     patterns: Vec<str> = [],
@@ -96,13 +130,14 @@ pub struct Program {
 priv const SCAN_LIMIT: u64 = 16
 
 // The symbol a scope holds itself.
-fn Bindings.own(b: Bindings, scope_id: u64, name: str) -> Option<SymbolRef> {
+fn Bindings.own(b: Bindings, scope_id: u32, name: str) -> Option<SymbolRef> {
     if b.scopes[scope_id].index is .Some(at) {
-        if b.indexes[at].get_cloned_str(name) is .Some(index) { return .Some(SymbolRef { scope_id, index }) }
+        let found = b.indexes[at].slots[b.indexes[at].slot(b.scopes[scope_id].symbols, name)]
+        if found > 0 { return .Some(SymbolRef { scope_id, index: found - 1 }) }
     } else {
         let table = b.scopes[scope_id].symbols
         for i in 0..table.len() {
-            if table[i].name == name { return .Some(SymbolRef { scope_id, index: i }) }
+            if table[i].name == name { return .Some(symbol_at(scope_id, i)) }
         }
     }
     .None
@@ -110,13 +145,13 @@ fn Bindings.own(b: Bindings, scope_id: u64, name: str) -> Option<SymbolRef> {
 
 // A namespace block also sees what the other blocks export. The result may
 // therefore belong to another scope than the one asked.
-pub fn Bindings.local(b: Bindings, scope_id: u64, name: str) -> Option<SymbolRef> {
+pub fn Bindings.local(b: Bindings, scope_id: u32, name: str) -> Option<SymbolRef> {
     if b.own(scope_id, name) is .Some(sym) { return .Some(sym) }
     if b.scopes[scope_id].namespace_exports is .Some(exports) { return b.own(exports, name) }
     .None
 }
 
-pub fn Bindings.lookup(b: Bindings, start: u64, name: str) -> Option<SymbolRef> {
+pub fn Bindings.lookup(b: Bindings, start: u32, name: str) -> Option<SymbolRef> {
     let id = start
     while true {
         if b.local(id, name) is .Some(sym) { return .Some(sym) }
@@ -131,35 +166,41 @@ pub fn Bindings.symbol(b: Bindings, key: SymbolRef) -> view Symbol from { b } {
     table.symbols[key.index]
 }
 
-fn follow_site(n: Node, trail: Vec<u64>, level: u64) -> view Node from { n } {
+// The trail to an ancestor.
+fn Trail.up(t: Trail, levels: u32) -> Trail { Trail { start: t.start, len: t.len - levels } }
+
+fn Bindings.path(b: Bindings, file: u32, trail: Trail) -> [u32] from { b } {
+    b.paths[file][trail.start.to_u64()..(trail.start + trail.len).to_u64()]
+}
+
+fn follow_site(n: Node, trail: [u32], level: u64) -> view Node from { n } {
     if level >= trail.len() { return n }
     follow_site(n.children[trail[level]], trail, level + 1)
 }
 
 pub fn Program.decl(p: Program, site: Site) -> view Node from { p } {
-    follow_site(p.files[site.file].tree, site.trail, 0)
+    follow_site(p.files[site.file].tree, p.bindings.path(site.file, site.trail), 0)
 }
 
-fn Program.file_of(p: Program, n: Node) -> u64 { p.bindings.scopes[n.scope_id].file }
+fn Program.file_of(p: Program, n: Node) -> u32 { p.bindings.scopes[n.scope_id].file }
 
-fn Bindings.enter(mut b: Bindings, parent: u64, file: u64, kind: Kind) -> u64 {
-    let id = b.scopes.len()
+fn Bindings.enter(mut b: Bindings, parent: u32, file: u32, kind: Kind) -> u32 {
+    let id = b.scopes.len().to_u32()
     b.scopes.push(Scope { parent, file, kind })
     id
 }
 
-priv fn Bindings.add_symbol(mut b: Bindings, scope_id: u64, move symbol: Symbol) {
+priv fn Bindings.add_symbol(mut b: Bindings, scope_id: u32, move symbol: Symbol) {
+    b.scopes[scope_id].symbols.push(move symbol)
     let count = b.scopes[scope_id].symbols.len()
     if b.scopes[scope_id].index is .Some(at) {
-        b.indexes[at].insert(symbol.name.clone(), count)
-    } else if count == SCAN_LIMIT {
-        let index = std.Map.new<str, u64>()
-        for i in 0..count { index.insert(b.scopes[scope_id].symbols[i].name.clone(), i) }
-        index.insert(symbol.name.clone(), count)
-        b.scopes[scope_id].index = .Some(b.indexes.len())
-        b.indexes.push(move index)
+        if count * 2 > b.indexes[at].slots.len() { b.indexes[at] = NameIndex.new(b.scopes[scope_id].symbols); return }
+        let slot = b.indexes[at].slot(b.scopes[scope_id].symbols, b.scopes[scope_id].symbols[count - 1].name)
+        b.indexes[at].slots[slot] = count.to_u32()
+    } else if count > SCAN_LIMIT {
+        b.scopes[scope_id].index = .Some(b.indexes.len().to_u32())
+        b.indexes.push(NameIndex.new(b.scopes[scope_id].symbols))
     }
-    b.scopes[scope_id].symbols.push(move symbol)
 }
 
 // Which declarations may share a name, after tsc's symbol exclusion rules:
@@ -207,7 +248,7 @@ priv fn instantiated(n: Node) -> bool {
     let .Some(body) = n.child(.Block) else { return n.text.starts_with("\"") }
     for stmt in body.children {
         if stmt.kind is .Interface | .Alias | .Empty | .Import { continue }
-        if stmt.kind == .ImportEquals && !stmt.flags.exported { continue }
+        if stmt.kind == .ImportEquals && !stmt.flags.has(IS_EXPORTED) { continue }
         if stmt.kind == .Namespace && !instantiated(stmt) { continue }
         return true
     }
@@ -224,10 +265,13 @@ priv fn statement_parent(kind: Kind) -> bool {
 priv struct Binder {
     bindings: Bindings,
     errors: Vec<Diagnostic> = [],
-    file: u64 = 0,
+    file: u32 = 0,
     path: str = "",
-    trail: Vec<u64> = [],
-    root: u64 = 0,
+    trail: Vec<u32> = [],
+    // What becomes the file's entry in Bindings.paths, and the last trail in it.
+    steps: Vec<u32> = [],
+    last: Trail = Trail {},
+    root: u32 = 0,
     global_script: bool = false,
     declaration: bool = false,
     skip_lib_check: bool = false,
@@ -253,20 +297,33 @@ priv fn Binder.conflict(mut b: Binder, old: Site, pos: Position, code: u64, move
     report(mut b.errors, b.path, pos, code, move message)
 }
 
-priv fn Binder.declare(mut b: Binder, n: Node, id: u64, module_name: str, name: str) {
-    let table = if id == b.root && b.global_script { 0u64 } else { id }
-    let public_member = n.flags.exported || b.bindings.scopes[id].ambient
+priv fn Binder.steps_of(b: Binder, trail: Trail) -> [u32] from { b } {
+    b.steps[trail.start.to_u64()..(trail.start + trail.len).to_u64()]
+}
+
+// The trail of the node being visited. A declaration and the scope it opens,
+// which are at the same node, share one.
+priv fn Binder.here(mut b: Binder) -> Trail {
+    if b.last.len == b.trail.len() && b.steps_of(b.last) == b.trail.view_of() { return b.last }
+    b.last = Trail { start: b.steps.len().to_u32(), len: b.trail.len().to_u32() }
+    b.steps.append_copy(b.trail)
+    b.last
+}
+
+priv fn Binder.declare(mut b: Binder, n: Node, id: u32, module_name: str, name: str) {
+    let table = if id == b.root && b.global_script { 0 } else { id }
+    let public_member = n.flags.has(IS_EXPORTED) || b.bindings.scopes[id].ambient
     if public_member && b.bindings.scopes[id].namespace_exports is .Some(exports) { table = exports }
     let entity = !alias_kind(n.kind) && n.kind is .ExpressionStatement | .ExportAssignment && alias_entity(n).is_some()
     let alias = alias_kind(n.kind) || entity
     let type_name = alias || n.kind is .Alias | .Interface | .Class | .Namespace | .TypeParameter | .Enum
-    let value = !(n.kind is .Alias | .Interface | .TypeParameter) && !n.flags.type_only && (n.kind != .Namespace || instantiated(n))
+    let value = !(n.kind is .Alias | .Interface | .TypeParameter) && !n.flags.has(IS_TYPE_ONLY) && (n.kind != .Namespace || instantiated(n))
     let site = Site {
-        file: b.file, trail: b.trail.clone(), kind: if b.in_parameter && n.kind == .BindingElement { .Parameter } else { n.kind },
+        file: b.file, trail: b.here(), kind: if b.in_parameter && n.kind == .BindingElement { .Parameter } else { n.kind },
         pos: n.pos, value, function_scoped: b.function_scoped && n.kind is .Variable | .Parameter | .BindingElement,
     }
     if b.bindings.own(table, name) is .Some(key) && b.bindings.symbol(key).sites.len() == 1 && b.bindings.symbol(key).sites[0].kind is .Function | .Class &&
-        !b.bindings.scopes[table].trail.is_empty() && b.bindings.symbol(key).sites[0].file == b.file && b.bindings.symbol(key).sites[0].trail == b.bindings.scopes[table].trail {
+        b.bindings.scopes[table].trail.len > 0 && b.bindings.symbol(key).sites[0].file == b.file && b.steps_of(b.bindings.symbol(key).sites[0].trail) == b.steps_of(b.bindings.scopes[table].trail) {
         // A function expression's own name gives way to what its body declares.
         b.bindings.scopes[table].symbols[key.index].value = value
         b.bindings.scopes[table].symbols[key.index].type_name = type_name
@@ -283,36 +340,36 @@ priv fn Binder.declare(mut b: Binder, n: Node, id: u64, module_name: str, name: 
         let prior_type = b.bindings.scopes[table].symbols[key.index].type_name
         b.bindings.scopes[table].symbols[key.index].value = prior_value || value
         b.bindings.scopes[table].symbols[key.index].type_name = prior_type || type_name
-        if n.flags.exported { b.bindings.scopes[table].symbols[key.index].exported = true }
+        if n.flags.has(IS_EXPORTED) { b.bindings.scopes[table].symbols[key.index].exported = true }
         b.bindings.scopes[table].symbols[key.index].sites.push(move site)
         return
     }
     let symbol = Symbol {
         name: name.clone(), value, type_name, alias, module_name: module_name.clone(),
         exported: public_member || (b.declaration && id == b.root && !b.global_script && !alias_kind(n.kind)),
-        is_default: n.flags.is_default, sites: Vec.with_capacity(1),
+        is_default: n.flags.has(IS_DEFAULT), sites: Vec.with_capacity(1),
     }
     symbol.sites.push(move site)
-    if alias { b.bindings.imports.push(SymbolRef { scope_id: table, index: b.bindings.scopes[table].symbols.len() }) }
+    if alias { b.bindings.imports.push(symbol_at(table, b.bindings.scopes[table].symbols.len())) }
     b.bindings.add_symbol(table, move symbol)
     b.bindings.symbol_count = b.bindings.symbol_count + 1
 }
 
 // `infer U` belongs to the conditional type around it, `[K in ...]` to its own
 // mapped type. Both name a type parameter; repeating an `infer` is not a clash.
-priv fn Binder.declare_parameter(mut b: Binder, n: Node, from: u64) {
+priv fn Binder.declare_parameter(mut b: Binder, n: Node, from: u32) {
     let id = from
     if n.kind == .Infer {
         while id != b.root && b.bindings.scopes[id].kind != .ConditionalType { id = b.bindings.scopes[id].parent }
     }
     if b.bindings.own(id, n.text).is_some() { return }
-    let site = Site { file: b.file, trail: b.trail.clone(), kind: .TypeParameter, pos: n.pos }
+    let site = Site { file: b.file, trail: b.here(), kind: .TypeParameter, pos: n.pos }
     b.bindings.add_symbol(id, Symbol { name: n.text.clone(), type_name: true, sites: [move site] })
     b.bindings.symbol_count = b.bindings.symbol_count + 1
 }
 
 // The scope a `var` belongs to, past the blocks around it.
-priv fn Binder.hoisted(b: Binder, outer: u64) -> u64 {
+priv fn Binder.hoisted(b: Binder, outer: u32) -> u32 {
     let id = outer
     while id != b.root && b.bindings.scopes[id].kind is .Block | .For | .ForOf | .ForIn | .Switch | .Catch { id = b.bindings.scopes[id].parent }
     id
@@ -322,7 +379,7 @@ priv fn Binder.marker(mut b: Binder, n: Node, kind: FlowKind) {
     b.bindings.flow.push(FlowMarker { kind, pos: n.pos, scope_id: n.scope_id })
 }
 
-priv fn Binder.visit(mut b: Binder, mut n: Node, outer: u64, parent: Kind, context: str) {
+priv fn Binder.visit(mut b: Binder, mut n: Node, outer: u32, parent: Kind, context: str) {
     b.bindings.node_count = b.bindings.node_count + 1
     n.scope_id = outer
     // Leaves of a declaration file only need the scope their name resolves in.
@@ -330,11 +387,11 @@ priv fn Binder.visit(mut b: Binder, mut n: Node, outer: u64, parent: Kind, conte
     let id = outer
     let augments_global = n.kind == .Namespace && n.text == "global"
     let nested_expression = n.kind is .Function | .Class && !statement_parent(parent)
-    if (n.kind is .ExpressionStatement | .ExportAssignment && n.flags.exported) || n.kind is .Function | .Class | .Interface | .Alias |
+    if (n.kind is .ExpressionStatement | .ExportAssignment && n.flags.has(IS_EXPORTED)) || n.kind is .Function | .Class | .Interface | .Alias |
         .Enum | .EnumMember | .Namespace | .Variable | .Parameter | .TypeParameter | .ImportSpecifier | .ImportEquals | .BindingElement {
         // A renamed property, or the key of an index signature, declares nothing.
-        let renamed = n.kind == .BindingElement && (n.has(.BindingElement) || n.flags.computed)
-        let named = !n.text.is_empty() || n.flags.is_default
+        let renamed = n.kind == .BindingElement && (n.has(.BindingElement) || n.flags.has(IS_COMPUTED))
+        let named = !n.text.is_empty() || n.flags.has(IS_DEFAULT)
         if named && !nested_expression && !renamed && !augments_global && !(n.kind == .Parameter && parent == .IndexSignature) {
             let declaring = if b.function_scoped && n.kind is .Variable | .BindingElement { b.hoisted(outer) } else { outer }
             let module_name = if n.kind == .ImportSpecifier { context.clone() }
@@ -350,7 +407,7 @@ priv fn Binder.visit(mut b: Binder, mut n: Node, outer: u64, parent: Kind, conte
         .MappedType | .ConditionalType || (n.kind == .Block && parent != .Namespace && !function_kind(parent)) {
         id = b.bindings.enter(outer, b.file, n.kind)
         if n.kind is .Function | .Arrow | .Method | .Constructor | .Class | .Interface | .FunctionType | .ConstructorType | .ObjectType |
-            .MappedType | .ConditionalType { b.bindings.scopes[id].trail = b.trail.clone() }
+            .MappedType | .ConditionalType { b.bindings.scopes[id].trail = b.here() }
         if n.kind == .MappedType { b.declare_parameter(n, id) }
         if nested_expression && !n.text.is_empty() { b.declare(n, id, "", n.text) }
     }
@@ -370,7 +427,7 @@ priv fn Binder.visit(mut b: Binder, mut n: Node, outer: u64, parent: Kind, conte
             b.bindings.scopes[key.scope_id].symbols[key.index].namespace_exports = exports
         }
         b.bindings.scopes[id].namespace_exports = exports
-        b.bindings.scopes[id].ambient = n.flags.ambient || b.declaration || b.bindings.scopes[outer].ambient
+        b.bindings.scopes[id].ambient = n.flags.has(IS_AMBIENT) || b.declaration || b.bindings.scopes[outer].ambient
     }
     if b.declaration {
         // Ambient code never runs, so it has no control flow to record.
@@ -385,7 +442,7 @@ priv fn Binder.visit(mut b: Binder, mut n: Node, outer: u64, parent: Kind, conte
         if target.kind is .Member | .Element && target.children[0].kind == .Identifier {
             let member = if target.kind == .Member { target.text.clone() } else if target.children[1].kind == .String { unquote(target.children[1].text) } else { "" }
             if !member.is_empty() {
-                let site = Site { file: b.file, trail: b.trail.clone(), kind: .Binary, pos: n.pos }
+                let site = Site { file: b.file, trail: b.here(), kind: .Binary, pos: n.pos }
                 b.bindings.expandos.push(Expando { scope_id: id, name: target.children[0].text.clone(), member: move member, site: move site })
             }
         }
@@ -399,7 +456,7 @@ priv fn Binder.visit(mut b: Binder, mut n: Node, outer: u64, parent: Kind, conte
     else if kind == .Parameters { b.function_scoped = true; b.in_parameter = true }
     else if kind == .Catch { b.function_scoped = false; b.in_parameter = false }
     for i in 0..n.children.len() {
-        b.trail.push(i)
+        b.trail.push(i.to_u32())
         // An `infer` name is visible in the `extends` clause and the true branch.
         let inside = if kind == .ConditionalType && (i == 0 || i == 3) { outer } else { id }
         b.visit(mut n.children[i], inside, kind, n.text)
@@ -409,7 +466,7 @@ priv fn Binder.visit(mut b: Binder, mut n: Node, outer: u64, parent: Kind, conte
     b.in_parameter = in_parameter
 }
 
-priv fn Binder.write(mut b: Binder, target: Node, from: u64) {
+priv fn Binder.write(mut b: Binder, target: Node, from: u32) {
     match target.kind {
         .Identifier => b.bindings.writes.push(Write { scope_id: from, name: target.text.clone() }),
         .Group | .Spread | .NonNull | .AssertType => b.write(target.children[0], from),
@@ -423,13 +480,17 @@ priv fn Binder.write(mut b: Binder, target: Node, from: u64) {
     }
 }
 
-priv fn Binder.bind_file(mut b: Binder, mut file: SourceFile, index: u64) {
+priv fn Binder.bind_file(mut b: Binder, mut file: SourceFile, index: u32) {
     b.file = index
     b.path = file.path.clone()
     b.declaration = file.declaration
     b.global_script = !file.is_module
     b.root = b.bindings.enter(0, index, .SourceFile)
+    b.steps = []
+    b.last = Trail {}
     b.visit(mut file.tree, b.root, .SourceFile, "")
+    compact(mut b.steps)
+    b.bindings.paths.push(std.mem.take(mut b.steps))
 }
 
 // About one scope and one flow marker per 80 to 100 bytes of source.
@@ -451,7 +512,7 @@ pub fn bind(mut files: Vec<SourceFile>, mut errors: Vec<Diagnostic>, skip_lib_ch
     for file in files { bytes = bytes + file.source.len() }
     let b = Binder.start(bytes, skip_lib_check)
     if skip_lib_check { b.sources = source_paths(files) }
-    for i in 0..files.len() { b.bind_file(mut files[i], i) }
+    for i in 0..files.len() { b.bind_file(mut files[i], i.to_u32()) }
     errors.append_move(move b.errors)
     link(files, mut b.bindings)
     move b.bindings
@@ -460,12 +521,12 @@ pub fn bind(mut files: Vec<SourceFile>, mut errors: Vec<Diagnostic>, skip_lib_ch
 // A file bound on its own. Its scope 0 holds only the globals it declares, and
 // its other scope ids are `shift` below their final value.
 priv struct FileBind {
-    index: u64,
+    index: u32,
     source: SourceFile,
     bindings: Bindings = Bindings {},
     errors: Vec<Diagnostic> = [],
     has_namespaces: bool = false,
-    shift: u64 = 0,
+    shift: u32 = 0,
 }
 
 priv fn FileBind.run(mut f: FileBind, skip_lib_check: bool) {
@@ -476,15 +537,15 @@ priv fn FileBind.run(mut f: FileBind, skip_lib_check: bool) {
     f.bindings = move b.bindings
 }
 
-priv fn shift_tree(mut n: Node, shift: u64) {
+priv fn shift_tree(mut n: Node, shift: u32) {
     n.scope_id = n.scope_id + shift
     for child in mut n.children { shift_tree(mut child, shift) }
 }
 
 // Scope 0 is shared by every file, so it keeps its id.
-priv fn shifted(id: u64, shift: u64) -> u64 { if id == 0 { 0 } else { id + shift } }
+priv fn shifted(id: u32, shift: u32) -> u32 { if id == 0 { 0 } else { id + shift } }
 
-priv fn shifted_exports(id: Option<u64>, shift: u64) -> Option<u64> {
+priv fn shifted_exports(id: Option<u32>, shift: u32) -> Option<u32> {
     if id is .Some(scope) { .Some(shifted(scope, shift)) } else { .None }
 }
 
@@ -519,9 +580,9 @@ priv fn Bindings.merge_global(mut b: Bindings, move symbol: Symbol) {
 
 // Append an accepted part and return the shift applied to its scope ids. Only a
 // file with namespaces has symbols that hold a scope id.
-priv fn Bindings.append(mut b: Bindings, move part: Bindings, has_namespaces: bool) -> u64 {
-    let shift = b.scopes.len() - 1
-    let first_index = b.indexes.len()
+priv fn Bindings.append(mut b: Bindings, move part: Bindings, has_namespaces: bool) -> u32 {
+    let shift = b.scopes.len().to_u32() - 1
+    let first_index = b.indexes.len().to_u32()
     b.symbol_count = b.symbol_count + part.symbol_count - part.scopes[0].symbols.len()
     b.node_count = b.node_count + part.node_count
     for scope in mut part.scopes {
@@ -545,12 +606,18 @@ priv fn Bindings.append(mut b: Bindings, move part: Bindings, has_namespaces: bo
         else { b.imports.push(SymbolRef { scope_id: key.scope_id + shift, index: key.index }) }
     }
     b.indexes.append_move(move part.indexes)
+    b.paths.append_move(move part.paths)
     let global = true
     for scope in move part.scopes {
         if global {
+            // The shared scope has an index of its own.
+            if scope.index is .Some(at) { b.indexes[at] = NameIndex { slots: [] } }
             for symbol in move scope.symbols { b.merge_global(move symbol) }
             global = false
-        } else { b.scopes.push(move scope) }
+        } else {
+            compact(mut scope.symbols)
+            b.scopes.push(move scope)
+        }
     }
     for name in shared { if b.own(0, name) is .Some(key) { b.imports.push(key) } }
     shift
@@ -569,7 +636,7 @@ pub fn bind_parallel(mut files: Vec<SourceFile>, mut errors: Vec<Diagnostic>, wo
     let paths: Vec<str> = if skip_lib_check { source_paths(files) } else { [] }
     let parts: Vec<FileBind> = Vec.with_capacity(files.len())
     let sources = std.mem.take(mut files)
-    for source in move sources { parts.push(FileBind { index: parts.len(), source: move source }) }
+    for source in move sources { parts.push(FileBind { index: parts.len().to_u32(), source: move source }) }
     std.tasks.par_for_chunks_mut(mut parts, chunk) { _, mut group =>
         for part in mut group { part.run(skip_lib_check) }
     }
@@ -588,7 +655,7 @@ pub fn bind_parallel(mut files: Vec<SourceFile>, mut errors: Vec<Diagnostic>, wo
         if b.bindings.accepts(part) {
             parts[i].shift = b.bindings.append(move part, parts[i].has_namespaces)
             b.errors.append_move(std.mem.take(mut parts[i].errors))
-        } else { b.bind_file(mut parts[i].source, i) }
+        } else { b.bind_file(mut parts[i].source, i.to_u32()) }
     }
     std.tasks.par_for_chunks_mut(mut parts, chunk) { _, mut group =>
         for part in mut group { if part.shift > 0 { shift_tree(mut part.source.tree, part.shift) } }
@@ -599,11 +666,11 @@ pub fn bind_parallel(mut files: Vec<SourceFile>, mut errors: Vec<Diagnostic>, wo
     move b.bindings
 }
 
-fn Program.dependency(p: Program, file: u64, spec: str) -> Option<u64> {
+fn Program.dependency(p: Program, file: u32, spec: str) -> Option<u32> {
     p.files[file].dependencies.get_cloned_str(spec)
 }
 
-fn Program.exported(p: Program, file: u64, name: str) -> Option<SymbolRef> {
+fn Program.exported(p: Program, file: u32, name: str) -> Option<SymbolRef> {
     find_export(p.files, p.bindings, file, name)
 }
 
@@ -665,10 +732,10 @@ priv fn augment_modules(files: Vec<SourceFile>, mut b: Bindings) {
 
 // Move what scope `from` declares into scope `into`, or into the declarations
 // that the module `file` exports under the same names.
-priv fn Bindings.augment(mut b: Bindings, files: Vec<SourceFile>, from: u64, file: Option<u64>, into: u64) {
+priv fn Bindings.augment(mut b: Bindings, files: Vec<SourceFile>, from: u32, file: Option<u32>, into: u32) {
     if from == into { return }
     for i in 0..b.scopes[from].symbols.len() {
-        let key = SymbolRef { scope_id: from, index: i }
+        let key = symbol_at(from, i)
         if b.symbol(key).alias { continue }
         let name = b.symbol(key).name.clone()
         let found = if file is .Some(target) { find_export(files, b, target, name) } else { b.own(into, name) }
@@ -677,7 +744,7 @@ priv fn Bindings.augment(mut b: Bindings, files: Vec<SourceFile>, from: u64, fil
             copy.exported = true
             let index = b.scopes[into].symbols.len()
             b.add_symbol(into, move copy)
-            SymbolRef { scope_id: into, index }
+            symbol_at(into, index)
         }
         if origin == key { continue }
         if found.is_some() {
@@ -700,16 +767,16 @@ priv fn link_exports(files: Vec<SourceFile>, mut b: Bindings) {
         let table = ExportTable { scope_id }
         for i in 0..b.scopes[scope_id].symbols.len() {
             if b.scopes[scope_id].symbols[i].is_default {
-                table.default_symbol = .Some(SymbolRef { scope_id, index: i })
+                table.default_symbol = .Some(symbol_at(scope_id, i))
                 break
             }
         }
         b.exports.push(move table)
     }
-    for i in 0..files.len() { build_exports(files, mut b, i) }
+    for i in 0..files.len() { build_exports(files, mut b, i.to_u32()) }
 }
 
-priv fn build_exports(files: Vec<SourceFile>, mut b: Bindings, file: u64) {
+priv fn build_exports(files: Vec<SourceFile>, mut b: Bindings, file: u32) {
     if b.exports[file].height > 0 { return }
     // A re-export that leads back here sees this height and stays above the limit.
     b.exports[file].height = MAX_CHAIN + 1
@@ -753,12 +820,12 @@ priv fn build_exports(files: Vec<SourceFile>, mut b: Bindings, file: u64) {
 }
 
 // `export *`: the first statement to supply a name wins, and never `default`.
-priv fn Bindings.forward_all(b: Bindings, file: u64, mut names: std.Map<str, Option<SymbolRef>>) {
+priv fn Bindings.forward_all(b: Bindings, file: u32, mut names: std.Map<str, Option<SymbolRef>>) {
     let scope_id = b.exports[file].scope_id
     let own = b.scopes[scope_id].symbols
     for i in 0..own.len() {
         if own[i].exported && own[i].name != "default" && own[i].name != EXPORT_EQUALS && !own[i].name.starts_with("*") && !names.contains_str(own[i].name) {
-            names.insert(own[i].name.clone(), .Some(SymbolRef { scope_id, index: i }))
+            names.insert(own[i].name.clone(), .Some(symbol_at(scope_id, i)))
         }
     }
     for name in b.exports[file].forwarded.keys_view() {
@@ -768,15 +835,15 @@ priv fn Bindings.forward_all(b: Bindings, file: u64, mut names: std.Map<str, Opt
     }
 }
 
-priv fn Bindings.own_export(b: Bindings, file: u64, name: str) -> Option<SymbolRef> {
+priv fn Bindings.own_export(b: Bindings, file: u32, name: str) -> Option<SymbolRef> {
     if name == "default" && b.exports[file].default_symbol is .Some(sym) { return .Some(sym) }
     let sym = b.local(b.exports[file].scope_id, name)?
     if b.symbol(sym).exported { .Some(sym) } else { .None }
 }
 
-fn find_export(files: Vec<SourceFile>, b: Bindings, file: u64, name: str) -> Option<SymbolRef> {
+fn find_export(files: Vec<SourceFile>, b: Bindings, file: u32, name: str) -> Option<SymbolRef> {
     if b.exports[file].height > MAX_CHAIN {
-        let trail: Vec<u64> = []
+        let trail: Vec<u32> = []
         return export_walk(files, b, file, name, mut trail)
     }
     if b.own_export(file, name) is .Some(sym) { return .Some(sym) }
@@ -785,7 +852,7 @@ fn find_export(files: Vec<SourceFile>, b: Bindings, file: u64, name: str) -> Opt
     through_assignment(files, b, b.own_export(file, EXPORT_EQUALS)?, name, ALIAS_BUDGET)
 }
 
-priv fn export_walk(files: Vec<SourceFile>, b: Bindings, file: u64, name: str, mut trail: Vec<u64>) -> Option<SymbolRef> {
+priv fn export_walk(files: Vec<SourceFile>, b: Bindings, file: u32, name: str, mut trail: Vec<u32>) -> Option<SymbolRef> {
     if trail.contains(file) || trail.len() >= MAX_CHAIN { return .None }
     if b.own_export(file, name) is .Some(sym) { return .Some(sym) }
     let root = files[file].tree

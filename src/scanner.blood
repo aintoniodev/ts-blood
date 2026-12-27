@@ -11,7 +11,9 @@ pub struct Token {
     kind: TokenKind,
     text: str,
     pos: Position,
-    end: u64,
+    end: u32,
+    // Where the token starts.
+    line: u32,
 }
 
 pub struct Scan {
@@ -26,11 +28,41 @@ priv enum Mode { Normal, JsxTag, JsxText, Template }
 @derive(Copy)
 priv struct Resume { depth: u64, mode: Mode }
 
+// Where reading has got to. Lines and columns are one-based, and columns count
+// UTF-16 units, as in tsc.
+@derive(Copy, Eq)
+struct Cursor { offset: u64 = 0, line: u32 = 1, column: u32 = 1 }
+
+fn Cursor.position(at: Cursor) -> Position { Position { offset: at.offset.to_u32() } }
+
+// Past one character, or a whole CRLF.
+@inline
+fn Cursor.step(mut at: Cursor, source: str, bytes: [u8]) {
+    let c = bytes[at.offset]
+    if c == 10 || c == 13 {
+        if c == 13 && at.offset + 1 < bytes.len() && bytes[at.offset + 1] == 10 { at.offset = at.offset + 1 }
+        at.line = at.line + 1
+        at.column = 1
+    } else if c >= 128 {
+        let d = std.text.decode_char(source, at.offset)
+        at.offset = at.offset + d.len - 1
+        if d.c == 8232 || d.c == 8233 {
+            at.line = at.line + 1
+            at.column = 1
+        } else {
+            at.column = at.column + if d.len == 4 { 2 } else { 1 }
+        }
+    } else {
+        at.column = at.column + 1
+    }
+    at.offset = at.offset + 1
+}
+
 priv struct Lexer {
     source: view str,
     bytes: [u8],
     file: str,
-    pos: Position = Position {},
+    pos: Cursor = Cursor {},
     result: Scan = Scan {},
     braces: u64 = 0,
     resume: Vec<Resume> = [],
@@ -72,26 +104,7 @@ priv fn Lexer.run(mut l: Lexer, a: u8, b: u8, c: u8) {
     l.skip(i - l.pos.offset)
 }
 
-priv fn Lexer.step(mut l: Lexer) {
-    let c = l.byte(0)
-    if c == 10 || c == 13 {
-        if c == 13 && l.byte(1) == 10 { l.pos.offset = l.pos.offset + 1 }
-        l.pos.line = l.pos.line + 1
-        l.pos.column = 1
-    } else if c >= 128 {
-        let d = std.text.decode_char(l.source, l.pos.offset)
-        l.pos.offset = l.pos.offset + d.len - 1
-        if d.c == 8232 || d.c == 8233 {
-            l.pos.line = l.pos.line + 1
-            l.pos.column = 1
-        } else {
-            l.pos.column = l.pos.column + if d.len == 4 { 2 } else { 1 }
-        }
-    } else {
-        l.pos.column = l.pos.column + 1
-    }
-    l.pos.offset = l.pos.offset + 1
-}
+priv fn Lexer.step(mut l: Lexer) { l.pos.step(l.source, l.bytes) }
 
 priv fn Lexer.line_break(l: Lexer) -> bool {
     let b = l.byte(0)
@@ -118,7 +131,7 @@ priv fn Lexer.trivia(mut l: Lexer) {
             l.run(42, 42, 42)
             while l.pos.offset < l.source.len() && !(l.byte(0) == 42 && l.byte(1) == 47) { l.step(); l.run(42, 42, 42) }
             if l.pos.offset == l.source.len() {
-                report(mut l.result.errors, l.file, l.pos, 1010, "'*/' expected.")
+                report(mut l.result.errors, l.file, l.pos.position(), 1010, "'*/' expected.")
                 return
             }
             l.step()
@@ -204,7 +217,7 @@ priv fn Lexer.word(mut l: Lexer) {
             while std.text.is_ascii_hexdigit(l.byte(0)) && (extended || l.pos.offset - digits < 4) { l.step() }
             if extended && l.byte(0) == 125 { l.step() }
             else if extended || l.pos.offset - digits != 4 {
-                report(mut l.result.errors, l.file, start, 1125, "Hexadecimal digit expected.")
+                report(mut l.result.errors, l.file, start.position(), 1125, "Hexadecimal digit expected.")
             }
         } else { l.step() }
         l.ident_run()
@@ -222,9 +235,9 @@ priv fn Lexer.digits(mut l: Lexer, base: u8) {
         let b = l.byte(0)
         if valid_digit(b, base) { separator = false }
         else if b == 95 {
-            if separator { report(mut l.result.errors, l.file, l.pos, 6189, "Multiple consecutive numeric separators are not permitted.") }
+            if separator { report(mut l.result.errors, l.file, l.pos.position(), 6189, "Multiple consecutive numeric separators are not permitted.") }
             else if l.pos.offset == first || (l.byte(1) != 95 && !valid_digit(l.byte(1), base)) {
-                report(mut l.result.errors, l.file, l.pos, 6188, "Numeric separators are not allowed here.")
+                report(mut l.result.errors, l.file, l.pos.position(), 6188, "Numeric separators are not allowed here.")
             }
             separator = true
         } else { break }
@@ -248,18 +261,18 @@ priv fn Lexer.number(mut l: Lexer) -> TokenKind {
         let start = l.pos
         l.digits(base)
         if l.pos == start {
-            if base == 2 { report(mut l.result.errors, l.file, start, 1177, "Binary digit expected.") }
-            else if base == 8 { report(mut l.result.errors, l.file, start, 1178, "Octal digit expected.") }
-            else { report(mut l.result.errors, l.file, start, 1125, "Hexadecimal digit expected.") }
+            if base == 2 { report(mut l.result.errors, l.file, start.position(), 1177, "Binary digit expected.") }
+            else if base == 8 { report(mut l.result.errors, l.file, start.position(), 1178, "Octal digit expected.") }
+            else { report(mut l.result.errors, l.file, start.position(), 1125, "Hexadecimal digit expected.") }
         }
     } else {
         l.digits(10)
         if leading_zero {
             let digits = copy_range(l.source, pos.offset + 1, l.pos.offset)
             if digits.contains("8") || digits.contains("9") {
-                report(mut l.result.errors, l.file, pos, 1489, "Decimals with leading zeros are not allowed.")
+                report(mut l.result.errors, l.file, pos.position(), 1489, "Decimals with leading zeros are not allowed.")
             } else {
-                report(mut l.result.errors, l.file, pos, 1121, "Octal literals are not allowed. Use the syntax '0o$digits'.")
+                report(mut l.result.errors, l.file, pos.position(), 1121, "Octal literals are not allowed. Use the syntax '0o$digits'.")
             }
         }
         if l.byte(0) == 46 { fraction = true; l.step(); l.digits(10) }
@@ -267,18 +280,18 @@ priv fn Lexer.number(mut l: Lexer) -> TokenKind {
             exponent = true
             l.step()
             if l.byte(0) == 43 || l.byte(0) == 45 { l.step() }
-            if !std.text.is_ascii_digit(l.byte(0)) { report(mut l.result.errors, l.file, l.pos, 1124, "Digit expected.") }
+            if !std.text.is_ascii_digit(l.byte(0)) { report(mut l.result.errors, l.file, l.pos.position(), 1124, "Digit expected.") }
             l.digits(10)
         }
     }
     if l.byte(0) == 110 && !leading_zero {
-        if fraction { report(mut l.result.errors, l.file, pos, 1353, "A bigint literal must be an integer.") }
-        else if exponent { report(mut l.result.errors, l.file, pos, 1352, "A bigint literal cannot use exponential notation.") }
+        if fraction { report(mut l.result.errors, l.file, pos.position(), 1353, "A bigint literal must be an integer.") }
+        else if exponent { report(mut l.result.errors, l.file, pos.position(), 1352, "A bigint literal cannot use exponential notation.") }
         l.step()
         return .BigInt
     }
     if l.ident(true) && !leading_zero {
-        report(mut l.result.errors, l.file, l.pos, 1351, "An identifier or keyword cannot immediately follow a numeric literal.")
+        report(mut l.result.errors, l.file, l.pos.position(), 1351, "An identifier or keyword cannot immediately follow a numeric literal.")
         l.word()
     }
     .Number
@@ -301,7 +314,7 @@ priv fn Lexer.quoted(mut l: Lexer) -> TokenKind {
         }
         l.step()
     }
-    report(mut l.result.errors, l.file, l.pos, 1002, "Unterminated string literal.")
+    report(mut l.result.errors, l.file, l.pos.position(), 1002, "Unterminated string literal.")
     .String
 }
 
@@ -328,7 +341,7 @@ priv fn Lexer.template(mut l: Lexer, head: bool) -> TokenKind {
         }
         l.step()
     }
-    report(mut l.result.errors, l.file, l.pos, 1160, "Unterminated template literal.")
+    report(mut l.result.errors, l.file, l.pos.position(), 1160, "Unterminated template literal.")
     if head { .Template } else { .TemplateTail }
 }
 
@@ -337,10 +350,10 @@ priv fn Lexer.expression_start(l: Lexer) -> bool {
     let prev = l.result.tokens[l.result.tokens.len() - 1]
     if prev.kind is .TemplateHead | .TemplateMiddle { return true }
     // `import { h } from "h"` without a semicolon.
-    if prev.kind == .String && prev.pos.line < l.pos.line && l.result.tokens.len() > 1 &&
+    if prev.kind == .String && prev.line < l.pos.line && l.result.tokens.len() > 1 &&
         l.result.tokens[l.result.tokens.len() - 2].text == "from" { return true }
     // A block ended on an earlier line: an operator would rarely start this one.
-    if prev.text == "}" && prev.pos.line < l.pos.line { return l.byte(1) > 32 }
+    if prev.text == "}" && prev.line < l.pos.line { return l.byte(1) > 32 }
     if prev.text == ")" {
         let i = l.result.tokens.len()
         let depth = 0u64
@@ -380,7 +393,7 @@ priv fn Lexer.regex(mut l: Lexer) -> TokenKind {
         else if b == 93 { in_set = false }
         else if b == 47 && !in_set { l.word(); return .Regex }
     }
-    report(mut l.result.errors, l.file, start, 1161, "Unterminated regular expression literal.")
+    report(mut l.result.errors, l.file, start.position(), 1161, "Unterminated regular expression literal.")
     .Regex
 }
 
@@ -467,7 +480,7 @@ priv fn Lexer.conflict_marker(mut l: Lexer) -> bool {
     if l.pos.column != 1 { return false }
     let base = l.at("=======") || l.at("|||||||")
     if !base && !l.at("<<<<<<< ") && !l.at(">>>>>>> ") { return false }
-    report(mut l.result.errors, l.file, l.pos, 1185, "Merge conflict marker encountered.")
+    report(mut l.result.errors, l.file, l.pos.position(), 1185, "Merge conflict marker encountered.")
     let at_end = false
     while l.pos.offset < l.source.len() {
         while l.pos.offset < l.source.len() && !l.line_break() { l.step() }
@@ -528,7 +541,7 @@ priv fn Lexer.next_kind(mut l: Lexer) -> TokenKind {
     if b == 96 { return l.template(true) }
     if b == 47 && l.mode == .Normal && l.expression_start() { return l.regex() }
     if b >= 128 || b < 32 || b == 92 {
-        report(mut l.result.errors, l.file, l.pos, 1127, "Invalid character.")
+        report(mut l.result.errors, l.file, l.pos.position(), 1127, "Invalid character.")
     }
     let width = l.operator_width()
     if b < 128 { l.skip(width) } else { l.step() }
@@ -558,10 +571,10 @@ pub fn scan(file: str, source: str) -> Scan {
         let raw: view str = source[pos.offset..end]
         let text = raw.to_owned()
         if kind is .Identifier | .PrivateName && l.escaped { text = decode_escapes(text) }
-        l.result.tokens.push(Token { pos, end, kind, text: move text })
+        l.result.tokens.push(Token { pos: pos.position(), line: pos.line, end: end.to_u32(), kind, text: move text })
     }
     l.result.lines = l.pos.line.to_u64()
-    l.result.tokens.push(Token { kind: .End, text: "", pos: l.pos, end: l.pos.offset })
+    l.result.tokens.push(Token { kind: .End, text: "", pos: l.pos.position(), line: l.pos.line, end: l.pos.offset.to_u32() })
     move l.result
 }
 

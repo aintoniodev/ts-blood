@@ -1,11 +1,12 @@
 namespace tsblood
 
 test "scanner owns typed tokens and tracks UTF-16 columns across trivia" {
-    let result = scan("file.ts", "// ignored\r\n/*𝄞*/ const π = 0xff_ffn + .42e-3;")
+    let source = "// ignored\r\n/*𝄞*/ const π = 0xff_ffn + .42e-3;"
+    let result = scan("file.ts", source)
     assert result.errors.is_empty()
     assert result.tokens[0].kind == .Keyword
-    assert result.tokens[0].pos.line == 2
-    assert result.tokens[0].pos.column == 8
+    assert result.tokens[0].line == 2
+    assert place(source, result.tokens[0].pos).column == 8
     assert result.tokens[1].text == "π"
     assert result.tokens[3].kind == .BigInt
     assert result.tokens[3].text == "0xff_ffn"
@@ -64,43 +65,54 @@ test "malformed numeric separators, radix prefixes and fractional bigints" {
     assert s.errors[6].code == 1352
 }
 
-fn token_at(s: Scan, i: u64, line: u32, column: u32, text: str) -> bool {
+fn place(source: str, pos: Position) -> Cursor {
+    let cursor = Cursor {}
+    while cursor.offset < pos.offset { cursor.step(source, source) }
+    cursor
+}
+
+fn token_at(source: str, s: Scan, i: u64, line: u32, column: u32, text: str) -> bool {
     let t = s.tokens[i]
-    t.pos.line == line && t.pos.column == column && t.text == text
+    let at = place(source, t.pos)
+    at.line == line && t.line == line && at.column == column && t.text == text
 }
 
 test "columns count UTF-16 units around non-ASCII runs in comments, strings and names" {
-    let s = scan("a.ts", "/* é𝄞 */ aπb = '𝄞x' // 𝄞\r\n\tcafé;\rz\u{2028}w")
+    let source = "/* é𝄞 */ aπb = '𝄞x' // 𝄞\r\n\tcafé;\rz\u{2028}w"
+    let s = scan("a.ts", source)
     assert s.errors.is_empty()
-    assert token_at(s, 0, 1, 11, "aπb")
-    assert token_at(s, 1, 1, 15, "=")
-    assert token_at(s, 2, 1, 17, "'𝄞x'")
-    assert token_at(s, 3, 2, 2, "café")
-    assert token_at(s, 4, 2, 6, ";")
-    assert token_at(s, 5, 3, 1, "z")
-    assert token_at(s, 6, 4, 1, "w")
+    assert token_at(source, s, 0, 1, 11, "aπb")
+    assert token_at(source, s, 1, 1, 15, "=")
+    assert token_at(source, s, 2, 1, 17, "'𝄞x'")
+    assert token_at(source, s, 3, 2, 2, "café")
+    assert token_at(source, s, 4, 2, 6, ";")
+    assert token_at(source, s, 5, 3, 1, "z")
+    assert token_at(source, s, 6, 4, 1, "w")
     assert s.lines == 4
 }
 
 test "block comments end only at a real terminator and keep line counts" {
-    let s = scan("a.ts", "/** a * b\r\n * / 𝄞 **/ x /***/ y // end")
+    let source = "/** a * b\r\n * / 𝄞 **/ x /***/ y // end"
+    let s = scan("a.ts", source)
     assert s.errors.is_empty()
-    assert token_at(s, 0, 2, 13, "x")
-    assert token_at(s, 1, 2, 21, "y")
+    assert token_at(source, s, 0, 2, 13, "x")
+    assert token_at(source, s, 1, 2, 21, "y")
     assert s.tokens[2].kind == .End
 }
 
 test "templates and JSX text track lines, escapes and lone dollars" {
-    let t = scan("a.ts", "`$$a \\` 𝄞\n$${x}$$` + y")
+    let source = "`$$a \\` 𝄞\n$${x}$$` + y"
+    let t = scan("a.ts", source)
     assert t.errors.is_empty()
     assert t.tokens[0].kind == .TemplateHead
-    assert token_at(t, 1, 2, 3, "x")
+    assert token_at(source, t, 1, 2, 3, "x")
     assert t.tokens[2].kind == .TemplateTail
-    assert token_at(t, 3, 2, 8, "+")
-    let j = scan("a.tsx", "<a t=\"x\ny\">𝄞 hi\n  there{v}</a>")
+    assert token_at(source, t, 3, 2, 8, "+")
+    let markup = "<a t=\"x\ny\">𝄞 hi\n  there{v}</a>"
+    let j = scan("a.tsx", markup)
     assert j.errors.is_empty()
-    assert token_at(j, 6, 2, 4, "𝄞 hi\n  there")
-    assert token_at(j, 8, 3, 9, "v")
+    assert token_at(markup, j, 6, 2, 4, "𝄞 hi\n  there")
+    assert token_at(markup, j, 8, 3, 9, "v")
 }
 
 test "keywords are matched whole, and escaped names are cooked per token" {

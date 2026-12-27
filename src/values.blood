@@ -2,7 +2,7 @@ namespace tsblood
 
 // The declaration a name used as a value means. A type of the same name in a
 // nearer scope does not hide it.
-fn Program.value_key(p: Program, from: u64, name: str) -> Option<SymbolRef> {
+fn Program.value_key(p: Program, from: u32, name: str) -> Option<SymbolRef> {
     let id = from
     let first: Option<SymbolRef> = .None
     while true {
@@ -17,7 +17,7 @@ fn Program.value_key(p: Program, from: u64, name: str) -> Option<SymbolRef> {
 }
 
 @derive(Copy)
-struct Initializing { owner: u64, at: u64, is_static: bool }
+struct Initializing { owner: u64, at: u32, is_static: bool }
 
 fn Checker.identifier(mut c: Checker, p: Program, n: Node) -> TyId {
     if n.text == "undefined" { return TY_UNDEFINED }
@@ -67,11 +67,11 @@ priv fn in_own_initializer(decl: Node, n: Node) -> bool {
 // `let`, `const`, classes and enums do not exist before their declaration
 // runs. Code inside a function runs later.
 fn Checker.check_order(mut c: Checker, p: Program, n: Node, key: SymbolRef) {
-    let site = p.bindings.symbol(key).sites[0].clone()
+    let site = p.bindings.symbol(key).sites[0]
     if !(site.kind is .Variable | .Class | .Enum) || site.function_scoped || site.file != p.file_of(n) || site.pos.offset <= n.pos.offset && !in_own_initializer(p.decl(site), n) || key.scope_id == 0 && site.kind == .Variable && p.files[site.file].declaration { return }
     if c.initializing is .Some(member) && !member.is_static { return }
     let decl = p.decl(site)
-    if decl.flags.ambient || (site.kind == .Enum && decl.flags.constant) { return }
+    if decl.flags.has(IS_AMBIENT) || (site.kind == .Enum && decl.flags.has(IS_CONSTANT)) { return }
     let scope = n.scope_id
     while scope != key.scope_id && scope != 0 {
         if p.bindings.scopes[scope].kind is .Function | .Arrow | .Method | .Constructor { return }
@@ -94,7 +94,7 @@ fn Checker.check_order(mut c: Checker, p: Program, n: Node, key: SymbolRef) {
 priv fn Checker.check_member_order(mut c: Checker, p: Program, n: Node, base: TyId, field: FieldData) {
     let Option.Some(member) = c.initializing else { return }
     if field.owner == 0 || field.owner != member.owner || field.pos.offset < member.at || (c.pool.kind(base) == .Class) != member.is_static { return }
-    if field.flags.getter || field.flags.setter || field.flags.optional || c.pool.kind(field.ty) is .Function && c.pool.get(field.ty).bivariant { return }
+    if field.flags.has(IS_GETTER) || field.flags.has(IS_SETTER) || field.flags.has(IS_OPTIONAL) || c.pool.kind(field.ty) is .Function && c.pool.get(field.ty).bivariant { return }
     if !member.is_static && n.children[0].kind != .This { return }
     c.error(p, n, 2729, "Property '${n.text}' is used before its initialization.")
 }
@@ -263,7 +263,7 @@ fn Checker.initial(mut c: Checker, value: TyId, constant: bool) -> TyId {
 fn TyPool.plain(mut pool: TyPool, t: TyId) -> TyId {
     if pool.kind(t) == .Object { return pool.regular(t) }
     if pool.kind(t) != .Union { return t }
-    let any_fresh = for part in pool.get(t).parts { if pool.kind(part) == .Object && pool.get(part).fresh { break true } } else { false }
+    let any_fresh = for part in pool.parts(t) { if pool.kind(part) == .Object && pool.get(part).fresh { break true } } else { false }
     if !any_fresh { return t }
     let result = ty(.Union)
     for i in 0..pool.arity(t) {
@@ -285,7 +285,7 @@ priv fn Checker.evaluate_symbol(mut c: Checker, p: Program, key: SymbolRef) -> T
     }
     if !functions.parts.is_empty() {
         if functions.parts.len() == 1 {
-            let one = c.pool.get(functions.parts[0]).to_owned()
+            let one = c.pool.thaw(functions.parts[0])
             one.target = .Some(key)
             return c.pool.alloc(move one)
         }
@@ -319,31 +319,32 @@ fn Checker.own_symbol(mut c: Checker, n: Node) -> TyId { c.pool.alloc(TyData { k
 
 // A variable or parameter, or one name out of the pattern it declares.
 priv fn Checker.declared_value(mut c: Checker, p: Program, key: SymbolRef, site: Site) -> TyId {
+    let path = p.bindings.path(site.file, site.trail)
     let node: view Node = p.files[site.file].tree
     let at = 0u64
     let loop_depth: Option<u64> = .None
-    for i in 0..site.trail.len() {
-        node = node.children[site.trail[i]]
-        if node.kind is .ForOf | .ForIn && site.trail.len() > i + 1 && site.trail[i + 1] == 0 { loop_depth = .Some(i + 1) }
+    for i in 0..path.len() {
+        node = node.children[path[i]]
+        if node.kind is .ForOf | .ForIn && path.len() > i + 1 && path[i + 1] == 0 { loop_depth = .Some(i + 1) }
         else if node.kind is .Block { loop_depth = .None }
         if node.kind is .Variable | .Parameter { at = i + 1 }
     }
     if at == 0 { return TY_ANY }
-    let root = follow_site(p.files[site.file].tree, site.trail[0..at].to_vec(), 0)
+    let root = follow_site(p.files[site.file].tree, path[0..at], 0)
     let value = if root.has(.Annotation) { c.annotation(p, root) }
         else if root.child(.Initializer) is .Some(init) {
-            if c.implicit && !root.flags.constant && nothing_yet(init.children[0]) { return TY_ANY }
-            let written = if root.flags.constant && makes_symbol(init.children[0]) { c.own_symbol(root) } else { c.expression(p, init.children[0]) }
-            c.expandable(p, key, c.initial(written, root.flags.constant))
+            if c.implicit && !root.flags.has(IS_CONSTANT) && nothing_yet(init.children[0]) { return TY_ANY }
+            let written = if root.flags.has(IS_CONSTANT) && makes_symbol(init.children[0]) { c.own_symbol(root) } else { c.expression(p, init.children[0]) }
+            c.expandable(p, key, c.initial(written, root.flags.has(IS_CONSTANT)))
         } else if loop_depth is .Some(depth) {
-            let around = follow_site(p.files[site.file].tree, site.trail[0..depth].to_vec(), 0)
+            let around = follow_site(p.files[site.file].tree, path[0..depth], 0)
             if around.kind == .ForIn { let over = c.expression(p, around.children[1]); c.loop_key(p, over) } else {
                 let source = c.expression(p, around.children[1])
-                c.iterated(p, source, around.flags.is_async) ?? TY_ANY
+                c.iterated(p, source, around.flags.has(IS_ASYNC)) ?? TY_ANY
             }
         } else { TY_ANY }
-    if root.flags.optional && c.nulls { value = c.pool.either(value, TY_UNDEFINED) }
-    if at == site.trail.len() { return value }
+    if root.flags.has(IS_OPTIONAL) && c.nulls { value = c.pool.either(value, TY_UNDEFINED) }
+    if at == path.len() { return value }
     let mark = c.locals.len()
     c.bind_pattern(p, root, value)
     let found = find_value(c.locals, key) ?? TY_ANY
@@ -405,7 +406,7 @@ fn Checker.member(mut c: Checker, p: Program, n: Node) -> TyId {
     let base = c.expression(p, n.children[0])
     if writing { base = c.pool.unwritten(base) }
     let nullish = c.nulls && (c.pool.has_kind(base, .Null) || c.pool.has_kind(base, .Undefined))
-    let optional = n.flags.optional
+    let optional = n.flags.has(IS_OPTIONAL)
     // `a?.b.c` stops as a whole, so `.c` never sees the undefined `?.` adds.
     let chained = !optional && chain_optional(n.children[0])
     let stops = false
@@ -462,7 +463,7 @@ priv fn Checker.element_access(mut c: Checker, p: Program, n: Node, base: TyId) 
     // Any string may be a member an object literal does not have.
     if c.pool.kind(object) == .Object && c.pool.get(object).target.is_none() && c.pool.get(object).node == 0 && !c.pool.get(object).lazy && c.pool.kind(key) is .String | .Number {
         let all = ty(.Union)
-        for i in 0..c.pool.get(object).fields.len() { c.pool.include(mut all, c.force(p, c.pool.field_type(object, i))) }
+        for i in 0..c.pool.fields(object).len() { c.pool.include(mut all, c.force(p, c.pool.field_type(object, i))) }
         c.pool.include(mut all, TY_UNDEFINED)
         return c.pool.collapse(move all)
     }
@@ -481,7 +482,7 @@ priv fn Checker.within(mut c: Checker, p: Program, field: FieldData, through_thi
     for i in 0..c.receivers.len() {
         let target = c.pool.get(c.receivers[i]).target
         if owner_id(target) == field.owner { return true }
-        if field.flags.visibility == .Protected {
+        if field.flags.visibility() == .Protected {
             if through_this { return true }
             if target is .Some(key) && c.extends_owner(p, key, field.owner) { return true }
         }
@@ -490,7 +491,7 @@ priv fn Checker.within(mut c: Checker, p: Program, field: FieldData, through_thi
 }
 
 // Whether a class around this scope has a member `#name`.
-priv fn Program.declares_around(p: Program, scope_id: u64, name: str, owner: u64) -> bool {
+priv fn Program.declares_around(p: Program, scope_id: u32, name: str, owner: u64) -> bool {
     let id = scope_id
     while id != 0 {
         if p.bindings.scopes[id].kind == .Class {
@@ -530,8 +531,8 @@ fn Checker.read_property(mut c: Checker, p: Program, n: Node, base: TyId) -> TyI
         return if p.bindings.own(0, n.text) is .Some(key) && p.bindings.symbol(key).value { c.value(p, p.follow(key)) } else { TY_ANY }
     }
     if c.find_field(p, base, name) is .Some(field) {
-        if field.flags.visibility != .Public && !c.within(p, field, n.children[0].kind is .This | .Super) {
-            if field.flags.visibility == .Private {
+        if field.flags.visibility() != .Public && !c.within(p, field, n.children[0].kind is .This | .Super) {
+            if field.flags.visibility() == .Private {
                 c.error(p, n, 2341, "Property '${n.text}' is private and only accessible within class '${c.show(base)}'.")
             } else {
                 c.error(p, n, 2445, "Property '${n.text}' is protected and only accessible within class '${c.show(base)}' and its subclasses.")
@@ -541,7 +542,7 @@ fn Checker.read_property(mut c: Checker, p: Program, n: Node, base: TyId) -> TyI
             if !p.declares_around(n.scope_id, n.text, field.owner) { c.error(p, n, 18013, "Property '${n.text}' is not accessible outside class '${c.show(base)}' because it has a private identifier.") }
         }
         if c.initializing.is_some() && c.quiet == 0 { c.check_member_order(p, n, base, field) }
-        return if field.flags.optional && c.nulls { c.pool.either(field.ty, TY_UNDEFINED) } else { field.ty }
+        return if field.flags.has(IS_OPTIONAL) && c.nulls { c.pool.either(field.ty, TY_UNDEFINED) } else { field.ty }
     }
     if c.index_for(p, base, name) is .Some(field) { return field.ty }
     if kind == .Never { c.error(p, n, 2339, "Property '${n.text}' does not exist on type 'never'."); return TY_ANY }

@@ -108,8 +108,8 @@ fn Checker.assignable(mut c: Checker, p: Program, source: TyId, target: TyId) ->
 // What stays the same when a declaration is expanded again with other arguments.
 priv fn Checker.identity(c: Checker, t: TyId) -> u64 {
     let data = c.pool.get(t)
-    if data.node > 0 { return data.node }
-    if data.kind == .Object && !data.parts.is_empty() { return owner_id(data.target) }
+    if data.node > 0 { return data.node.to_u64() }
+    if data.kind == .Object && !c.pool.parts(t).is_empty() { return owner_id(data.target) }
     0
 }
 
@@ -160,15 +160,15 @@ priv fn Checker.relate_primitives(mut c: Checker, p: Program, s: TyId, t: TyId) 
 
 // Whether every text one template describes also fits the other.
 priv fn Checker.template_within(mut c: Checker, p: Program, s: TyId, t: TyId) -> bool {
-    let count = c.pool.get(t).fields.len()
-    let head = c.pool.text(c.pool.get(t).fields[0].name)
-    let own = c.pool.text(c.pool.get(s).fields[0].name)
+    let count = c.pool.fields(t).len()
+    let head = c.pool.text(c.pool.fields(t)[0].name)
+    let own = c.pool.text(c.pool.fields(s)[0].name)
     let tail = c.pool.text(c.pool.get(t).name)
-    if count == 1 { return own.starts_with(head) && c.pool.text(c.pool.get(s).name).ends_with(tail) && c.pool.kind(c.pool.get(t).fields[0].ty) == .String }
-    if count != c.pool.get(s).fields.len() || c.pool.get(s).name != c.pool.get(t).name { return false }
+    if count == 1 { return own.starts_with(head) && c.pool.text(c.pool.get(s).name).ends_with(tail) && c.pool.kind(c.pool.field_type(t, 0)) == .String }
+    if count != c.pool.fields(s).len() || c.pool.get(s).name != c.pool.get(t).name { return false }
     for i in 0..count {
-        let a = c.pool.get(s).fields[i]
-        let b = c.pool.get(t).fields[i]
+        let a = c.pool.fields(s)[i]
+        let b = c.pool.fields(t)[i]
         if a.name != b.name || !c.assignable(p, a.ty, b.ty) { return false }
     }
     true
@@ -185,11 +185,11 @@ priv fn Checker.relate(mut c: Checker, p: Program, s: TyId, t: TyId) -> bool {
     }
     if c.relation == .Strict && from == .Object && c.pool.get(s).fresh && to is .Object | .Union | .Intersection {
         // A literal with more members than the other type is not a case of it.
-        for i in 0..c.pool.get(s).fields.len() { let field = c.pool.get(s).fields[i]; if !field.index && !c.known_property(p, t, field.name) { return false } }
+        for i in 0..c.pool.fields(s).len() { let field = c.pool.fields(s)[i]; if !field.index && !c.known_property(p, t, field.name) { return false } }
         return c.assignable(p, c.pool.regular(s), t)
     }
     // `{}` as a literal says less than a type with members, not more.
-    if c.relation == .Strict && to == .Object && from == .Object && c.pool.get(t).fresh && c.pool.get(t).fields.is_empty() && !c.pool.get(c.shape(p, s)).fields.is_empty() { return false }
+    if c.relation == .Strict && to == .Object && from == .Object && c.pool.get(t).fresh && c.pool.fields(t).is_empty() && !c.pool.fields(c.shape(p, s)).is_empty() { return false }
     if to == .Intersection {
         // Only the whole can be too weak to say anything about `s`.
         if from == .Object && c.unlike_weak(p, s, t) { return false }
@@ -283,19 +283,19 @@ priv fn Checker.relate_to_union(mut c: Checker, p: Program, s: TyId, t: TyId) ->
 // has to find a member of its own.
 priv fn Checker.by_discriminant(mut c: Checker, p: Program, s: TyId, t: TyId) -> bool {
     let whole = c.shape(p, s)
-    for i in 0..c.pool.get(whole).fields.len() {
-        let field = c.pool.get(whole).fields[i]
+    for i in 0..c.pool.fields(whole).len() {
+        let field = c.pool.fields(whole)[i]
         if field.index { continue }
         let choices = c.force(p, field.ty)
         if choices != TY_BOOLEAN && !(c.pool.kind(choices) == .Union && c.pool.get(choices).units) { continue }
-        let values: Vec<TyId> = if choices == TY_BOOLEAN { [TY_FALSE, TY_TRUE] } else { c.pool.get(choices).parts.clone() }
+        let values: Vec<TyId> = if choices == TY_BOOLEAN { [TY_FALSE, TY_TRUE] } else { c.pool.parts(choices).to_vec() }
         if values.len() > 25 { continue }
         let discriminates = for j in 0..c.pool.arity(t) {
             if c.find_own(p, c.pool.part(t, j), field.name) is .Some(tag) && c.unit_like(tag.ty) { break true }
         } else { false }
         if !discriminates { continue }
         let all = for value in values {
-            let one = c.pool.get(whole).to_owned()
+            let one = c.pool.thaw(whole)
             one.target = .None
             one.fields[i].ty = value
             let narrowed = c.pool.alloc(move one)
@@ -329,7 +329,7 @@ priv fn Checker.relate_to_open(mut c: Checker, p: Program, s: TyId, t: TyId) -> 
             }
             let bound = if c.pool.get(key).open { c.apparent(p, key) } else { key }
             if c.pool.get(object).open || c.pool.kind(bound) == .Unknown { return false }
-            let keys: Vec<TyId> = if c.pool.kind(bound) == .Union { c.pool.get(bound).parts.clone() } else { [bound] }
+            let keys: Vec<TyId> = if c.pool.kind(bound) == .Union { c.pool.parts(bound).to_vec() } else { [bound] }
             for one in keys {
                 if loose && (one == TY_STRING || one == TY_SYMBOL || c.key_name(one) is .Some(name) && c.find_own(p, object, name).is_none()) { return false }
                 let Option.Some(value) = c.indexed(p, object, one) else { return false }
@@ -362,7 +362,7 @@ priv fn Checker.renamed_keys(mut c: Checker, p: Program, t: TyId) -> Option<TyId
     let frame = c.enter_env(t)
     // Its own parameter ranges over C as it reads here, not in the alias.
     let own = p.bindings.parameter_key(scope, n.text)
-    c.bind_type(own, c.pool.alloc(TyData { kind: .Variable, name: c.pool.intern(n.text), target: .Some(own), env: c.pool.get(t).env.clone() }))
+    c.bind_type(own, c.pool.alloc(TyData { kind: .Variable, name: c.pool.intern(n.text), target: .Some(own), env: c.pool.env(t).to_vec() }))
     let names = c.type_of(p, written.children[0])
     c.close_env(frame)
     .Some(c.force(p, names))
@@ -382,8 +382,8 @@ priv fn Checker.branches_fit(mut c: Checker, p: Program, s: TyId, t: TyId) -> bo
 priv fn Checker.same_conditional(mut c: Checker, p: Program, s: TyId, t: TyId) -> bool {
     let left = c.pool.get(s).node
     let right = c.pool.get(t).node
-    if left == right && c.pool.get(s).env.len() == c.pool.get(t).env.len() {
-        let all = for i in 0..c.pool.get(s).env.len() { if !c.by_capture(p, s, t, i) { break false } } else { true }
+    if left == right && c.pool.env(s).len() == c.pool.env(t).len() {
+        let all = for i in 0..c.pool.env(s).len() { if !c.by_capture(p, s, t, i) { break false } } else { true }
         if all { return true }
     }
     // `infer` types of two conditionals are never the same ones.
@@ -409,10 +409,10 @@ priv fn Checker.by_capture(mut c: Checker, p: Program, s: TyId, t: TyId, i: u64)
 
 priv fn Checker.capture_variance(mut c: Checker, p: Program, sample: TyId, i: u64) -> u64 {
     let scope = c.pool.get(sample).node
-    let key = SymbolRef { scope_id: scope, index: i }
+    let key = symbol_at(scope, i)
     if c.scope_variances.lookup(key) is .Some(known) { return known }
     c.scope_variances.insert(key, MEASURING)
-    let env = c.pool.get(sample).env.clone()
+    let env = c.pool.env(sample).to_vec()
     for item in mut env {
         let name = if item.key.scope_id < p.bindings.scopes.len() { p.bindings.symbol(item.key).name.clone() } else { "this" }
         item.value = c.pool.variable(item.key, name)
@@ -463,7 +463,7 @@ fn Checker.conditional_parts(mut c: Checker, p: Program, t: TyId) -> Vec<TyId> {
     let frame = c.enter_env(t)
     // The same `infer V` is one parameter in every use of the type.
     for i in 0..p.bindings.scopes[scope].symbols.len() {
-        let key = SymbolRef { scope_id: scope, index: i }
+        let key = symbol_at(scope, i)
         c.bind_type(key, c.pool.variable(key, p.bindings.symbol(key).name))
     }
     let out: Vec<TyId> = []
@@ -509,31 +509,31 @@ priv fn Checker.exactly(mut c: Checker, p: Program, left: TyId, right: TyId, mut
         .Tuple => {
             if count != c.pool.arity(b) { return false }
             for i in 0..count {
-                let own = c.pool.get(a).fields[i].flags
-                let other = c.pool.get(b).fields[i].flags
-                if own.optional != other.optional || own.rest != other.rest || !c.exactly(p, c.pool.part(a, i), c.pool.part(b, i), mut seen) { return false }
+                let own = c.pool.fields(a)[i].flags
+                let other = c.pool.fields(b)[i].flags
+                if own.has(IS_OPTIONAL) != other.has(IS_OPTIONAL) || own.has(IS_REST) != other.has(IS_REST) || !c.exactly(p, c.pool.part(a, i), c.pool.part(b, i), mut seen) { return false }
             }
             true
         },
         .Template => {
-            if c.pool.get(a).name != c.pool.get(b).name || c.pool.get(a).fields.len() != c.pool.get(b).fields.len() { return false }
-            for i in 0..c.pool.get(a).fields.len() {
-                if c.pool.get(a).fields[i].name != c.pool.get(b).fields[i].name || !c.exactly(p, c.pool.field_type(a, i), c.pool.field_type(b, i), mut seen) { return false }
+            if c.pool.get(a).name != c.pool.get(b).name || c.pool.fields(a).len() != c.pool.fields(b).len() { return false }
+            for i in 0..c.pool.fields(a).len() {
+                if c.pool.fields(a)[i].name != c.pool.fields(b)[i].name || !c.exactly(p, c.pool.field_type(a, i), c.pool.field_type(b, i), mut seen) { return false }
             }
             true
         },
         .Function | .Construct => {
-            if count != c.pool.arity(b) || c.pool.get(a).fields.len() != c.pool.get(b).fields.len() { return false }
+            if count != c.pool.arity(b) || c.pool.fields(a).len() != c.pool.fields(b).len() { return false }
             let other = b
             if count > 1 {
                 let args: Vec<TyId> = []
                 for i in 1..count { args.push(c.pool.part(a, i)) }
                 other = c.explicit(p, b, args)
             }
-            for i in 0..c.pool.get(a).fields.len() {
-                let mine = c.pool.get(a).fields[i].flags
-                let theirs = c.pool.get(other).fields[i].flags
-                if mine.optional != theirs.optional || mine.rest != theirs.rest || !c.exactly(p, c.pool.field_type(a, i), c.pool.field_type(other, i), mut seen) { return false }
+            for i in 0..c.pool.fields(a).len() {
+                let mine = c.pool.fields(a)[i].flags
+                let theirs = c.pool.fields(other)[i].flags
+                if mine.has(IS_OPTIONAL) != theirs.has(IS_OPTIONAL) || mine.has(IS_REST) != theirs.has(IS_REST) || !c.exactly(p, c.pool.field_type(a, i), c.pool.field_type(other, i), mut seen) { return false }
             }
             c.exactly(p, c.pool.result(a), c.pool.result(other), mut seen)
         },
@@ -553,20 +553,20 @@ priv fn Checker.exactly(mut c: Checker, p: Program, left: TyId, right: TyId, mut
             }
             let own = c.shape(p, a)
             let other = c.shape(p, b)
-            if c.pool.get(own).fields.len() != c.pool.get(other).fields.len() { return false }
-            for i in 0..c.pool.get(own).fields.len() {
-                let mine = c.pool.get(own).fields[i]
+            if c.pool.fields(own).len() != c.pool.fields(other).len() { return false }
+            for i in 0..c.pool.fields(own).len() {
+                let mine = c.pool.fields(own)[i]
                 let match_at: Option<u64> = .None
-                for j in 0..c.pool.get(other).fields.len() {
-                    let theirs = c.pool.get(other).fields[j]
+                for j in 0..c.pool.fields(other).len() {
+                    let theirs = c.pool.fields(other)[j]
                     if theirs.name == mine.name && theirs.index == mine.index { match_at = .Some(j); break }
                 }
                 let Option.Some(j) = match_at else { return false }
-                let theirs = c.pool.get(other).fields[j]
-                if mine.flags.optional != theirs.flags.optional || mine.flags.readonly != theirs.flags.readonly || mine.flags.visibility != theirs.flags.visibility { return false }
-                if mine.flags.visibility != .Public && mine.owner != theirs.owner { return false }
+                let theirs = c.pool.fields(other)[j]
+                if mine.flags.has(IS_OPTIONAL) != theirs.flags.has(IS_OPTIONAL) || mine.flags.has(IS_READONLY) != theirs.flags.has(IS_READONLY) || mine.flags.visibility() != theirs.flags.visibility() { return false }
+                if mine.flags.visibility() != .Public && mine.owner != theirs.owner { return false }
                 // An optional member may be undefined whether or not that is written.
-                let implied = mine.flags.optional && c.nulls && !mine.index
+                let implied = mine.flags.has(IS_OPTIONAL) && c.nulls && !mine.index
                 let mine_whole = if implied { c.pool.either(c.force(p, mine.ty), TY_UNDEFINED) } else { mine.ty }
                 let their_whole = if implied { c.pool.either(c.force(p, theirs.ty), TY_UNDEFINED) } else { theirs.ty }
                 if !c.exactly(p, mine_whole, their_whole, mut seen) { return false }
@@ -580,8 +580,8 @@ priv fn Checker.exactly(mut c: Checker, p: Program, left: TyId, right: TyId, mut
 
 // Two waiting types written in one place whose type parameters stand for the same.
 priv fn Checker.same_capture(mut c: Checker, p: Program, a: TyId, b: TyId, mut seen: Vec<TypePair>) -> bool {
-    if c.pool.get(a).node == 0 || c.pool.get(a).node != c.pool.get(b).node || c.pool.get(a).env.len() != c.pool.get(b).env.len() { return false }
-    for i in 0..c.pool.get(a).env.len() { if !c.exactly(p, c.pool.bound(a, i), c.pool.bound(b, i), mut seen) { return false } }
+    if c.pool.get(a).node == 0 || c.pool.get(a).node != c.pool.get(b).node || c.pool.env(a).len() != c.pool.env(b).len() { return false }
+    for i in 0..c.pool.env(a).len() { if !c.exactly(p, c.pool.bound(a, i), c.pool.bound(b, i), mut seen) { return false } }
     true
 }
 
@@ -603,27 +603,26 @@ priv fn Checker.relate_lists(mut c: Checker, p: Program, s: TyId, t: TyId) -> bo
         let element = c.pool.part(t, 0)
         return c.assignable(p, c.element_of(p, s) ?? TY_ANY, element)
     }
-    let want = c.pool.get(t)
-    let open_end = want.rest_at().is_some()
-    let required = want.min_args()
+    let open_end = c.pool.rest_at(t).is_some()
+    let required = c.pool.min_args(t)
     if from == .Array { return required == 0 && open_end && c.assignable(p, c.pool.part(s, 0), c.element_of(p, t) ?? TY_ANY) }
     let given = c.pool.arity(s)
-    let count = want.parts.len()
-    let more = c.pool.get(s).rest_at().is_some()
-    if c.pool.get(s).min_args() < required || (more && !open_end) || (given > count && !open_end) { return false }
+    let count = c.pool.arity(t)
+    let more = c.pool.rest_at(s).is_some()
+    if c.pool.min_args(s) < required || (more && !open_end) || (given > count && !open_end) { return false }
     if more && open_end && given == count {
         for i in 0..given { if !c.assignable(p, c.pool.part(s, i), c.pool.part(t, i)) { return false } }
         return true
     }
     // Elements after a rest line up from the end.
-    let rest = c.pool.get(t).rest_at() ?? count
+    let rest = c.pool.rest_at(t) ?? count
     let tail = if open_end { count - rest - 1 } else { 0u64 }
     for i in 0..given {
-        let part = if c.pool.get(s).fields[i].flags.rest { c.element_of(p, c.pool.part(s, i)) ?? TY_ANY } else { c.pool.part(s, i) }
+        let part = if c.pool.fields(s)[i].flags.has(IS_REST) { c.element_of(p, c.pool.part(s, i)) ?? TY_ANY } else { c.pool.part(s, i) }
         let wanted = if i < rest { c.tuple_element(p, t, i) ?? TY_ANY }
             else if i + tail >= given { c.pool.part(t, count + i - given) }
             else { c.element_of(p, c.pool.part(t, rest)) ?? c.pool.part(t, rest) }
-        if i < rest && c.pool.get(t).fields[i].flags.optional == false && c.pool.get(s).fields[i].flags.optional { return false }
+        if i < rest && c.pool.fields(t)[i].flags.has(IS_OPTIONAL) == false && c.pool.fields(s)[i].flags.has(IS_OPTIONAL) { return false }
         if !c.assignable(p, part, wanted) { return false }
     }
     true
@@ -676,14 +675,14 @@ priv fn Checker.relate_to_mapped(mut c: Checker, p: Program, s: TyId, t: TyId) -
     let n = p.node_at(scope)
     if c.pool.get(s).node == scope {
         let same = true
-        for i in 0..std.num.min(c.pool.get(s).env.len(), c.pool.get(t).env.len()) { same = same && c.identical(p, c.pool.bound(s, i), c.pool.bound(t, i)) }
+        for i in 0..std.num.min(c.pool.env(s).len(), c.pool.env(t).len()) { same = same && c.identical(p, c.pool.bound(s, i), c.pool.bound(t, i)) }
         if same { return true }
     }
     if n.has(.Remap) { return false }
     if c.pool.get(s).open && c.pool.kind(s) == .Object {
         // Two waiting mapped types compare by their keys and what they map to.
         let from = p.node_at(c.pool.get(s).node)
-        if !from.has(.Remap) && (from.flags.optional == n.flags.optional || n.flags.optional) && from.flags.remove_optional == n.flags.remove_optional {
+        if !from.has(.Remap) && (from.flags.has(IS_OPTIONAL) == n.flags.has(IS_OPTIONAL) || n.flags.has(IS_OPTIONAL)) && from.flags.has(IS_REMOVE_OPTIONAL) == n.flags.has(IS_REMOVE_OPTIONAL) {
             let shared = c.pool.variable(p.bindings.parameter_key(scope, n.text), n.text)
             let inner = c.enter_env(s)
             let given = c.type_of(p, from.children[0])
@@ -705,7 +704,7 @@ priv fn Checker.relate_to_mapped(mut c: Checker, p: Program, s: TyId, t: TyId) -
     let template = c.annotation(p, n)
     c.close_env(frame)
     let own = c.keys_of(p, s)
-    if !n.flags.optional && !c.assignable(p, keys, own) { return false }
+    if !n.flags.has(IS_OPTIONAL) && !c.assignable(p, keys, own) { return false }
     let value = c.pool.alloc(TyData { kind: .Indexed, parts: [s, variable] })
     template == value || c.assignable(p, value, template)
 }
@@ -753,8 +752,8 @@ priv fn Program.declared_variance(p: Program, key: SymbolRef, i: u64) -> Option<
     let params = p.generic_decl(key)?.child(.TypeParameters)?
     if i >= params.children.len() { return .None }
     let flags = params.children[i].flags
-    if !flags.consumed && !flags.produced { return .None }
-    .Some((if flags.produced && !flags.consumed { 1u64 } else { 0 }) | (if flags.consumed && !flags.produced { 2u64 } else { 0 }))
+    if !flags.has(IS_CONSUMED) && !flags.has(IS_PRODUCED) { return .None }
+    .Some((if flags.has(IS_PRODUCED) && !flags.has(IS_CONSUMED) { 1u64 } else { 0 }) | (if flags.has(IS_CONSUMED) && !flags.has(IS_PRODUCED) { 2u64 } else { 0 }))
 }
 
 // What a class or interface extends, with its own arguments filled in.
@@ -763,7 +762,7 @@ priv fn Checker.bases_of(mut c: Checker, p: Program, t: TyId) -> Vec<TyId> {
     let out: Vec<TyId> = []
     let .Some(key) = c.pool.get(t).target else { return move out }
     c.bases.insert(t, [])
-    let args = c.pool.get(t).parts.clone()
+    let args = c.pool.parts(t).to_vec()
     for site in p.bindings.symbol(key).sites {
         if !(site.kind is .Interface | .Class) { continue }
         let decl = p.decl(site)
@@ -822,9 +821,9 @@ priv fn Checker.structural(mut c: Checker, p: Program, s: TyId, t: TyId) -> bool
     let from = c.pool.kind(s)
     let want = c.shape(p, t)
     // With `[key: string]: any` beside it, no index signature of any asks for anything.
-    let everything = for field in c.pool.get(want).fields { if field.index && field.name == NAME_STRING { break true } } else { false }
-    for i in 0..c.pool.get(want).fields.len() {
-        let field = c.pool.get(want).fields[i]
+    let everything = for field in c.pool.fields(want) { if field.index && field.name == NAME_STRING { break true } } else { false }
+    for i in 0..c.pool.fields(want).len() {
+        let field = c.pool.fields(want)[i]
         if field.index { if !(everything && c.relation != .Strict && from.object_like() && c.force(p, field.ty) == TY_ANY) && !c.relate_index(p, s, field) { return false }; continue }
         if field.name == NAME_CALL || field.name == NAME_NEW {
             if !c.has_signatures(p, s, t, field.ty, field.name == NAME_NEW) { return false }
@@ -832,18 +831,18 @@ priv fn Checker.structural(mut c: Checker, p: Program, s: TyId, t: TyId) -> bool
         }
         if from == .Class && field.name == NAME_PROTOTYPE { continue }
         let .Some(have) = c.find_field(p, s, field.name) else {
-            if field.flags.optional && (!(c.relation is .Subtype | .Strict) || c.pool.get(s).literal || from == .Tuple || from == .Array && c.pool.part(s, 0) == TY_NEVER) { continue }
+            if field.flags.has(IS_OPTIONAL) && (!(c.relation is .Subtype | .Strict) || c.pool.get(s).literal || from == .Tuple || from == .Array && c.pool.part(s, 0) == TY_NEVER) { continue }
             return false
         }
-        if have.flags.optional && !field.flags.optional && c.relation != .Compare { return false }
-        if (have.flags.visibility != .Public || field.flags.visibility != .Public) && have.owner != field.owner {
+        if have.flags.has(IS_OPTIONAL) && !field.flags.has(IS_OPTIONAL) && c.relation != .Compare { return false }
+        if (have.flags.visibility() != .Public || field.flags.visibility() != .Public) && have.owner != field.owner {
             // A subclass may redeclare what is protected in its base.
-            if have.flags.visibility == .Private || field.flags.visibility != .Protected { return false }
+            if have.flags.visibility() == .Private || field.flags.visibility() != .Protected { return false }
             let derived = if c.pool.get(c.apparent(p, s)).target is .Some(key) { c.extends_owner(p, key, field.owner) } else { false }
             if !derived { return false }
         }
         let wanted = c.force(p, field.ty)
-        if field.flags.optional && c.nulls { wanted = c.pool.either(wanted, TY_UNDEFINED) }
+        if field.flags.has(IS_OPTIONAL) && c.nulls { wanted = c.pool.either(wanted, TY_UNDEFINED) }
         if !c.assignable(p, have.ty, wanted) { return false }
         if c.overflowed() { return true }
     }
@@ -863,13 +862,13 @@ priv fn Checker.relate_index(mut c: Checker, p: Program, s: TyId, want: FieldDat
         return true
     }
     let whole = c.shape(p, s)
-    for i in 0..c.pool.get(whole).fields.len() {
-        let have = c.pool.get(whole).fields[i]
+    for i in 0..c.pool.fields(whole).len() {
+        let have = c.pool.fields(whole)[i]
         if have.index || (want.name == NAME_NUMBER && !numeric_key(c.pool.text(have.name))) { continue }
         if (want.name == NAME_SYMBOL) != symbol_name(c.pool.text(have.name)) { continue }
         if !(want.name == NAME_STRING || want.name == NAME_NUMBER || want.name == NAME_SYMBOL) { continue }
         let value = c.force(p, have.ty)
-        if have.flags.optional { value = c.without_undefined(p, value) }
+        if have.flags.has(IS_OPTIONAL) { value = c.without_undefined(p, value) }
         if !c.assignable(p, value, wanted) { return false }
     }
     true
@@ -883,8 +882,8 @@ priv fn Checker.same_origin(c: Checker, s: TyId, t: TyId) -> bool {
     if a.kind != b.kind || a.node != b.node { return false }
     if a.kind == .Object { return a.node > 0 || (a.target.is_some() && a.target == b.target) }
     if a.kind != .Overloads { return a.node > 0 }
-    if a.parts.len() != b.parts.len() { return false }
-    for i in 0..a.parts.len() { if c.pool.get(a.parts[i]).node == 0 || c.pool.get(a.parts[i]).node != c.pool.get(b.parts[i]).node { return false } }
+    if c.pool.arity(s) != c.pool.arity(t) { return false }
+    for i in 0..c.pool.arity(s) { if c.pool.get(c.pool.parts(s)[i]).node == 0 || c.pool.get(c.pool.parts(s)[i]).node != c.pool.get(c.pool.parts(t)[i]).node { return false } }
     true
 }
 
@@ -920,7 +919,7 @@ priv fn Checker.lone_signature(mut c: Checker, p: Program, t: TyId) -> Option<Ty
     let base = c.pool.non_nullable(t)
     if c.pool.kind(base) == .Object {
         let whole = c.shape(p, base)
-        if c.pool.get(whole).fields.len() != 1 || c.pool.get(whole).fields[0].name != NAME_CALL || c.pool.get(whole).fields[0].index { return .None }
+        if c.pool.fields(whole).len() != 1 || c.pool.fields(whole)[0].name != NAME_CALL || c.pool.fields(whole)[0].index { return .None }
     } else if c.pool.kind(base) != .Function { return .None }
     let all = c.signatures_of(p, base, false)
     if all.len() != 1 || c.pool.arity(all[0]) != 1 || c.pool.kind(c.force(p, c.pool.result(all[0]))) == .Predicate { return .None }
@@ -948,12 +947,12 @@ priv fn Checker.relate_signatures(mut c: Checker, p: Program, source: TyId, targ
             let args: Vec<TyId> = []
             for i in 1..c.pool.arity(t) { args.push(c.pool.part(t, i)) }
             let renamed = c.explicit(p, s, args)
-            let open = c.pool.get(t).to_owned()
+            let open = c.pool.thaw(t)
             open.parts.truncate(1)
             let wanted = c.pool.alloc(move open)
             if c.relate_plain(p, renamed, wanted, callback) { return true }
         }
-        let plain = c.pool.get(t).to_owned()
+        let plain = c.pool.thaw(t)
         plain.parts.truncate(1)
         t = if erase { c.erased(p, t) } else { c.pool.alloc(move plain) }
     }
@@ -963,12 +962,12 @@ priv fn Checker.relate_signatures(mut c: Checker, p: Program, source: TyId, targ
 
 // Two signatures without type parameters of their own.
 priv fn Checker.relate_plain(mut c: Checker, p: Program, s: TyId, t: TyId, callback: Callback) -> bool {
-    let given = c.pool.get(s).fields.len()
-    let wanted = c.pool.get(t).fields.len()
-    let rest = c.pool.get(t).variadic()
+    let given = c.pool.fields(s).len()
+    let wanted = c.pool.fields(t).len()
+    let rest = c.pool.variadic(t)
     if (if c.relation == .Strict { given } else { c.required_count(p, s) }) > wanted && !rest { return false }
     let loose = c.pool.get(t).bivariant || c.pool.get(s).bivariant || !c.strict
-    for i in 0..if c.pool.get(s).variadic() { std.num.max(given, wanted) } else { given } {
+    for i in 0..if c.pool.variadic(s) { std.num.max(given, wanted) } else { given } {
         if i >= wanted && !rest { break }
         let own = c.parameter_at(p, s, i) ?? break
         let other = c.parameter_at(p, t, i) ?? break
@@ -992,11 +991,11 @@ fn Checker.erased(mut c: Checker, p: Program, sig: TyId) -> TyId {
 
 // The least number of arguments; trailing ones that accept void do not count.
 fn Checker.required_count(mut c: Checker, p: Program, sig: TyId) -> u64 {
-    let least = c.pool.get(sig).min_args()
-    if c.pool.get(sig).variadic() {
-        let last = c.pool.get(sig).fields.len() - 1
+    let least = c.pool.min_args(sig)
+    if c.pool.variadic(sig) {
+        let last = c.pool.fields(sig).len() - 1
         let rest = c.apparent(p, c.pool.field_type(sig, last))
-        if c.pool.kind(rest) == .Tuple && c.pool.get(rest).min_args() > 0 { return last + c.pool.get(rest).min_args() }
+        if c.pool.kind(rest) == .Tuple && c.pool.min_args(rest) > 0 { return last + c.pool.min_args(rest) }
     }
     while least > 0 && c.pool.has_kind(c.force(p, c.pool.field_type(sig, least - 1)), .Void) { least = least - 1 }
     least
@@ -1004,9 +1003,9 @@ fn Checker.required_count(mut c: Checker, p: Program, sig: TyId) -> u64 {
 
 // The type an argument at `i` has to have. A rest parameter covers many.
 fn Checker.parameter_at(mut c: Checker, p: Program, sig: TyId, i: u64) -> Option<TyId> {
-    let count = c.pool.get(sig).fields.len()
-    if c.pool.get(sig).variadic() && i + 1 >= count {
-        let rest = c.force(p, c.pool.get(sig).fields[count - 1].ty)
+    let count = c.pool.fields(sig).len()
+    if c.pool.variadic(sig) && i + 1 >= count {
+        let rest = c.force(p, c.pool.field_type(sig, count - 1))
         if c.pool.get(rest).open && c.pool.kind(rest) == .Variable {
             return .Some(c.pool.alloc(TyData { kind: .Indexed, parts: [rest, TY_NUMBER] }))
         }
@@ -1015,9 +1014,9 @@ fn Checker.parameter_at(mut c: Checker, p: Program, sig: TyId, i: u64) -> Option
         return .Some(c.element_of(p, base) ?? TY_ANY)
     }
     if i >= count { return .None }
-    let field = c.pool.get(sig).fields[i]
+    let field = c.pool.fields(sig)[i]
     let ty = c.force(p, field.ty)
-    if field.flags.optional && c.nulls { return .Some(c.pool.either(ty, TY_UNDEFINED)) }
+    if field.flags.has(IS_OPTIONAL) && c.nulls { return .Some(c.pool.either(ty, TY_UNDEFINED)) }
     .Some(ty)
 }
 

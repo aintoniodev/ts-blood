@@ -45,7 +45,7 @@ fn Checker.type_of(mut c: Checker, p: Program, n: Node) -> TyId {
 fn Checker.lazy(mut c: Checker, p: Program, kind: TypeKind, n: Node) -> TyId {
     let node = inner_scope(n)
     let env = c.capture(p, node)
-    c.pool.alloc(TyData { kind, node, env: move env, lazy: true, bivariant: n.kind is .Method | .Constructor, is_abstract: n.flags.is_abstract && n.kind != .Method })
+    c.pool.alloc(TyData { kind, node, env: move env, lazy: true, bivariant: n.kind is .Method | .Constructor, is_abstract: n.flags.has(IS_ABSTRACT) && n.kind != .Method })
 }
 
 priv fn Checker.resolve_type(mut c: Checker, p: Program, n: Node) -> TyId {
@@ -86,7 +86,7 @@ priv fn Checker.resolve_type(mut c: Checker, p: Program, n: Node) -> TyId {
             let parts: Vec<TyId> = []
             let flags: Vec<Modifiers> = []
             for item in n.children {
-                parts.push(if item.flags.rest { c.type_of(p, item) } else { c.element_type(p, item.children[0]) })
+                parts.push(if item.flags.has(IS_REST) { c.type_of(p, item) } else { c.element_type(p, item.children[0]) })
                 flags.push(item.flags)
             }
             c.tuple(p, parts, flags, false)
@@ -125,7 +125,7 @@ priv fn Checker.resolve_type(mut c: Checker, p: Program, n: Node) -> TyId {
         },
         .Predicate => {
             let tested = if n.children.is_empty() { TY_UNKNOWN } else { c.type_of(p, n.children[0]) }
-            c.pool.alloc(TyData { kind: .Predicate, name: c.pool.intern(n.text), parts: [tested], readonly: n.flags.is_static })
+            c.pool.alloc(TyData { kind: .Predicate, name: c.pool.intern(n.text), parts: [tested], readonly: n.flags.has(IS_STATIC) })
         },
         .TemplateType => {
             let texts: Vec<str> = []
@@ -156,7 +156,7 @@ fn Program.infer_key(p: Program, n: Node) -> SymbolRef {
 
 priv fn Checker.import_type(mut c: Checker, p: Program, n: Node) -> TyId {
     if n.children.is_empty() {
-        if !n.flags.is_static { return TY_ANY }
+        if !n.flags.has(IS_STATIC) { return TY_ANY }
         let .Some(target) = p.dependency(p.file_of(n), n.text) else { return TY_ANY }
         return c.module_value(p, target)
     }
@@ -169,7 +169,7 @@ priv fn Checker.import_type(mut c: Checker, p: Program, n: Node) -> TyId {
         key = .Some(p.follow(found))
     }
     let .Some(symbol) = key else { return TY_ANY }
-    if n.flags.is_static { return c.value(p, symbol) }
+    if n.flags.has(IS_STATIC) { return c.value(p, symbol) }
     if !p.bindings.symbol(symbol).type_name { return TY_ANY }
     let args = c.arguments(p, member)
     c.instantiate(p, symbol, args)
@@ -177,13 +177,13 @@ priv fn Checker.import_type(mut c: Checker, p: Program, n: Node) -> TyId {
 
 // `import("m")` gives a CommonJS module a default too, which is itself.
 fn Checker.imported_whole(mut c: Checker, t: TyId) -> TyId {
-    let whole = c.pool.get(t).to_owned()
+    let whole = c.pool.thaw(t)
     whole.readonly = true
     c.pool.alloc(move whole)
 }
 
 // A module as a value: its first exported symbol stands in for the file.
-fn Checker.module_value(mut c: Checker, p: Program, file: u64) -> TyId {
+fn Checker.module_value(mut c: Checker, p: Program, file: u32) -> TyId {
     let key = SymbolRef { scope_id: p.files[file].tree.scope_id, index: 4294967295 }
     c.pool.alloc(TyData { kind: .Module, target: .Some(key), name: c.pool.intern("typeof import(\"${p.files[file].path}\")") })
 }
@@ -357,7 +357,7 @@ priv fn Checker.alias(mut c: Checker, p: Program, key: SymbolRef, decl: Node, sl
     // Remember the alias for messages, unless the type has a name already.
     let kind = c.pool.kind(result)
     if kind is .Object | .Union | .Intersection | .Function && c.pool.get(result).name == NO_NAME && result != TY_EMPTY {
-        let named = c.pool.get(result).to_owned()
+        let named = c.pool.thaw(result)
         named.name = c.pool.intern(decl.text)
         if kind == .Union {
             named.target = .Some(key)
@@ -396,7 +396,7 @@ fn Checker.force(mut c: Checker, p: Program, t: TyId) -> TyId {
     let cycles = c.cycles
     let oldest = std.mem.replace(mut c.oldest_cycle, NOTHING_ASSUMED)
     let result = match kind {
-        .Deferred => if c.pool.get(t).target is .Some(key) { c.instantiate(p, key, c.pool.get(t).parts.clone()) } else { TY_ANY },
+        .Deferred => if c.pool.get(t).target is .Some(key) { c.instantiate(p, key, c.pool.parts(t).to_vec()) } else { TY_ANY },
         .MappedValue => c.mapped_value(p, t),
         .ValueOf => if c.pool.get(t).target is .Some(key) { c.value(p, key) } else { TY_ANY },
         _ => c.inferred_member(p, t),
@@ -416,7 +416,7 @@ priv fn Checker.reduced(mut c: Checker, p: Program, t: TyId) -> TyId {
     if c.forced.lookup(t) is .Some(known) { return known }
     if c.forcing.contains(t) || c.too_deep() { return t }
     let plain = 0u64
-    for part in c.pool.get(t).parts { if part != TY_EMPTY && c.pool.kind(part) is .Object && !c.pool.get(part).open { plain = plain + 1 } }
+    for part in c.pool.parts(t) { if part != TY_EMPTY && c.pool.kind(part) is .Object && !c.pool.get(part).open { plain = plain + 1 } }
     if plain < 2 { return t }
     let cycles = c.cycles
     c.forcing_at.push(c.evaluating.len() + c.forcing.len() + c.deciding.len())
@@ -426,14 +426,14 @@ priv fn Checker.reduced(mut c: Checker, p: Program, t: TyId) -> TyId {
         let part = c.pool.part(t, i)
         if c.pool.kind(part) != .Object || c.pool.get(part).open { continue }
         let shape = c.shape(p, part)
-        for j in 0..c.pool.get(shape).fields.len() {
-            let field = c.pool.get(shape).fields[j]
-            if field.flags.optional || field.index { continue }
+        for j in 0..c.pool.fields(shape).len() {
+            let field = c.pool.fields(shape)[j]
+            if field.flags.has(IS_OPTIONAL) || field.index { continue }
             for k in 0..i {
                 let other = c.pool.part(t, k)
                 if c.pool.kind(other) != .Object || c.pool.get(other).open { continue }
                 // Most names are in one part only, and need no look at their type.
-                if c.pool.get(c.shape(p, other)).field(field.name) is .Some(prior) && !prior.flags.optional && c.unit_like(c.force(p, field.ty)) {
+                if c.pool.field_named(c.shape(p, other), field.name) is .Some(prior) && !prior.flags.has(IS_OPTIONAL) && c.unit_like(c.force(p, field.ty)) {
                     let held = c.force(p, prior.ty)
                     if c.unit_like(held) && c.pool.intersect(held, c.force(p, field.ty)) == TY_NEVER { result = TY_NEVER }
                 }
@@ -546,7 +546,7 @@ fn Program.other_member(p: Program, n: Node) -> Option<view Node> from { p } {
 // The type of one member, given the symbol of the member itself.
 fn Checker.enum_member(mut c: Checker, p: Program, key: SymbolRef) -> TyId {
     let site = p.bindings.symbol(key).sites[0]
-    let owner = follow_site(p.files[site.file].tree, site.trail[0..site.trail.len() - 1].to_vec(), 0)
+    let owner = follow_site(p.files[site.file].tree, p.bindings.path(site.file, site.trail.up(1)), 0)
     let .Some(enum_key) = p.bindings.lookup(owner.scope_id, owner.text) else { return TY_ANY }
     c.enum_value(p, enum_key, p.bindings.symbol(key).name) ?? TY_ANY
 }
@@ -555,6 +555,6 @@ fn Checker.enum_value(mut c: Checker, p: Program, key: SymbolRef, name: str) -> 
     let whole = c.enum_type(p, key)
     let wanted = c.pool.intern("${p.bindings.symbol(key).name}.$name")
     if c.pool.kind(whole) == .Enum { return if c.pool.get(whole).name == wanted { .Some(whole) } else { .None } }
-    for part in c.pool.get(whole).parts { if c.pool.get(part).name == wanted { return .Some(part) } }
+    for part in c.pool.parts(whole) { if c.pool.get(part).name == wanted { return .Some(part) } }
     .None
 }

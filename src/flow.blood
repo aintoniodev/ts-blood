@@ -45,7 +45,7 @@ fn Checker.path_of(mut c: Checker, p: Program, n: Node) -> Option<Path> {
                 else if n.children[1].kind is .String | .Number { unquote(n.children[1].text) }
                 else if n.children[1].kind == .Template && n.children[1].children.len() == 1 { unquote(n.children[1].children[0].text) }
                 else if n.children[1].kind == .Identifier && p.value_key(n.scope_id, n.children[1].text) is .Some(key) &&
-                    (p.decl(p.bindings.symbol(key).sites[0]).kind is .ImportSpecifier || p.decl(p.bindings.symbol(key).sites[0]).flags.constant || (p.bindings.symbol(key).sites[0].kind is .Variable | .Parameter && !p.bindings.assigned.contains(key))) { "[${n.children[1].text}]" }
+                    (p.decl(p.bindings.symbol(key).sites[0]).kind is .ImportSpecifier || p.decl(p.bindings.symbol(key).sites[0]).flags.has(IS_CONSTANT) || (p.bindings.symbol(key).sites[0].kind is .Variable | .Parameter && !p.bindings.assigned.contains(key))) { "[${n.children[1].text}]" }
                 else { return .None }
             let below = c.path_of(p, n.children[0])?
             let name = if below.name == NO_NAME { c.pool.intern(step) } else { c.pool.intern("${c.pool.text(below.name)}.$step") }
@@ -98,8 +98,8 @@ fn Checker.evolves(c: Checker, p: Program, key: SymbolRef) -> bool {
     let site = p.bindings.symbol(key).sites[0]
     if site.kind != .Variable { return false }
     let decl = p.decl(site)
-    if decl.child(.Initializer) is .Some(init) && (decl.flags.constant || !nothing_yet(init.children[0])) { return false }
-    !decl.flags.ambient && !decl.has(.Annotation) && p.bindings.scopes[key.scope_id].kind != .ForOf && p.bindings.scopes[key.scope_id].kind != .ForIn
+    if decl.child(.Initializer) is .Some(init) && (decl.flags.has(IS_CONSTANT) || !nothing_yet(init.children[0])) { return false }
+    !decl.flags.has(IS_AMBIENT) && !decl.has(.Annotation) && p.bindings.scopes[key.scope_id].kind != .ForOf && p.bindings.scopes[key.scope_id].kind != .ForIn
 }
 
 priv const MAX_ASSIGNED_PAIRS: u64 = 1000000
@@ -110,7 +110,7 @@ fn Checker.assigned_type(mut c: Checker, p: Program, declared: TyId, value: TyId
     if c.pool.kind(whole) == .Boolean && c.pool.kind(value) == .BooleanLiteral { return c.pool.settled(value) }
     if c.pool.kind(whole) != .Union || value == TY_ANY { return declared }
     let result = ty(.Union)
-    let parts: Vec<TyId> = if c.pool.kind(value) == .Union { c.pool.get(value).parts.clone() } else { [value] }
+    let parts: Vec<TyId> = if c.pool.kind(value) == .Union { c.pool.parts(value).to_vec() } else { [value] }
     let others = 0u64
     for one in parts { if !c.pool.contains(whole, one) { others = others + 1 } }
     // Known answers cost no budget, but this many of them still take too long.
@@ -305,8 +305,8 @@ priv fn Checker.matched(mut c: Checker, p: Program, whole: TyId, candidate: TyId
         let target = c.pool.get(candidate).target
         return if whole == TY_ANY && instance && target.is_some() && (target == c.globals.object || target == c.globals.function) { whole } else { candidate }
     }
-    let wanted: Vec<TyId> = if c.pool.kind(candidate) == .Union { c.pool.get(candidate).parts.clone() } else { [candidate] }
-    let given: Vec<TyId> = if c.pool.kind(whole) == .Union { c.pool.get(whole).parts.clone() } else { [whole] }
+    let wanted: Vec<TyId> = if c.pool.kind(candidate) == .Union { c.pool.parts(candidate).to_vec() } else { [candidate] }
+    let given: Vec<TyId> = if c.pool.kind(whole) == .Union { c.pool.parts(whole).to_vec() } else { [whole] }
     let result = ty(.Union)
     for one in wanted {
         let direct = ty(.Union)
@@ -331,7 +331,7 @@ priv fn Checker.matched(mut c: Checker, p: Program, whole: TyId, candidate: TyId
 priv fn Checker.unmatched(mut c: Checker, p: Program, whole: TyId, candidate: TyId, instance: bool) -> TyId {
     if c.pool.kind(whole) is .Any | .Unknown { return whole }
     let found = if instance { TY_NEVER } else { c.matched(p, whole, candidate, false) }
-    let given: Vec<TyId> = if c.pool.kind(whole) == .Union { c.pool.get(whole).parts.clone() } else if whole == TY_BOOLEAN { [TY_TRUE, TY_FALSE] } else { [whole] }
+    let given: Vec<TyId> = if c.pool.kind(whole) == .Union { c.pool.parts(whole).to_vec() } else if whole == TY_BOOLEAN { [TY_TRUE, TY_FALSE] } else { [whole] }
     let rest = ty(.Union)
     for part in given {
         let gone = if instance { c.derives(p, part, candidate) } else { part == found || c.pool.contains(found, part) || c.pool.same(part, found) || (c.pool.kind(part).unit() && c.assignable(p, part, found)) }
@@ -376,7 +376,7 @@ fn Checker.narrowed(mut c: Checker, p: Program, value: TyId, guard: Guard) -> Ty
         },
         .HasKey => {
             if kind == .Any { return whole }
-            if c.find_own(p, whole, guard.key) is .Some(field) { return if yes || field.flags.optional { whole } else { TY_NEVER } }
+            if c.find_own(p, whole, guard.key) is .Some(field) { return if yes || field.flags.has(IS_OPTIONAL) { whole } else { TY_NEVER } }
             if !yes || c.index_for(p, whole, guard.key).is_some() { return whole }
             if c.pool.get(whole).open {
                 // Of what its bound allows, only what has the key remains.
@@ -492,7 +492,7 @@ fn Checker.group_pattern(mut c: Checker, p: Program, pattern: Node, whole: TyId)
     let members: Vec<GroupMember> = []
     for i in 0..pattern.children.len() {
         let item = pattern.children[i]
-        if item.kind == .Empty || item.flags.rest || item.flags.computed || item.has(.Initializer) { continue }
+        if item.kind == .Empty || item.flags.has(IS_REST) || item.flags.has(IS_COMPUTED) || item.has(.Initializer) { continue }
         let text = item.text.clone()
         let bound = text.clone()
         if item.child(.BindingElement) is .Some(alias) { bound = alias.text.clone() }
@@ -566,7 +566,7 @@ priv fn Checker.refine_below(mut c: Checker, p: Program, key: SymbolRef, holder:
         if c.pool.kind(known) != .Union { continue }
         let .Some(now) = c.property(p, holder, name) else { continue }
         let kept = ty(.Union)
-        for part in c.pool.get(known).parts.clone() { if c.assignable(p, part, now) { c.pool.include(mut kept, part) } }
+        for part in c.pool.parts(known).to_vec() { if c.assignable(p, part, now) { c.pool.include(mut kept, part) } }
         if kept.parts.is_empty() || kept.parts.len() == c.pool.arity(known) { continue }
         c.assume(key, name, c.pool.collapse(move kept))
     }
@@ -663,7 +663,7 @@ fn Checker.narrow(mut c: Checker, p: Program, n: Node, truth: bool) {
 priv fn Checker.condition_alias(mut c: Checker, p: Program, n: Node, truth: bool) {
     let .Some(key) = p.value_key(n.scope_id, n.text) else { return }
     let decl = p.decl(p.bindings.symbol(key).sites[0])
-    if decl.kind != .Variable || !decl.flags.constant || decl.has(.Annotation) || c.aliasing { return }
+    if decl.kind != .Variable || !decl.flags.has(IS_CONSTANT) || decl.has(.Annotation) || c.aliasing { return }
     let .Some(init) = decl.child(.Initializer) else { return }
     if !(init.children[0].kind is .Binary | .Unary | .Call) { return }
     c.aliasing = true
@@ -704,8 +704,8 @@ fn Checker.predicate_guard(mut c: Checker, p: Program, n: Node, used: GuardUse) 
         if n.children[0].kind == .Member { c.refine(p, n.children[0].children[0], Guard { kind: .Predicate, positive: truth, value }) }
         return
     }
-    for i in 0..c.pool.get(found).fields.len() {
-        if c.pool.get(found).fields[i].name != c.pool.get(result).name || first + i >= n.children.len() { continue }
+    for i in 0..c.pool.fields(found).len() {
+        if c.pool.fields(found)[i].name != c.pool.get(result).name || first + i >= n.children.len() { continue }
         let subject = n.children[first + i]
         if statement && value == TY_UNKNOWN { c.narrow(p, subject, true); return }
         c.refine(p, subject, Guard { kind: .Predicate, positive: truth, value })

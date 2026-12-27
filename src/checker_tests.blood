@@ -12,6 +12,7 @@ fn diagnose_with(source: str, move options: Options, mut stats: Stats) -> Vec<Di
         check_unused(p, mut errors)
     }
     sort_diagnostics(mut errors)
+    locate(p.files, mut errors)
     move errors
 }
 
@@ -118,9 +119,9 @@ test "arity and parameter diagnostics identify the offending argument" {
     assert errors.len() == 3
     assert errors[0].code == 2554
     assert errors[1].code == 2345
-    assert errors[1].pos.column == 12
+    assert errors[1].column == 12
     assert errors[2].code == 2554
-    assert errors[2].pos.column == 29
+    assert errors[2].column == 29
 }
 
 test "instantiated classes expose typed instance methods and constructor properties" {

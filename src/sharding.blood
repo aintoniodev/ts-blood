@@ -116,11 +116,13 @@ fn check_shard(p: Program, shard: Shard) -> ShardResult {
 // `// @ts-ignore` and `// @ts-expect-error` silence the next line of code.
 fn SourceFile.apply_directives(file: SourceFile, mut errors: Vec<Diagnostic>) {
     if !file.source.contains("@ts-ignore") && !file.source.contains("@ts-expect-error") { return }
+    sort_diagnostics(mut errors)
+    file.locate(mut errors)
     let lines = file.source.split("\n")
     let kept: Vec<Diagnostic> = []
     for item in std.mem.take(mut errors) {
         let silenced = false
-        let line = item.pos.line.to_u64()
+        let line = item.line.to_u64()
         // Comments and blank lines may stand between a directive and its target.
         while line > 1 && item.file == file.path {
             line = line - 1
