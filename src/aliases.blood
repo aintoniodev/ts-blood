@@ -42,7 +42,7 @@ fn Bindings.settle(b: Bindings, files: Vec<SourceFile>, key: SymbolRef, budget: 
 }
 
 // What module `spec`, as written in `file`, exports as `name`.
-fn module_member(files: Vec<SourceFile>, b: Bindings, file: u64, spec: str, name: str, budget: u64) -> Option<SymbolRef> {
+fn module_member(files: Vec<SourceFile>, b: Bindings, file: u32, spec: str, name: str, budget: u64) -> Option<SymbolRef> {
     if budget == 0 { return .None }
     if files[file].dependencies.get_cloned_str(spec) is .Some(target) { return find_export(files, b, target, name) }
     ambient_export(files, b, b.ambient_module(spec)?, name, budget)
@@ -54,7 +54,7 @@ fn ambient_export(files: Vec<SourceFile>, b: Bindings, key: SymbolRef, name: str
     if module_symbol.namespace_exports is .Some(scope_id) {
         if name == "default" {
             let table = b.scopes[scope_id].symbols
-            for i in 0..table.len() { if table[i].is_default { return .Some(SymbolRef { scope_id, index: i }) } }
+            for i in 0..table.len() { if table[i].is_default { return .Some(symbol_at(scope_id, i)) } }
         }
         if b.own(scope_id, name) is .Some(found) { return .Some(found) }
         if b.own(scope_id, EXPORT_EQUALS) is .Some(assigned) {
@@ -62,7 +62,7 @@ fn ambient_export(files: Vec<SourceFile>, b: Bindings, key: SymbolRef, name: str
         }
     }
     for site in module_symbol.sites {
-        let decl = follow_site(files[site.file].tree, site.trail, 0)
+        let decl = follow_site(files[site.file].tree, b.path(site.file, site.trail), 0)
         let .Some(body) = decl.child(.Block) else { continue }
         for stmt in body.children {
             if stmt.kind != .Export { continue }
@@ -96,7 +96,7 @@ fn member_symbol(files: Vec<SourceFile>, b: Bindings, key: SymbolRef, name: str,
     if owner.sites[0].kind == .Enum { return .Some(key) }
     if owner.alias {
         let site = owner.sites[0]
-        if whole_module(follow_site(files[site.file].tree, site.trail, 0)) {
+        if whole_module(follow_site(files[site.file].tree, b.path(site.file, site.trail), 0)) {
             return module_member(files, b, site.file, owner.module_name, name, budget - 1)
         }
     }
@@ -111,7 +111,7 @@ fn holds_names(symbol: Symbol) -> bool {
 }
 
 // `a.b.c` as seen from a scope, with every step's alias followed.
-fn resolve_entity(files: Vec<SourceFile>, b: Bindings, scope_id: u64, text: str, budget: u64) -> Option<SymbolRef> {
+fn resolve_entity(files: Vec<SourceFile>, b: Bindings, scope_id: u32, text: str, budget: u64) -> Option<SymbolRef> {
     if budget == 0 { return .None }
     let parts = text.split(".")
     // `globalThis.X` is X as seen from the global scope.
@@ -140,7 +140,7 @@ fn Bindings.opaque(b: Bindings, files: Vec<SourceFile>, key: SymbolRef) -> bool 
     if !symbol.alias { return false }
     if symbol.module_name.is_empty() { return true }
     let site = symbol.sites[0]
-    if !whole_module(follow_site(files[site.file].tree, site.trail, 0)) { return true }
+    if !whole_module(follow_site(files[site.file].tree, b.path(site.file, site.trail), 0)) { return true }
     files[site.file].dependencies.get_cloned_str(symbol.module_name).is_none() && b.ambient_module(symbol.module_name).is_none()
 }
 
@@ -151,7 +151,7 @@ fn resolve_alias(files: Vec<SourceFile>, b: Bindings, key: SymbolRef, budget: u6
         let symbol = b.symbol(current)
         if !symbol.alias { break }
         let site = symbol.sites[0]
-        let decl = follow_site(files[site.file].tree, site.trail, 0)
+        let decl = follow_site(files[site.file].tree, b.path(site.file, site.trail), 0)
         let next = if symbol.module_name.is_empty() {
             let .Some(entity) = alias_entity(decl) else { break }
             // Every step of the entity is settled already. Following the result

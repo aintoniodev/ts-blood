@@ -68,7 +68,7 @@ priv fn link_source(opt: Options, mut resolver: Resolver, mut file: SourceFile, 
     for spec in file.requests {
         let .Some(path) = resolver.resolve(opt, file.path, spec) else { continue }
         // JavaScript that comes with a package is not part of the program.
-        if is_source(path) || (javascript(path) && opt.allow_js && !path.contains("/node_modules/")) { file.dependencies.insert(spec.clone(), queue.add(move path)) }
+        if is_source(path) || (javascript(path) && opt.allow_js && !path.contains("/node_modules/")) { file.dependencies.insert(spec.clone(), queue.add(move path).to_u32()) }
         else { file.untyped.insert(spec.clone(), move path) }
     }
 }
@@ -81,7 +81,7 @@ struct LoadedFile {
     parse: u64,
 }
 
-priv fn load_file(path: str) -> LoadedFile needs { std.sys.Fs } {
+priv fn load_file(path: str, emitting: bool) -> LoadedFile needs { std.sys.Fs } {
     let errors: Vec<Diagnostic> = []
     let start = std.perf.now_ns()
     let source = try { std.sys.Fs.read_text(path)? } catch {
@@ -93,7 +93,7 @@ priv fn load_file(path: str) -> LoadedFile needs { std.sys.Fs } {
     let read = std.perf.now_ns()
     let tokens = scan(path, source)
     let scanned = std.perf.now_ns()
-    let file = parse(path.clone(), move source, move tokens, mut errors)
+    let file = parse(path.clone(), move source, move tokens, mut errors, emitting)
     LoadedFile {
         file: move file, errors: move errors,
         io: read - start, scan: scanned - read, parse: std.perf.now_ns() - scanned,
@@ -103,15 +103,15 @@ priv fn load_file(path: str) -> LoadedFile needs { std.sys.Fs } {
 // Results keep the order of paths, whichever file finishes first. File sizes vary
 // a lot, so threads take one file at a time. A cap below the core count instead
 // makes at most that many chunks, because each chunk runs on one thread.
-priv fn load_wave(paths: [str], workers: u64) -> Vec<LoadedFile> needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn load_wave(paths: [str], workers: u64, emitting: bool) -> Vec<LoadedFile> needs { std.sys.Fs, std.tasks.Tasks } {
     if workers == 1 || paths.len() <= 1 {
         let loaded: Vec<LoadedFile> = Vec.with_capacity(paths.len())
-        for path in paths { loaded.push(load_file(path)) }
+        for path in paths { loaded.push(load_file(path, emitting)) }
         return move loaded
     }
     let capped = workers != 0 && workers < std.tasks.Tasks.width()
     let chunk = if capped { (paths.len() - 1) / workers + 1 } else { 1 }
-    std.tasks.par_map_dynamic(paths, chunk, |path: str| -> LoadedFile { load_file(path) })
+    std.tasks.par_map_dynamic(paths, chunk, |path: str| -> LoadedFile { load_file(path, emitting) })
 }
 
 // Files overlap within a wave, so its wall time is shared out in proportion to
@@ -176,7 +176,7 @@ pub fn load_program(move options: Options, mut stats: Stats, mut errors: Vec<Dia
     }
     while files.len() < queue.paths.len() {
         start = std.perf.now_ns()
-        let loaded = load_wave(queue.paths[files.len()..queue.paths.len()], options.checkers)
+        let loaded = load_wave(queue.paths[files.len()..queue.paths.len()], options.checkers, !options.no_emit)
         stats.add_wave(loaded, std.perf.now_ns() - start)
         start = std.perf.now_ns()
         for item in move loaded {

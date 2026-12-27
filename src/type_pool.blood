@@ -49,10 +49,20 @@ const NAME_THIS: Name = Name { id: 10 }
 @derive(Copy, Eq, Hash)
 struct TypePair { left: TyId, right: TyId }
 
+// The upper half of a type's hash and its handle plus one; zero is a free slot.
+@derive(Copy)
+struct Interned { tag: u32 = 0, entry: u32 = 0 }
+
 struct TyPool {
-    types: Vec<TyData> = [],
+    types: Vec<Ty> = [],
+    // What the ranges in `types` select from.
+    all_parts: Vec<TyId> = [],
+    all_fields: Vec<FieldData> = [],
+    all_env: Vec<Substitution> = [],
     names: Map<str, Name> = Map.new<str, Name>(),
-    interned: Map<u64, TyId> = Map.new<u64, TyId>(),
+    // An open hash table of the types `alloc` made; its size is a power of two.
+    interned: Vec<Interned> = Vec.filled(1024, Interned {}),
+    interned_count: u64 = 0,
     // Intersections already built.
     meets: std.Map<TypePair, TyId> = std.Map.new<TypePair, TyId>(),
     // A union grew past UNION_LIMIT; the checker reports it and clears this.
@@ -74,14 +84,44 @@ fn TyPool.new() -> TyPool {
     move pool
 }
 
-fn TyPool.get(pool: TyPool, t: TyId) -> view TyData from { pool } { pool.types[t.id] }
+fn TyPool.get(pool: TyPool, t: TyId) -> view Ty from { pool } { pool.types[t.id] }
+
+@inline
+fn TyPool.parts(pool: TyPool, t: TyId) -> [TyId] from { pool } {
+    let r = pool.types[t.id].parts
+    pool.all_parts[r.start.to_u64()..(r.start + r.len).to_u64()]
+}
+
+@inline
+fn TyPool.fields(pool: TyPool, t: TyId) -> [FieldData] from { pool } {
+    let r = pool.types[t.id].fields
+    pool.all_fields[r.start.to_u64()..(r.start + r.len).to_u64()]
+}
+
+@inline
+fn TyPool.env(pool: TyPool, t: TyId) -> [Substitution] from { pool } {
+    let r = pool.types[t.id].env
+    pool.all_env[r.start.to_u64()..(r.start + r.len).to_u64()]
+}
+
+// A type to change and store again.
+fn TyPool.thaw(pool: TyPool, t: TyId) -> TyData {
+    let data = pool.types[t.id]
+    TyData {
+        kind: data.kind, name: data.name, target: data.target, node: data.node,
+        parts: pool.parts(t).to_vec(), fields: pool.fields(t).to_vec(), env: pool.env(t).to_vec(),
+        lazy: data.lazy, readonly: data.readonly, fresh: data.fresh, literal: data.literal, bivariant: data.bivariant,
+        is_abstract: data.is_abstract, generic: data.generic, open: data.open, units: data.units, shape: data.shape,
+    }
+}
+
 fn TyPool.kind(pool: TyPool, t: TyId) -> TypeKind { pool.types[t.id].kind }
-fn TyPool.part(pool: TyPool, t: TyId, i: u64) -> TyId { pool.types[t.id].parts[i] }
-fn TyPool.arity(pool: TyPool, t: TyId) -> u64 { pool.types[t.id].parts.len() }
-fn TyPool.field_type(pool: TyPool, t: TyId, i: u64) -> TyId { pool.types[t.id].fields[i].ty }
+fn TyPool.part(pool: TyPool, t: TyId, i: u64) -> TyId { pool.parts(t)[i] }
+fn TyPool.arity(pool: TyPool, t: TyId) -> u64 { pool.types[t.id].parts.len.to_u64() }
+fn TyPool.field_type(pool: TyPool, t: TyId, i: u64) -> TyId { pool.fields(t)[i].ty }
 
 // The value a deferred type holds for its i-th outer parameter.
-fn TyPool.bound(pool: TyPool, t: TyId, i: u64) -> TyId { pool.types[t.id].env[i].value }
+fn TyPool.bound(pool: TyPool, t: TyId, i: u64) -> TyId { pool.env(t)[i].value }
 
 fn TyPool.text(pool: TyPool, name: Name) -> view str from { pool } { pool.names.keys_view()[name.id] }
 
@@ -99,7 +139,7 @@ fn mix(a: u64, b: u64) -> u64 {
 }
 
 // `mix` joins its operands with xor, so neighbouring scopes need a round apart.
-fn symbol_hash(key: SymbolRef) -> u64 { mix(mix(key.scope_id + 1, 0), key.index) }
+fn symbol_hash(key: SymbolRef) -> u64 { mix(mix(key.scope_id.to_u64() + 1, 0), key.index.to_u64()) }
 
 fn target_hash(target: Option<SymbolRef>) -> u64 {
     if target is .Some(key) { symbol_hash(key) } else { 0 }
@@ -111,7 +151,7 @@ fn TyPool.alloc(mut pool: TyPool, move data: TyData) -> TyId {
     // `shape` covers exactly what `same` compares; `exact` adds the rest.
     let shape = mix(mix(data.kind.hash(), data.name.id.to_u64()), target_hash(data.target))
     shape = mix(shape, (if data.kind == .Enum { 0u64 } else { data.parts.len() * 4 }) + bit(data.readonly, 0) + bit(data.lazy, 1))
-    shape = mix(shape, data.node)
+    shape = mix(shape, data.node.to_u64())
     let exact = bit(data.fresh, 0) + bit(data.bivariant, 1) + bit(data.is_abstract, 2) + bit(data.literal, 3)
     let generic = data.kind == .Variable
     // An object or function that mentions T still has a known shape.
@@ -135,8 +175,8 @@ fn TyPool.alloc(mut pool: TyPool, move data: TyData) -> TyId {
     }
     for field in data.fields {
         let inner = pool.types[field.ty.id]
-        shape = mix(mix(shape, inner.shape), field.name.id.to_u64() * 4 + bit(field.flags.optional, 0) + bit(field.flags.readonly, 1))
-        exact = mix(mix(exact, field.ty.id.to_u64()), field.pos.offset)
+        shape = mix(mix(shape, inner.shape), field.name.id.to_u64() * 4 + bit(field.flags.has(IS_OPTIONAL), 0) + bit(field.flags.has(IS_READONLY), 1))
+        exact = mix(mix(exact, field.ty.id.to_u64()), field.pos.offset.to_u64())
         generic = generic || inner.generic
         open = open || (transparent && inner.open)
     }
@@ -145,19 +185,66 @@ fn TyPool.alloc(mut pool: TyPool, move data: TyData) -> TyId {
     data.open = open || (data.kind is .Conditional | .Indexed && generic)
     data.units = units
     let hash = mix(shape, exact)
-    // Different types with one hash are merely not shared.
-    if pool.interned.lookup(hash) is .Some(known) && pool.types[known.id].identical(data) { return known }
-    let id = TyId { id: pool.types.len().to_u32() }
-    pool.types.push(move data)
-    pool.interned.insert(hash, id)
+    let tag = (hash >> 32).to_u32()
+    let at = pool.probe(tag, data)
+    if pool.interned[at].entry > 0 { return TyId { id: pool.interned[at].entry - 1 } }
+    let id = pool.keep(move data)
+    pool.interned[at] = Interned { tag, entry: id.id + 1 }
+    pool.interned_count = pool.interned_count + 1
+    if pool.interned_count * 4 > pool.interned.len() * 3 { pool.grow() }
     id
+}
+
+// The slot that holds a type equal to `data`, or the free one where it belongs.
+priv fn TyPool.probe(pool: TyPool, tag: u32, data: TyData) -> u64 {
+    let mask = pool.interned.len() - 1
+    let at = tag.to_u64() & mask
+    while pool.interned[at].entry > 0 {
+        if pool.interned[at].tag == tag && pool.identical(TyId { id: pool.interned[at].entry - 1 }, data) { return at }
+        at = (at + 1) & mask
+    }
+    at
+}
+
+priv fn TyPool.grow(mut pool: TyPool) {
+    let bigger: Vec<Interned> = Vec.filled(pool.interned.len() * 2, Interned {})
+    let mask = bigger.len() - 1
+    for item in pool.interned {
+        if item.entry == 0 { continue }
+        let at = item.tag.to_u64() & mask
+        while bigger[at].entry > 0 { at = (at + 1) & mask }
+        bigger[at] = item
+    }
+    pool.interned = move bigger
+}
+
+// Past this many items a list gets MAPPED_BYTES of address space at once. The
+// system maps a block that large on its own and moves it without copying, where
+// doubling would leave behind holes as large as the list in every checker's heap.
+// Only the pages written to take up memory.
+const SMALL_LIST: u64 = 16384
+const MAPPED_BYTES: u64 = 34603008
+
+priv fn append<T: std.Copy>(mut items: Vec<T>, move item: T, size: u64) {
+    if items.len() == items.cap() && items.len() >= SMALL_LIST && items.len() * size < MAPPED_BYTES { items.reserve(MAPPED_BYTES / size) }
+    items.push(move item)
 }
 
 // Structures reached only through a cache keyed by the type they describe need
 // neither a hash nor a search for an equal one.
 fn TyPool.keep(mut pool: TyPool, move data: TyData) -> TyId {
     let id = TyId { id: pool.types.len().to_u32() }
-    pool.types.push(move data)
+    let parts = Range { start: pool.all_parts.len().to_u32(), len: data.parts.len().to_u32() }
+    let fields = Range { start: pool.all_fields.len().to_u32(), len: data.fields.len().to_u32() }
+    let env = Range { start: pool.all_env.len().to_u32(), len: data.env.len().to_u32() }
+    for part in data.parts { append(mut pool.all_parts, part, 4) }
+    for field in data.fields { append(mut pool.all_fields, field, 24) }
+    for item in data.env { append(mut pool.all_env, item, 12) }
+    append(mut pool.types, Ty {
+        kind: data.kind, name: data.name, target: data.target, node: data.node, parts, fields, env,
+        lazy: data.lazy, readonly: data.readonly, fresh: data.fresh, literal: data.literal, bivariant: data.bivariant,
+        is_abstract: data.is_abstract, generic: data.generic, open: data.open, units: data.units, shape: data.shape,
+    }, 64)
     id
 }
 
@@ -170,7 +257,11 @@ fn TyPool.variable(mut pool: TyPool, key: SymbolRef, text: str) -> TyId {
     pool.alloc(TyData { kind: .Variable, name, target: .Some(key) })
 }
 
-fn TyPool.contains_unassigned(pool: TyPool, t: TyId) -> bool { pool.kind(t) == .Union && pool.get(t).parts.contains(TY_UNASSIGNED) }
+fn TyPool.contains_unassigned(pool: TyPool, t: TyId) -> bool {
+    if pool.kind(t) != .Union { return false }
+    for part in pool.parts(t) { if part == TY_UNASSIGNED { return true } }
+    false
+}
 
 // An argument list is keyed by the tuple of its members.
 fn TyPool.list(mut pool: TyPool, parts: Vec<TyId>) -> TyId {
@@ -182,13 +273,13 @@ fn TyPool.list(mut pool: TyPool, parts: Vec<TyId>) -> TyId {
 // member of its union has it. Writing to it does not make it.
 fn TyPool.unwritten(mut pool: TyPool, t: TyId) -> TyId {
     if pool.kind(t) == .Object && pool.get(t).literal {
-        let plain = pool.get(t).to_owned()
+        let plain = pool.thaw(t)
         plain.literal = false
         plain.fresh = false
         return pool.alloc(move plain)
     }
     if pool.kind(t) != .Union { return t }
-    let any = for part in pool.get(t).parts { if pool.get(part).literal { break true } } else { false }
+    let any = for part in pool.parts(t) { if pool.get(part).literal { break true } } else { false }
     if !any { return t }
     let result = TyData { kind: .Union }
     for i in 0..pool.arity(t) { let part = pool.unwritten(pool.part(t, i)); pool.include(mut result, part) }
@@ -198,7 +289,7 @@ fn TyPool.unwritten(mut pool: TyPool, t: TyId) -> TyId {
 // Object literals and literal types are fresh only where they are written.
 fn TyPool.regular(mut pool: TyPool, t: TyId) -> TyId {
     if !pool.get(t).fresh { return t }
-    let data = pool.get(t).to_owned()
+    let data = pool.thaw(t)
     data.fresh = false
     if data.kind == .Enum { data.parts.truncate(1) }
     pool.alloc(move data)

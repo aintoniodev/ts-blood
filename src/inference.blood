@@ -139,8 +139,8 @@ priv fn Checker.infer_to_many(mut c: Checker, p: Program, mut run: Inference, s:
         if naked is .Some(variable) && count == 1 { c.infer_from(p, mut run, s, variable, priority | FROM_NAKED, top) }
         return
     }
-    let sources: Vec<TyId> = if c.pool.kind(s) == .Union { c.pool.get(s).parts.clone() } else { [s] }
-    let targets = c.pool.get(t).parts.clone()
+    let sources: Vec<TyId> = if c.pool.kind(s) == .Union { c.pool.parts(s).to_vec() } else { [s] }
+    let targets = c.pool.parts(t).to_vec()
     // Members found on both sides pair up, first the same ones and then those
     // made from one declaration. They leave nothing more to say.
     for close in [false, true] {
@@ -182,7 +182,7 @@ priv fn Checker.closely_matched(c: Checker, s: TyId, t: TyId) -> bool {
 // Match a source with the members of a union, or the branches of a waiting
 // conditional type. What no other member takes goes to the bare parameter.
 priv fn Checker.infer_to_any(mut c: Checker, p: Program, mut run: Inference, s: TyId, targets: Vec<TyId>, priority: u64, top: bool) {
-    let sources: Vec<TyId> = if c.pool.kind(s) == .Union { c.pool.get(s).parts.clone() } else { [s] }
+    let sources: Vec<TyId> = if c.pool.kind(s) == .Union { c.pool.parts(s).to_vec() } else { [s] }
     let taken: Vec<TyId> = []
     let naked: Vec<TyId> = []
     for wanted in targets {
@@ -215,15 +215,15 @@ priv fn Checker.infer_template(mut c: Checker, p: Program, mut run: Inference, s
     if c.pool.kind(s) == .StringLiteral {
         let text = c.pool.text(c.pool.get(s).name).to_owned()
         let .Some(gaps) = c.template_gaps(t, text) else {
-            for i in 0..c.pool.get(t).fields.len() { c.infer_from(p, mut run, TY_NEVER, c.pool.get(t).fields[i].ty, priority, false) }
+            for i in 0..c.pool.fields(t).len() { c.infer_from(p, mut run, TY_NEVER, c.pool.field_type(t, i), priority, false) }
             return
         }
         for i in 0..gaps.len() {
             let value = c.pool.string_literal(gaps[i])
-            c.infer_from(p, mut run, value, c.pool.get(t).fields[i].ty, priority, false)
+            c.infer_from(p, mut run, value, c.pool.field_type(t, i), priority, false)
         }
-    } else if c.pool.kind(s) == .Template && c.pool.get(s).fields.len() == c.pool.get(t).fields.len() {
-        for i in 0..c.pool.get(t).fields.len() { c.infer_from(p, mut run, c.pool.get(s).fields[i].ty, c.pool.get(t).fields[i].ty, priority, false) }
+    } else if c.pool.kind(s) == .Template && c.pool.fields(s).len() == c.pool.fields(t).len() {
+        for i in 0..c.pool.fields(t).len() { c.infer_from(p, mut run, c.pool.field_type(s, i), c.pool.field_type(t, i), priority, false) }
     }
 }
 
@@ -254,22 +254,22 @@ priv fn Checker.infer_structure(mut c: Checker, p: Program, mut run: Inference, 
     if to != .Object { return }
     let node = c.pool.get(t).node
     if node > 0 && node == c.pool.get(s).node {
-        for i in 0..std.num.min(c.pool.get(s).env.len(), c.pool.get(t).env.len()) {
-            c.infer_from(p, mut run, c.pool.get(s).env[i].value, c.pool.get(t).env[i].value, priority, false)
+        for i in 0..std.num.min(c.pool.env(s).len(), c.pool.env(t).len()) {
+            c.infer_from(p, mut run, c.pool.bound(s, i), c.pool.bound(t, i), priority, false)
         }
         return
     }
     if node > 0 && p.bindings.scopes[node].kind == .MappedType && c.infer_mapped(p, mut run, s, t, priority) { return }
     if !(from.object_like() || from == .Intersection || from.primitive() || from == .Variable) || from.is_nullish() { return }
     let want = c.shape(p, t)
-    for i in 0..c.pool.get(want).fields.len() {
-        let field = c.pool.get(want).fields[i]
+    for i in 0..c.pool.fields(want).len() {
+        let field = c.pool.fields(want)[i]
         if field.index {
             if c.index_of(p, s, field.name) is .Some(own) { c.infer_from(p, mut run, own.ty, field.ty, priority, false) }
             else if from == .Object && c.pool.get(field.ty).generic {
                 let whole = c.shape(p, s)
                 let all = ty(.Union)
-                for j in 0..c.pool.get(whole).fields.len() { c.pool.include(mut all, c.force(p, c.pool.field_type(whole, j))) }
+                for j in 0..c.pool.fields(whole).len() { c.pool.include(mut all, c.force(p, c.pool.field_type(whole, j))) }
                 if !all.parts.is_empty() || all.kind == .Any { c.infer_from(p, mut run, c.pool.collapse(move all), field.ty, priority, false) }
             }
             continue
@@ -278,8 +278,8 @@ priv fn Checker.infer_structure(mut c: Checker, p: Program, mut run: Inference, 
         if field.name == NAME_CALL || field.name == NAME_NEW { c.infer_signatures(p, mut run, s, field.ty, priority); continue }
         if c.find_field(p, s, field.name) is .Some(own) {
             let value = own.ty
-            if own.flags.optional && !field.flags.optional && c.nulls { value = c.pool.either(value, TY_UNDEFINED) }
-            else if field.flags.optional { value = c.without_undefined(p, value) }
+            if own.flags.has(IS_OPTIONAL) && !field.flags.has(IS_OPTIONAL) && c.nulls { value = c.pool.either(value, TY_UNDEFINED) }
+            else if field.flags.has(IS_OPTIONAL) { value = c.without_undefined(p, value) }
             c.infer_from(p, mut run, value, field.ty, priority, false)
         }
     }
@@ -288,20 +288,20 @@ priv fn Checker.infer_structure(mut c: Checker, p: Program, mut run: Inference, 
 priv fn Checker.infer_tuple(mut c: Checker, p: Program, mut run: Inference, s: TyId, t: TyId, priority: u64) {
     if c.pool.kind(s) == .Array {
         for i in 0..c.pool.arity(t) {
-            let rest = c.pool.get(t).fields[i].flags.rest
+            let rest = c.pool.fields(t)[i].flags.has(IS_REST)
             c.infer_from(p, mut run, if rest { s } else { c.pool.part(s, 0) }, c.pool.part(t, i), priority, false)
         }
         return
     }
     let given = c.pool.arity(s)
     let count = c.pool.arity(t)
-    let rest = c.pool.get(t).rest_at() ?? count
+    let rest = c.pool.rest_at(t) ?? count
     let tail = if rest < count { count - rest - 1 } else { 0u64 }
     for i in 0..std.num.min(rest, given) { c.infer_from(p, mut run, c.pool.part(s, i), c.pool.part(t, i), priority, false) }
     if rest >= count || given < rest + tail { return }
     let parts: Vec<TyId> = []
     let flags: Vec<Modifiers> = []
-    for i in rest..given - tail { parts.push(c.pool.part(s, i)); flags.push(c.pool.get(s).fields[i].flags) }
+    for i in rest..given - tail { parts.push(c.pool.part(s, i)); flags.push(c.pool.fields(s)[i].flags) }
     // A piece of a readonly tuple is a new, mutable one.
     let middle = c.tuple(p, parts, flags, false)
     c.infer_from(p, mut run, middle, c.pool.part(t, rest), priority, false)
@@ -327,11 +327,11 @@ priv fn Checker.infer_mapped(mut c: Checker, p: Program, mut run: Inference, s: 
             let parts: Vec<TyId> = []
             let flags: Vec<Modifiers> = []
             for i in 0..c.pool.arity(s) {
-                let field = c.pool.get(s).fields[i]
-                let given = if field.flags.rest { c.element_of(p, field.ty) ?? TY_ANY } else { c.force(p, field.ty) }
+                let field = c.pool.fields(s)[i]
+                let given = if field.flags.has(IS_REST) { c.element_of(p, field.ty) ?? TY_ANY } else { c.force(p, field.ty) }
                 let one = c.reverse(p, template, member, given)
-                parts.push(if field.flags.rest { c.pool.unary(.Array, one) } else { one })
-                flags.push(Modifiers { rest: field.flags.rest, optional: field.flags.optional && !n.flags.optional })
+                parts.push(if field.flags.has(IS_REST) { c.pool.unary(.Array, one) } else { one })
+                flags.push(Modifiers {}.with(IS_REST, field.flags.has(IS_REST)).with(IS_OPTIONAL, field.flags.has(IS_OPTIONAL) && !n.flags.has(IS_OPTIONAL)))
             }
             run.add(at, c.tuple(p, parts, flags, c.pool.get(s).readonly), priority | FROM_MAPPED, false)
             return true
@@ -343,15 +343,15 @@ priv fn Checker.infer_mapped(mut c: Checker, p: Program, mut run: Inference, s: 
         }
         let result = ty(.Object)
         let source = c.shape(p, s)
-        for i in 0..c.pool.get(source).fields.len() {
-            let field = c.pool.get(source).fields[i]
+        for i in 0..c.pool.fields(source).len() {
+            let field = c.pool.fields(source)[i]
             if !field.index && (field.name == NAME_CALL || field.name == NAME_NEW) { continue }
             field.ty = c.reverse(p, template, member, c.force(p, field.ty))
-            if n.flags.optional { field.flags.optional = false }
-            if n.flags.readonly { field.flags.readonly = false }
+            if n.flags.has(IS_OPTIONAL) { field.flags.set(IS_OPTIONAL, false) }
+            if n.flags.has(IS_READONLY) { field.flags.set(IS_READONLY, false) }
             result.fields.push(field)
         }
-        if template == member && !n.flags.optional && !n.flags.readonly && !n.flags.remove_optional && !n.flags.remove_readonly { run.add(at, s, priority | FROM_MAPPED, false) }
+        if template == member && !n.flags.has(IS_OPTIONAL) && !n.flags.has(IS_READONLY) && !n.flags.has(IS_REMOVE_OPTIONAL) && !n.flags.has(IS_REMOVE_READONLY) { run.add(at, s, priority | FROM_MAPPED, false) }
         else { run.add(at, c.pool.alloc(move result), priority | FROM_MAPPED, false) }
         return true
     }
@@ -360,14 +360,14 @@ priv fn Checker.infer_mapped(mut c: Checker, p: Program, mut run: Inference, s: 
         c.infer_from(p, mut run, own_keys, keys, priority | 32, false)
         let whole = c.shape(p, s)
         let all = ty(.Union)
-        for i in 0..c.pool.get(whole).fields.len() { c.pool.include(mut all, c.force(p, c.pool.field_type(whole, i))) }
+        for i in 0..c.pool.fields(whole).len() { c.pool.include(mut all, c.force(p, c.pool.field_type(whole, i))) }
         if !all.parts.is_empty() { c.infer_from(p, mut run, c.pool.collapse(move all), template, priority, false) }
         return true
     }
     false
 }
 
-priv const MAPPED_VALUE_SCOPE: u64 = 4294967289
+priv const MAPPED_VALUE_SCOPE: u32 = 2147483641
 
 priv fn Checker.reverse(mut c: Checker, p: Program, pattern: TyId, member: TyId, value: TyId) -> TyId {
     if pattern == member { return value }
@@ -386,7 +386,7 @@ priv fn Checker.reverse(mut c: Checker, p: Program, pattern: TyId, member: TyId,
 fn Checker.replace_type(mut c: Checker, p: Program, t: TyId, old: TyId, new_type: TyId) -> TyId {
     if t == old { return new_type }
     if !c.pool.get(t).generic || c.pool.kind(t) == .Variable { return t }
-    let data = if c.pool.kind(t) is .Function | .Construct && c.pool.get(t).lazy { c.pool.get(c.signature(p, t)).to_owned() } else { c.pool.get(t).to_owned() }
+    let data = if c.pool.kind(t) is .Function | .Construct && c.pool.get(t).lazy { c.pool.thaw(c.signature(p, t)) } else { c.pool.thaw(t) }
     let changed = c.pool.kind(t) is .Function | .Construct && c.pool.get(t).lazy
     for part in mut data.parts { let next = c.replace_type(p, part, old, new_type); changed = changed || next != part; part = next }
     for field in mut data.fields { let next = c.replace_type(p, field.ty, old, new_type); changed = changed || next != field.ty; field.ty = next }
@@ -413,12 +413,12 @@ fn Checker.infer_signatures(mut c: Checker, p: Program, mut run: Inference, s: T
 
 priv fn Checker.infer_signature(mut c: Checker, p: Program, mut run: Inference, source: TyId, t: TyId, priority: u64) {
     let s = if c.pool.arity(source) > 1 { c.base_signature(p, source) } else { source }
-    let given = c.pool.get(s).fields.len()
-    let wanted = c.pool.get(t).fields.len()
+    let given = c.pool.fields(s).len()
+    let wanted = c.pool.fields(t).len()
     run.contra = !run.contra
     for i in 0..wanted {
-        let field = c.pool.get(t).fields[i]
-        if field.flags.rest {
+        let field = c.pool.fields(t)[i]
+        if field.flags.has(IS_REST) {
             if c.pool.kind(c.force(p, field.ty)) == .Array {
                 for j in i..given { c.infer_from(p, mut run, c.parameter_at(p, s, j) ?? TY_ANY, c.pool.part(c.force(p, field.ty), 0), priority, false) }
             } else { c.infer_from(p, mut run, c.rest_tuple(p, s, i), field.ty, priority, false) }
@@ -441,10 +441,10 @@ priv fn Checker.infer_signature(mut c: Checker, p: Program, mut run: Inference, 
 fn Checker.rest_tuple(mut c: Checker, p: Program, sig: TyId, first: u64) -> TyId {
     let parts: Vec<TyId> = []
     let flags: Vec<Modifiers> = []
-    for i in first..std.num.max(first, c.pool.get(sig).fields.len()) {
-        let field = c.pool.get(sig).fields[i]
+    for i in first..std.num.max(first, c.pool.fields(sig).len()) {
+        let field = c.pool.fields(sig)[i]
         parts.push(c.force(p, field.ty))
-        flags.push(Modifiers { optional: field.flags.optional, rest: field.flags.rest })
+        flags.push(Modifiers {}.with(IS_OPTIONAL, field.flags.has(IS_OPTIONAL)).with(IS_REST, field.flags.has(IS_REST)))
     }
     c.tuple(p, parts, flags, false)
 }
@@ -467,12 +467,12 @@ fn Checker.called_as(mut c: Checker, p: Program, actual: TyId, wanted: TyId) -> 
     let target = c.signatures_of(p, c.pool.non_nullable(c.force(p, wanted)), false)
     if target.len() != 1 || c.pool.arity(target[0]) > 1 { return actual }
     let run = c.start_inference(own[0])
-    let plain = c.pool.get(own[0]).to_owned()
+    let plain = c.pool.thaw(own[0])
     plain.parts.truncate(1)
     let open = c.pool.alloc(move plain)
-    for i in 0..c.pool.get(open).fields.len() {
-        let field = c.pool.get(open).fields[i]
-        if field.flags.rest || i >= c.pool.get(target[0]).fields.len() || c.pool.get(target[0]).fields[i].flags.rest { break }
+    for i in 0..c.pool.fields(open).len() {
+        let field = c.pool.fields(open)[i]
+        if field.flags.has(IS_REST) || i >= c.pool.fields(target[0]).len() || c.pool.fields(target[0])[i].flags.has(IS_REST) { break }
         let given = c.pool.field_type(target[0], i)
         if !c.awaits_solution(given, 0) { c.infer(p, mut run, given, field.ty, 0) }
     }
@@ -483,14 +483,14 @@ fn Checker.called_as(mut c: Checker, p: Program, actual: TyId, wanted: TyId) -> 
 // A generic signature as the target would call it.
 fn Checker.instantiated_for(mut c: Checker, p: Program, sig: TyId, target: TyId) -> TyId {
     let run = c.start_inference(sig)
-    let plain = c.pool.get(sig).to_owned()
+    let plain = c.pool.thaw(sig)
     plain.parts.truncate(1)
     let open = c.pool.alloc(move plain)
-    for i in 0..c.pool.get(open).fields.len() {
-        let field = c.pool.get(open).fields[i]
-        if field.flags.rest && c.pool.kind(field.ty) == .Variable { c.infer(p, mut run, c.rest_tuple(p, target, i), field.ty, 0) }
+    for i in 0..c.pool.fields(open).len() {
+        let field = c.pool.fields(open)[i]
+        if field.flags.has(IS_REST) && c.pool.kind(field.ty) == .Variable { c.infer(p, mut run, c.rest_tuple(p, target, i), field.ty, 0) }
         else if c.parameter_at(p, target, i) is .Some(given) {
-            c.infer(p, mut run, given, if field.flags.rest { c.element_of(p, field.ty) ?? TY_ANY } else { field.ty }, 0)
+            c.infer(p, mut run, given, if field.flags.has(IS_REST) { c.element_of(p, field.ty) ?? TY_ANY } else { field.ty }, 0)
         }
     }
     c.infer(p, mut run, c.force(p, c.pool.result(target)), c.pool.result(open), FROM_RETURN)

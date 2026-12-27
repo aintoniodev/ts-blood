@@ -25,7 +25,7 @@ priv fn note(mut names: std.Set<str>, move name: str) { let _ = names.insert(mov
 
 priv fn head_of(name: str) -> str { name.split(".")[0].clone() }
 
-priv fn Usage.mark(mut u: Usage, p: Program, scope_id: u64, name: str, types: bool) {
+priv fn Usage.mark(mut u: Usage, p: Program, scope_id: u32, name: str, types: bool) {
     let b = p.bindings
     let found = Option<SymbolRef>.None
     let id = scope_id
@@ -189,7 +189,7 @@ priv fn Usage.visit(mut u: Usage, p: Program, n: Node, access: Access) {
 }
 
 // Declarations reported together: the names of one import, pattern or list.
-priv struct Group { at: Vec<u64>, unused: Vec<Unused> = [] }
+priv struct Group { at: Vec<u32>, unused: Vec<Unused> = [] }
 
 priv struct Unused { name: str, pos: Position, code: u64 }
 
@@ -219,27 +219,23 @@ priv fn Report.group(mut r: Report, group: Group, pos: Position, total: u64, who
     for item in group.unused { r.add(item.pos, if total == 1 && whole != 6205 { 6133 } else { item.code }, item.name) }
 }
 
-priv fn put(mut groups: Vec<Group>, at: Vec<u64>, move item: Unused) {
+priv fn put(mut groups: Vec<Group>, at: Vec<u32>, move item: Unused) {
     for i in 0..groups.len() { if groups[i].at == at { groups[i].unused.push(move item); return } }
     groups.push(Group { at: at.clone(), unused: [move item] })
 }
 
-priv fn outer_site(trail: Vec<u64>, levels: u64) -> Vec<u64> {
-    let up = trail.clone()
-    up.truncate(trail.len() - levels)
-    move up
-}
+priv fn outer_site(trail: [u32], levels: u64) -> Vec<u32> { trail[0..trail.len() - levels].to_vec() }
 
 priv fn hidden(name: str) -> bool { name.starts_with("_") }
 
 // Ambient code declares what exists elsewhere, used here or not. A function
 // without a body carries the same flag, so the caller looks at those itself.
-priv fn ambient_at(n: Node, trail: Vec<u64>, level: u64) -> bool {
-    if n.flags.ambient && !(n.kind is .Function | .Method) { return true }
+priv fn ambient_at(n: Node, trail: [u32], level: u64) -> bool {
+    if n.flags.has(IS_AMBIENT) && !(n.kind is .Function | .Method) { return true }
     level < trail.len() && ambient_at(n.children[trail[level]], trail, level + 1)
 }
 
-priv fn root_kind(tree: Node, trail: Vec<u64>) -> Kind {
+priv fn root_kind(tree: Node, trail: Vec<u32>) -> Kind {
     let up = trail.clone()
     while !up.is_empty() {
         let kind = follow_site(tree, up, 0).kind
@@ -250,7 +246,7 @@ priv fn root_kind(tree: Node, trail: Vec<u64>) -> Kind {
 }
 
 // Whether the names a scope holds are local to code that runs.
-priv fn holds_locals(p: Program, scope: u64) -> bool {
+priv fn holds_locals(p: Program, scope: u32) -> bool {
     let s = p.bindings.scopes[scope]
     match s.kind {
         .SourceFile => p.files[s.file].is_module && scope > 0,
@@ -260,25 +256,27 @@ priv fn holds_locals(p: Program, scope: u64) -> bool {
     }
 }
 
-priv fn Report.scope_locals(mut r: Report, p: Program, u: Usage, scope: u64) {
+priv fn Report.scope_locals(mut r: Report, p: Program, u: Usage, scope: u32) {
     let tree = p.files[p.bindings.scopes[scope].file].tree
     let imports: Vec<Group> = []
     let patterns: Vec<Group> = []
     let lists: Vec<Group> = []
     let table = p.bindings.scopes[scope]
+    let own = p.bindings.path(table.file, table.trail)
     for index in 0..table.symbols.len() {
         let sym = table.symbols[index]
-        if sym.exported || u.read.contains(SymbolRef { scope_id: scope, index }) { continue }
+        if sym.exported || u.read.contains(symbol_at(scope, index)) { continue }
         for site in sym.sites {
-            let n = follow_site(tree, site.trail, 0)
-            if site.kind == .TypeParameter || site.trail.is_empty() || site.trail == table.trail || ambient_at(tree, site.trail, 0) { continue }
-            let up = outer_site(site.trail, 1)
+            let trail = p.bindings.path(site.file, site.trail)
+            let n = follow_site(tree, trail, 0)
+            if site.kind == .TypeParameter || trail.is_empty() || trail == own || ambient_at(tree, trail, 0) { continue }
+            let up = outer_site(trail, 1)
             let parent = follow_site(tree, up, 0)
             let item = Unused { name: sym.name.clone(), pos: n.pos, code: 6133 }
             match n.kind {
                 .ImportSpecifier => {
                     if hidden(sym.name) { continue }
-                    if n.flags.type_only { item.code = 6196 }
+                    if n.flags.has(IS_TYPE_ONLY) { item.code = 6196 }
                     put(mut imports, up, move item)
                 },
                 .BindingElement => {
@@ -288,7 +286,7 @@ priv fn Report.scope_locals(mut r: Report, p: Program, u: Usage, scope: u64) {
                     let parameter = root_kind(tree, at) == .Parameter
                     if pattern.kind == .ObjectBinding {
                         let last = pattern.children[pattern.children.len() - 1]
-                        if (renamed && hidden(sym.name)) || (last.flags.rest && last.pos.offset != n.pos.offset) { continue }
+                        if (renamed && hidden(sym.name)) || (last.flags.has(IS_REST) && last.pos.offset != n.pos.offset) { continue }
                         put(mut patterns, at, move item)
                     } else if hidden(sym.name) { continue }
                     else if parameter { put(mut patterns, at, move item) }
@@ -299,11 +297,11 @@ priv fn Report.scope_locals(mut r: Report, p: Program, u: Usage, scope: u64) {
                     put(mut lists, up, move item)
                 },
                 .Parameter => {
-                    if r.parameters && !n.flags.parameter_property && sym.name != "this" && !hidden(sym.name) { r.add(item.pos, 6133, item.name) }
+                    if r.parameters && !n.flags.has(IS_PARAMETER_PROPERTY) && sym.name != "this" && !hidden(sym.name) { r.add(item.pos, 6133, item.name) }
                 },
                 .Function => {
                     // Overloads are reported with their implementation.
-                    if r.locals && (n.has(.Block) || (sym.sites.len() > 1 && follow_site(tree, sym.sites[sym.sites.len() - 1].trail, 0).has(.Block))) {
+                    if r.locals && (n.has(.Block) || (sym.sites.len() > 1 && p.decl(sym.sites[sym.sites.len() - 1]).has(.Block))) {
                         r.add(item.pos, 6133, item.name)
                     }
                 },
@@ -338,22 +336,22 @@ priv fn Report.scope_locals(mut r: Report, p: Program, u: Usage, scope: u64) {
     }
 }
 
-priv fn Report.type_parameters(mut r: Report, p: Program, u: Usage, scope: u64) {
+priv fn Report.type_parameters(mut r: Report, p: Program, u: Usage, scope: u32) {
     let table = p.bindings.scopes[scope]
     let tree = p.files[table.file].tree
     let owner = p.node_at(scope)
-    let blocks: Vec<u64> = [scope]
+    let blocks: Vec<u32> = [scope]
     if owner.kind is .Interface | .Class && !owner.text.is_empty() && p.bindings.lookup(owner.scope_id, owner.text) is .Some(key) {
         // Every block of a merged declaration has the same parameters.
         for site in p.bindings.symbol(key).sites {
             if !(site.kind is .Interface | .Class) || site.pos.offset == owner.pos.offset { continue }
             if site.file != table.file || site.pos.offset > owner.pos.offset { return }
-            blocks.push(inner_scope(follow_site(tree, site.trail, 0)))
+            blocks.push(inner_scope(p.decl(site)))
         }
     }
     if owner.kind == .Function && !owner.has(.Block) { return }
     if owner.kind == .Method && !owner.text.is_empty() {
-        for item in follow_site(tree, outer_site(table.trail, 1), 0).children {
+        for item in follow_site(tree, p.bindings.path(table.file, table.trail.up(1)), 0).children {
             if item.kind == .Method && item.text == owner.text && item.pos.offset > owner.pos.offset { return }
         }
     }
@@ -361,7 +359,7 @@ priv fn Report.type_parameters(mut r: Report, p: Program, u: Usage, scope: u64) 
     let total = 0u64
     let inferred = table.kind == .ConditionalType
     for sym in table.symbols {
-        if sym.sites[0].kind != .TypeParameter || ambient_at(tree, sym.sites[0].trail, 0) { continue }
+        if sym.sites[0].kind != .TypeParameter || ambient_at(tree, p.bindings.path(sym.sites[0].file, sym.sites[0].trail), 0) { continue }
         total = total + 1
         if hidden(sym.name) { continue }
         let used = false
@@ -373,27 +371,27 @@ priv fn Report.type_parameters(mut r: Report, p: Program, u: Usage, scope: u64) 
     if !inferred && !group.unused.is_empty() { r.group(group, group.unused[0].pos, total, 6205) }
 }
 
-priv fn private_member(n: Node) -> bool { n.flags.visibility == .Private || n.text.starts_with("#") }
+priv fn private_member(n: Node) -> bool { n.flags.visibility() == .Private || n.text.starts_with("#") }
 
-priv fn Report.class_members(mut r: Report, p: Program, u: Usage, scope: u64) {
+priv fn Report.class_members(mut r: Report, p: Program, u: Usage, scope: u32) {
     let table = p.bindings.scopes[scope]
-    if ambient_at(p.files[table.file].tree, table.trail, 0) { return }
+    if ambient_at(p.files[table.file].tree, p.bindings.path(table.file, table.trail), 0) { return }
     let n = p.node_at(scope)
     for i in 0..n.children.len() {
         let item = n.children[i]
         if item.kind == .Constructor && item.child(.Parameters) is .Some(params) {
             for param in params.children {
-                if param.flags.visibility == .Private && !u.members.contains(param.text) { r.add(param.pos, 6138, param.text) }
+                if param.flags.visibility() == .Private && !u.members.contains(param.text) { r.add(param.pos, 6138, param.text) }
             }
         }
-        if !(item.kind is .Property | .Method) || !private_member(item) || item.flags.computed || (item.kind == .Property && item.flags.ambient) { continue }
+        if !(item.kind is .Property | .Method) || !private_member(item) || item.flags.has(IS_COMPUTED) || (item.kind == .Property && item.flags.has(IS_AMBIENT)) { continue }
         if u.members.contains(item.text) { continue }
         let paired = false
-        let has_setter = item.flags.setter
+        let has_setter = item.flags.has(IS_SETTER)
         for other in n.children {
             if other.text == item.text && other.pos.offset != item.pos.offset {
-                if other.flags.getter && item.flags.setter { paired = true }
-                if other.flags.setter { has_setter = true }
+                if other.flags.has(IS_GETTER) && item.flags.has(IS_SETTER) { paired = true }
+                if other.flags.has(IS_SETTER) { has_setter = true }
             }
         }
         if !paired && !(has_setter && u.written.contains(item.text)) { r.add(item.pos, 6133, item.text) }
@@ -404,14 +402,14 @@ fn check_unused(p: Program, mut errors: Vec<Diagnostic>) {
     let opt = p.options
     if !opt.unused_locals && !opt.unused_parameters { return }
     let u = Usage {}
-    let reports: std.Map<u64, Report> = std.Map.new<u64, Report>()
+    let reports: std.Map<u32, Report> = std.Map.new<u32, Report>()
     for file in checked_files(p.files, opt) {
         let source = p.files[file]
         if source.declaration || javascript(source.path) { continue }
         u.file(p, source)
-        reports.insert(file, Report { path: source.path.clone(), locals: opt.unused_locals, parameters: opt.unused_parameters })
+        reports.insert(file.to_u32(), Report { path: source.path.clone(), locals: opt.unused_locals, parameters: opt.unused_parameters })
     }
-    for scope in 1..p.bindings.scopes.len() {
+    for scope in 1..p.bindings.scopes.len().to_u32() {
         let file = p.bindings.scopes[scope].file
         if reports.remove(file) is .Some(owned) {
             let r = move owned
@@ -425,7 +423,7 @@ fn check_unused(p: Program, mut errors: Vec<Diagnostic>) {
             reports.insert(file, move r)
         }
     }
-    for file in 0..p.files.len() {
+    for file in 0..p.files.len().to_u32() {
         if reports.remove(file) is .Some(owned) {
             let r = move owned
             p.files[file].apply_directives(mut r.errors)

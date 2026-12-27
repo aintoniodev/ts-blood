@@ -27,44 +27,70 @@ pub enum Kind {
 @derive(Copy, Eq)
 pub enum Visibility { Public, Private, Protected }
 
+const IS_EXPORTED: u32 = 1
+const IS_DEFAULT: u32 = 2
+const IS_AMBIENT: u32 = 4
+const IS_TYPE_ONLY: u32 = 8
+const IS_OPTIONAL: u32 = 16
+const IS_READONLY: u32 = 32
+const IS_REMOVE_OPTIONAL: u32 = 64
+const IS_REMOVE_READONLY: u32 = 128
+const IS_STATIC: u32 = 256
+const IS_ASYNC: u32 = 512
+const IS_ABSTRACT: u32 = 1024
+const IS_REST: u32 = 2048
+const IS_CONSTANT: u32 = 4096
+const IS_PARAMETER_PROPERTY: u32 = 8192
+const IS_DEFINITE: u32 = 16384
+const IS_GETTER: u32 = 32768
+const IS_SETTER: u32 = 65536
+const IS_GENERATOR: u32 = 131072
+// The name is a computed key that is not a literal; its expression is the first child.
+const IS_COMPUTED: u32 = 262144
+// The name is a number written as a string, so `keyof` gives a string.
+const IS_QUOTED: u32 = 524288
+// `in T` and `out T`.
+const IS_CONSUMED: u32 = 1048576
+const IS_PRODUCED: u32 = 2097152
+const VISIBILITY_SHIFT: u32 = 22
+
+// A set of the IS_* bits above, with the visibility on top. There is one per node
+// and one per member of a type, so it is three bytes, which need no alignment.
 @derive(Copy, Eq)
-pub struct Modifiers {
-    exported: bool = false,
-    is_default: bool = false,
-    ambient: bool = false,
-    type_only: bool = false,
-    optional: bool = false,
-    readonly: bool = false,
-    remove_optional: bool = false,
-    remove_readonly: bool = false,
-    is_static: bool = false,
-    is_async: bool = false,
-    is_abstract: bool = false,
-    rest: bool = false,
-    constant: bool = false,
-    parameter_property: bool = false,
-    definite: bool = false,
-    getter: bool = false,
-    setter: bool = false,
-    generator: bool = false,
-    // The name is a computed key that is not a literal; its expression is the first child.
-    computed: bool = false,
-    // The name is a number written as a string, so `keyof` gives a string.
-    quoted: bool = false,
-    // `in T` and `out T`.
-    consumed: bool = false,
-    produced: bool = false,
-    visibility: Visibility = .Public,
+pub struct Modifiers { low: u8 = 0, middle: u8 = 0, high: u8 = 0 }
+
+fn Modifiers.bits(m: Modifiers) -> u32 { m.low.to_u32() | (m.middle.to_u32() << 8) | (m.high.to_u32() << 16) }
+
+fn Modifiers.from_bits(bits: u32) -> Modifiers {
+    Modifiers { low: (bits & 255).to_u8(), middle: ((bits >> 8) & 255).to_u8(), high: (bits >> 16).to_u8() }
+}
+
+@inline
+pub fn Modifiers.has(m: Modifiers, bit: u32) -> bool { m.bits() & bit != 0 }
+
+fn Modifiers.with(m: Modifiers, bit: u32, on: bool) -> Modifiers {
+    Modifiers.from_bits(if on { m.bits() | bit } else { m.bits() & (16777215 ^ bit) })
+}
+
+fn Modifiers.set(mut m: Modifiers, bit: u32, on: bool) { m = m.with(bit, on) }
+
+pub fn Modifiers.visibility(m: Modifiers) -> Visibility {
+    match m.high >> 6 { 0 => .Public, 1 => .Private, _ => .Protected }
+}
+
+fn Modifiers.set_visibility(mut m: Modifiers, v: Visibility) {
+    let code: u32 = match v { .Public => 0, .Private => 1, .Protected => 2 }
+    m = Modifiers.from_bits((m.bits() & 4194303) | (code << VISIBILITY_SHIFT))
 }
 
 pub struct Node {
     kind: Kind,
     pos: Position,
-    end: u64 = 0,
+    end: u32 = 0,
     text: str = "",
     flags: Modifiers = Modifiers {},
     children: Vec<Node> = [],
-    scope_id: u64 = 0,
+    scope_id: u32 = 0,
 }
 
 pub fn Node.child(n: Node, kind: Kind) -> Option<view Node> {
@@ -100,14 +126,25 @@ priv fn Kind.fanout(k: Kind) -> u64 {
     }
 }
 
+// Give back the spare room of a list that will not grow again.
+fn compact<T: std.Storable>(mut items: Vec<T>) {
+    if items.cap() == items.len() { return }
+    let exact: Vec<T> = Vec.with_capacity(items.len())
+    let old = std.mem.take(mut items)
+    for item in move old { exact.push(move item) }
+    items = move exact
+}
+
+// A child is finished by the time it gets a parent.
 pub fn Node.add(mut n: Node, move child: Node) {
+    compact(mut child.children)
     if n.children.is_empty() { n.children.reserve(n.kind.fanout()) }
     n.children.push(move child)
 }
 
 pub struct Edit {
-    start: u64,
-    end: u64,
+    start: u32,
+    end: u32,
     replacement: str = "",
 }
 
@@ -125,7 +162,7 @@ pub struct SourceFile {
     requests: Vec<str> = [],
     references: Vec<Reference> = [],
     // Module specifier -> index of the file it resolved to.
-    dependencies: std.Map<str, u64> = std.Map.new<str, u64>(),
+    dependencies: std.Map<str, u32> = std.Map.new<str, u32>(),
     // Specifiers that resolved to a JavaScript or JSON file, with its path.
     untyped: std.Map<str, str> = std.Map.new<str, str>(),
 }

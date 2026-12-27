@@ -31,7 +31,7 @@ test "parallel checking reports exactly what one thread reports, in the same ord
             let rerun = Stats {}
             check_with(p, workers, mut rerun, mut repeated)
             assert again.len() == errors.len()
-            for i in 0..errors.len() { assert again[i].format() == errors[i].format() }
+            for i in 0..errors.len() { assert again[i].format() == errors[i].format() && again[i].pos.offset == errors[i].pos.offset }
             // Each shard warms its own caches, so the counters depend on the
             // plan, but never on which thread ran a shard or when.
             assert parallel.types >= stats.types

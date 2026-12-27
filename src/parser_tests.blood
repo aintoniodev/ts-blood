@@ -16,9 +16,9 @@ test "declarations, precedence, arrows and nested generic calls" {
     assert f.tree.children.len() == 4
     let box = f.tree.children[0]
     assert box.kind == .Interface
-    assert box.flags.exported
-    assert box.children[1].flags.optional
-    assert box.children[1].flags.readonly
+    assert box.flags.has(IS_EXPORTED)
+    assert box.children[1].flags.has(IS_OPTIONAL)
+    assert box.children[1].flags.has(IS_READONLY)
     assert box.children[2].kind == .Method
     assert f.tree.children[2].children[0].children[0].children[0].kind == .Arrow
     let call = f.tree.children[3].children[0].children[0].children[0]
@@ -39,8 +39,8 @@ test "mapped modifiers, indexed access, intersections, and conditional inference
     assert errors.is_empty()
     let mapped = f.tree.children[0].children[1].children[0]
     assert mapped.kind == .MappedType
-    assert mapped.flags.remove_optional
-    assert mapped.flags.remove_readonly
+    assert mapped.flags.has(IS_REMOVE_OPTIONAL)
+    assert mapped.flags.has(IS_REMOVE_READONLY)
     assert mapped.children[0].kind == .KeyOf
     assert mapped.children[1].children[0].kind == .IndexedAccess
     assert f.tree.children[1].children[1].children[0].kind == .ConditionalType
@@ -124,5 +124,5 @@ test "long child lists and long literals keep order, text and spans" {
     let object = f.tree.children[2].children[0].children[0]
     assert object.kind == .ObjectType
     assert object.children[0].text == "a"
-    assert object.children[0].flags.readonly
+    assert object.children[0].flags.has(IS_READONLY)
 }

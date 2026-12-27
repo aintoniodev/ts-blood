@@ -2,7 +2,7 @@ namespace tsblood
 
 fn box_of(mut pool: TyPool, value: TyId, offset: u64, fresh: bool) -> TyId {
     let box = TyData { kind: .Object, fresh }
-    box.fields.push(FieldData { name: pool.intern("value"), ty: value, pos: Position { offset } })
+    box.fields.push(FieldData { name: pool.intern("value"), ty: value, pos: Position { offset: offset.to_u32() } })
     pool.alloc(move box)
 }
 

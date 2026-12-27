@@ -24,7 +24,7 @@ test "large scopes keep declaration order, merging and duplicate diagnostics" {
     assert b.symbol_count == 41
     for i in 0..40 {
         let key = b.local(root, "v$i") ?? SymbolRef { scope_id: 0, index: 0 }
-        assert key == SymbolRef { scope_id: root, index: i + 1 }
+        assert key == symbol_at(root, i + 1)
         assert b.symbol(key).name == "v$i"
     }
     let shared = b.lookup(root, "Shared") ?? SymbolRef { scope_id: 0, index: 0 }
@@ -33,8 +33,8 @@ test "large scopes keep declaration order, merging and duplicate diagnostics" {
     assert b.local(root, "v40").is_none()
     assert errors.len() == 4
     for e in errors { assert e.code == 2451 }
-    assert errors[0].pos.line < errors[1].pos.line
-    assert errors[1].pos.line < errors[3].pos.line
+    assert errors[0].pos.offset < errors[1].pos.offset
+    assert errors[1].pos.offset < errors[3].pos.offset
 }
 
 test "barrels forward names in statement order and let own exports win" {
@@ -120,7 +120,7 @@ fn dump_node(n: Node, mut out: str) {
     for child in n.children { dump_node(child, mut out) }
 }
 
-fn exports_id(id: Option<u64>) -> str { if id is .Some(scope) { "$scope" } else { "-" } }
+fn exports_id(id: Option<u32>) -> str { if id is .Some(scope) { "$scope" } else { "-" } }
 
 fn flow_name(kind: FlowKind) -> str {
     match kind { .Branch => "branch", .Loop => "loop", .Assignment => "assignment", .Switch => "switch", .Exit => "exit" }
@@ -141,19 +141,19 @@ fn symbol_id(key: Option<SymbolRef>) -> str { if key is .Some(k) { "${k.scope_id
 // diagnostics in report order and the scope id of every node.
 fn dump_bindings(b: Bindings, files: Vec<SourceFile>, errors: Vec<Diagnostic>) -> str {
     let out = "nodes ${b.node_count} symbols ${b.symbol_count}\n"
-    for id in 0..b.scopes.len() {
+    for id in 0..b.scopes.len().to_u32() {
         let s = b.scopes[id]
         out.push("scope $id: ${s.parent} ${s.file} ${s.ambient} ${exports_id(s.namespace_exports)}\n")
         let at = 0u64
         for m in s.symbols {
             // Only the first symbol of a name is reachable, through its index too.
             out.push("  ${symbol_id(b.local(id, m.name))} ${m.name} ${m.exported} ${m.is_default} ${m.value} ${m.type_name} '${m.module_name}' ${exports_id(m.namespace_exports)}")
-            let key = SymbolRef { scope_id: id, index: at }
+            let key = symbol_at(id, at)
             if b.origins.get_cloned(key) is .Some(origin) { out.push(" from ${symbol_id(.Some(origin))}") }
             at = at + 1
             for site in m.sites {
                 out.push(" [${site.file} ${site.pos.offset}")
-                for step in site.trail { out.push(" $step") }
+                for step in b.path(site.file, site.trail) { out.push(" $step") }
                 out.push("]")
             }
             out.push("\n")
@@ -167,7 +167,11 @@ fn dump_bindings(b: Bindings, files: Vec<SourceFile>, errors: Vec<Diagnostic>) -
         out.push("\n")
     }
     for f in b.flow { out.push("flow ${flow_name(f.kind)} ${f.pos.offset} ${f.scope_id}\n") }
-    for e in errors { out.push("${e.format()}\n") }
+    for e in errors {
+        let one: Vec<Diagnostic> = [e.clone()]
+        locate(files, mut one)
+        out.push("${one[0].format()}\n")
+    }
     for file in files {
         out.push("${file.path}: ")
         dump_node(file.tree, mut out)
@@ -187,7 +191,7 @@ fn parse_all(sources: Vec<str>) -> Vec<SourceFile> {
         for stmt in file.tree.children {
             if !stmt.text.starts_with("./f") { continue }
             let target = std.num.parse_u64(stmt.text[3..]) ?? 0
-            if target < sources.len() { file.dependencies.insert(stmt.text.clone(), target) }
+            if target < sources.len() { file.dependencies.insert(stmt.text.clone(), target.to_u32()) }
         }
         files.push(move file)
     }

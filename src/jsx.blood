@@ -47,7 +47,7 @@ priv fn Checker.jsx_props(mut c: Checker, p: Program, n: Node) -> TyId {
     }
     // Overloaded and generic components are left to their own declarations.
     if sigs.len() != 1 || c.pool.arity(sigs[0]) > 1 { return TY_ANY }
-    if !construct { return if c.pool.get(sigs[0]).fields.is_empty() { TY_EMPTY } else { c.parameter_at(p, sigs[0], 0) ?? TY_EMPTY } }
+    if !construct { return if c.pool.fields(sigs[0]).is_empty() { TY_EMPTY } else { c.parameter_at(p, sigs[0], 0) ?? TY_EMPTY } }
     let instance = c.force(p, c.pool.result(sigs[0]))
     let holder = c.jsx_name(p, n, "ElementAttributesProperty")
     if holder is .Some(wrapper) {
@@ -56,7 +56,7 @@ priv fn Checker.jsx_props(mut c: Checker, p: Program, n: Node) -> TyId {
         if !names.is_empty() { return c.property(p, instance, names[0]) ?? TY_EMPTY }
         return instance
     }
-    if c.pool.get(sigs[0]).fields.is_empty() { TY_EMPTY } else { c.parameter_at(p, sigs[0], 0) ?? TY_EMPTY }
+    if c.pool.fields(sigs[0]).is_empty() { TY_EMPTY } else { c.parameter_at(p, sigs[0], 0) ?? TY_EMPTY }
 }
 
 fn Checker.jsx_element(mut c: Checker, p: Program, n: Node) -> TyId {
